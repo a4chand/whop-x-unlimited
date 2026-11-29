@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0b141a" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>WHOP X UNLIMITED $ Chat V2</title>
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<div id="app">
+  <!-- Login-first gate: no separate Chat V2 login, uses the panel session -->
+  <div id="login-gate" class="gate hidden">
+    <div class="gate-card">
+      <div class="gate-logo">WHOP X UNLIMITED $</div>
+      <h1>Chat V2</h1>
+      <p>Please login to the panel first, then open Chat V2 again.</p>
+      <button id="gate-login-btn" class="btn-primary" type="button">Go to panel login</button>
+    </div>
+  </div>
+
+  <!-- Main app -->
+  <div id="main" class="hidden">
+    <header id="topbar">
+      <button id="btn-hamburger" class="hamburger" type="button" aria-label="Menu" title="Menu">☰</button>
+      <div class="brand">
+        <div class="avatar sm" id="my-avatar">?</div>
+        <div class="brand-text">
+          <span class="brand-name">WHOP X UNLIMITED $ Chat V2</span>
+          <span id="my-presence" class="my-presence">offline</span>
+        </div>
+        <span id="net-dot" class="net-dot online" title="Connection"></span>
+      </div>
+      <div class="top-actions">
+        <span id="backend-note" class="backend-note hidden" title="Chat V2 API not reachable — messages are kept on this device and will sync when the API is live.">offline mode</span>
+        <button id="btn-camera" class="icon-btn" type="button" aria-label="New call" title="New call">📷</button>
+        <button id="btn-menu-top" class="icon-btn" type="button" aria-label="Panel menu" title="Panel menu">⋮</button>
+      </div>
+    </header>
+
+    <!-- Slide-in panel drawer (inside Chat V2, styled like the panel mobile sidebar) -->
+    <div id="drawer-overlay" class="drawer-overlay hidden"></div>
+    <nav id="panel-drawer" class="panel-drawer hidden" aria-label="Panel navigation">
+      <div class="drawer-head">
+        <span class="brand-mark">A4</span>
+        <span class="drawer-title">WHOP X Panel</span>
+        <button id="drawer-close" class="icon-btn" type="button" aria-label="Close menu">✕</button>
+      </div>
+      <div id="panel-menu-list" class="drawer-list"></div>
+    </nav>
+
+    <!-- Exact-username / email contact search -->
+    <div id="contact-search" class="contact-search">
+      <input id="contact-search-input" type="text" placeholder="Find contact by exact username or email…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <button id="contact-search-btn" class="btn-primary" type="button">Search</button>
+    </div>
+    <div id="contact-search-result" class="contact-result hidden"></div>
+
+    <!-- Filters -->
+    <div id="filters" class="filters" role="tablist" aria-label="Chat filters">
+      <button class="chip active" data-filter="all" type="button">All</button>
+      <button class="chip" data-filter="unread" type="button">Unread</button>
+      <button class="chip" data-filter="favorites" type="button">Favorites</button>
+      <button class="chip" data-filter="groups" type="button">Groups</button>
+      <button id="fav-add-btn" class="chip chip-action hidden" type="button">＋ Add to favorite</button>
+      <button id="group-create-btn" class="chip chip-action hidden" type="button">＋ Create Group</button>
+    </div>
+
+    <main id="views">
+      <!-- CHATS -->
+      <section id="view-chats" class="view active">
+        <div id="chat-list" class="chat-list"></div>
+        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username or email above to start chatting.</div>
+      </section>
+
+      <!-- UPDATES: Status then Channels -->
+      <section id="view-updates" class="view">
+        <div class="section-title">Status <span class="section-sub">24 hours</span></div>
+        <div class="status-row">
+          <div id="my-status" class="status-item mine">
+            <div class="avatar lg">＋</div>
+            <div class="status-meta"><strong>My status</strong><span>Tap to post</span></div>
+          </div>
+          <div id="status-list" class="status-list"></div>
+        </div>
+        <div class="section-title">Channels <button id="channels-view-more" class="link-btn" type="button">View more</button></div>
+        <div id="channel-admin-box" class="channel-admin hidden">
+          <input id="channel-post-text" type="text" placeholder="Post to channel…" />
+          <button id="channel-post-btn" class="btn-primary" type="button">Post</button>
+        </div>
+        <div id="channel-list" class="channel-list"></div>
+        <div id="channel-all" class="hidden"></div>
+      </section>
+
+      <!-- COMMUNITY: placeholder only -->
+      <section id="view-community" class="view">
+        <div class="empty big">Community<br /><span>Coming soon</span></div>
+      </section>
+
+      <!-- CALLS -->
+      <section id="view-calls" class="view">
+        <div id="call-list" class="call-list"></div>
+        <div id="call-list-empty" class="empty hidden">No calls yet.</div>
+      </section>
+
+      <!-- Single chat thread -->
+      <section id="view-thread" class="view thread-view">
+        <div class="thread-head">
+          <button id="thread-back" class="icon-btn" type="button" aria-label="Back to chats">‹</button>
+          <div class="avatar" id="thread-avatar">?</div>
+          <div class="thread-peer" id="thread-peer">
+            <strong id="thread-name">—</strong>
+            <span id="thread-presence">—</span>
+          </div>
+          <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
+          <button id="thread-video-call" class="icon-btn" type="button" aria-label="Video call" title="Video call">🎥</button>
+        </div>
+        <div id="thread-body" class="thread-body"></div>
+        <div id="thread-typing" class="thread-typing hidden"></div>
+        <!-- Upload progress (video/image/document/voice): lives in the
+             THREAD, not in the media-preview sheet — the sheet closes the
+             moment Send is tapped, which used to hide the progress bar
+             exactly when the upload started. Format: "3.2 MB / 12.5 MB · 26%". -->
+        <div id="media-progress" class="media-progress hidden">
+          <div class="media-progress-track"><div id="media-progress-bar" class="media-progress-bar"></div></div>
+          <span id="media-progress-text">Uploading… 0%</span>
+        </div>
+        <div class="composer">
+          <!-- Voice recording bar: visible while recording, live seconds. -->
+          <div id="voice-rec-bar" class="voice-rec-bar hidden">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span class="rec-label">Recording</span>
+            <span id="voice-rec-time" class="rec-time">0:00</span>
+            <span id="voice-rec-status" class="rec-status"></span>
+            <button id="voice-rec-cancel" class="btn-ghost" type="button">Cancel</button>
+            <button id="voice-rec-stop" class="btn-primary" type="button">Stop &amp; send</button>
+          </div>
+          <div class="composer-row">
+            <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
+            <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
+            <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
+            <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
+            <button id="btn-voice" class="icon-btn mic" type="button" aria-label="Voice message">🎙️</button>
+            <button id="btn-send" class="btn-primary round hidden" type="button" aria-label="Send">➤</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom tabs (home only — hidden inside an open thread) -->
+    <nav id="tabs">
+      <button class="tab active" data-tab="chats" type="button"><span class="tab-ico">💬</span><span>Chats</span><span class="tab-badge hidden" id="tab-badge-chats">0</span></button>
+      <button class="tab" data-tab="updates" type="button"><span class="tab-ico">⭕</span><span>Updates</span></button>
+      <button class="tab" data-tab="community" type="button"><span class="tab-ico">👥</span><span>Community</span></button>
+      <button class="tab" data-tab="calls" type="button"><span class="tab-ico">📞</span><span>Calls</span><span class="tab-badge hidden" id="tab-badge-calls">0</span></button>
+    </nav>
+  </div>
+</div>
+
+<!-- No in-app notification toast/banner in Chat V2 (removed 2026-11-29):
+     a new message shows ONLY as the unread badge next to its chat in the
+     list; the phone notification bar (service worker / APK) is untouched. -->
+
+<!-- Attach sheet -->
+<div id="attach-sheet" class="sheet hidden">
+  <div class="sheet-title">Attach</div>
+  <div class="attach-grid">
+    <button data-attach="gallery" type="button">🖼️<span>Gallery</span></button>
+    <button data-attach="camera" type="button">📷<span>Camera</span></button>
+    <button data-attach="location" type="button">📍<span>Location</span></button>
+    <button data-attach="contact" type="button">👤<span>Contact</span></button>
+    <button data-attach="document" type="button">📄<span>Document</span></button>
+    <button data-attach="audio" type="button">🎵<span>Audio</span></button>
+  </div>
+  <div class="media-opts">
+    <label>Video / audio trim (seconds)
+      <select id="opt-trim">
+        <option value="0">Full length</option>
+        <option value="15">15s</option>
+        <option value="30">30s</option>
+        <option value="60">60s</option>
+      </select>
+    </label>
+    <p class="hint">Pick a photo or video to preview it with a caption before sending.</p>
+  </div>
+</div>
+
+<!-- Media preview sheet: pic/video on top, caption under it, Send under that.
+     View Once + HD live ONLY here — never in the composer. -->
+<div id="media-preview-sheet" class="sheet hidden">
+  <div class="sheet-title">Send media</div>
+  <div id="media-preview-wrap" class="media-preview-wrap"></div>
+  <input id="media-caption" type="text" placeholder="Add a caption…" autocomplete="off" />
+  <div class="media-opts">
+    <label class="mini-toggle"><input id="preview-view-once" type="checkbox" /> View once</label>
+    <label class="mini-toggle"><input id="preview-hd" type="checkbox" checked /> HD</label>
+    <label>Quality
+      <select id="preview-quality">
+        <option value="hd">HD — full pixels</option>
+        <option value="sd">Lower pixels — smaller MB</option>
+      </select>
+    </label>
+  </div>
+  <!-- Sizes BEFORE sending: HD = real file size; Standard = real downscaled
+       size for photos (max 1280px JPEG), same size for videos (no transcode). -->
+  <div id="preview-sizes" class="preview-sizes">
+    <div class="size-row"><span>HD — full quality</span><strong id="preview-size-hd">—</strong></div>
+    <div class="size-row"><span>MP4 / Standard — smaller</span><strong id="preview-size-sd">—</strong></div>
+  </div>
+  <button id="media-send-btn" class="btn-primary" type="button">Send</button>
+</div>
+
+<!-- Top-right three-dot menu (V2 home header): ONLY Link Device + Edit. -->
+<div id="top-menu" class="sheet hidden">
+  <button class="menu-item" data-top-act="link-device" type="button">🔗 Link Device</button>
+  <button class="menu-item" data-top-act="edit" type="button">✏️ Edit</button>
+  <button class="menu-item" data-top-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Emoji picker (opened by the emoji button; no emoji row in the composer) -->
+<div id="emoji-sheet" class="sheet hidden">
+  <div class="sheet-title">Emoji</div>
+  <div id="emoji-grid" class="emoji-grid"></div>
+</div>
+
+<!-- Message long-press menu -->
+<div id="msg-menu" class="sheet hidden">
+  <button class="menu-item" data-msg-act="edit" type="button">✏️ Edit</button>
+  <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
+  <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>
+  <button class="menu-item" data-msg-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Chat-row long-press menu -->
+<div id="chat-menu" class="sheet hidden">
+  <div class="sheet-title" id="chat-menu-title">Chat</div>
+  <button class="menu-item" data-chat-act="pin" type="button">📌 Pin</button>
+  <button class="menu-item" data-chat-act="favorite" type="button">⭐ Favorite</button>
+  <button class="menu-item" data-chat-act="block" type="button">🚫 Block</button>
+  <button class="menu-item danger" data-chat-act="delete" type="button">🗑️ Delete Chat</button>
+  <button class="menu-item" data-chat-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Create group sheet -->
+<div id="group-sheet" class="sheet hidden">
+  <div class="sheet-title">New Group</div>
+  <div class="settings-form">
+    <label>Group name <input id="group-name" type="text" placeholder="Group name" /></label>
+    <label>Add users — one exact username per line
+      <textarea id="group-users" rows="3" placeholder="whopuser&#10;user123"></textarea>
+    </label>
+    <label>Bio <input id="group-bio" type="text" placeholder="Group bio (optional)" /></label>
+    <label>Group DP (photo)
+      <input id="group-dp" type="file" accept="image/*" />
+    </label>
+    <p id="group-note" class="hint"></p>
+    <button id="group-create-confirm" class="btn-primary" type="button">Create group</button>
+  </div>
+</div>
+
+<!-- Add-to-favorite picker -->
+<div id="fav-sheet" class="sheet hidden">
+  <div class="sheet-title">Add to favorite</div>
+  <div id="fav-list" class="chat-list"></div>
+  <div id="fav-empty" class="empty hidden">No chats to add.</div>
+</div>
+
+<!-- Rename contact / edit group sheet -->
+<div id="rename-sheet" class="sheet hidden">
+  <div class="sheet-title" id="rename-title">Rename contact</div>
+  <div class="settings-form">
+    <label>Name <input id="rename-input" type="text" placeholder="Display name" /></label>
+    <label id="rename-bio-label" class="hidden">Bio <input id="rename-bio" type="text" placeholder="Group bio" /></label>
+    <label id="rename-dp-label" class="hidden">Group DP (photo)
+      <input id="rename-dp" type="file" accept="image/*" />
+    </label>
+    <p class="hint">This name shows on your side only, in the list and in the chat.</p>
+    <button id="rename-save" class="btn-primary" type="button">Save</button>
+  </div>
+</div>
+
+<!-- Call overlay -->
+<div id="call-overlay" class="call-overlay hidden">
+  <div class="call-card">
+    <div class="avatar xl" id="call-avatar">?</div>
+    <div class="call-name" id="call-name">—</div>
+    <div class="call-state" id="call-state">Calling…</div>
+    <!-- Remote AUDIO has its own element: the old build had none — ontrack
+         only set a <video> srcObject and never called play(), so neither
+         side heard the other. Both remote tracks live in one persistent
+         MediaStream attached here and to the remote <video>. -->
+    <audio id="call-remote-audio" autoplay playsinline></audio>
+    <video id="call-remote-video" autoplay playsinline class="hidden"></video>
+    <video id="call-local-video" autoplay playsinline muted class="hidden"></video>
+    <div class="call-btns">
+      <button id="call-accept" class="btn-primary hidden" type="button">Accept</button>
+      <button id="call-decline" class="btn-danger hidden" type="button">Decline</button>
+      <button id="call-end" class="btn-danger" type="button">End call</button>
+    </div>
+  </div>
+</div>
+
+<!-- Generic modal -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2 id="modal-title">—</h2>
+    <div id="modal-body"></div>
+    <div class="modal-btns">
+      <button id="modal-cancel" class="btn-ghost" type="button">Cancel</button>
+      <button id="modal-ok" class="btn-primary" type="button">OK</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings sheet -->
+<div id="settings-sheet" class="sheet hidden">
+  <div class="sheet-title">Settings</div>
+  <div class="settings-form">
+    <label>Banner <input id="set-banner" type="text" placeholder="Banner text / image URL" /></label>
+    <label>Display name <input id="set-name" type="text" placeholder="Your name" /></label>
+    <label>Username <input id="set-username" type="text" placeholder="username" /></label>
+    <label>Profile photo (DP)
+      <input id="set-dp" type="file" accept="image/*" />
+    </label>
+    <p id="settings-note" class="hint"></p>
+    <div class="notify-explain">
+      <strong>Auto-download media</strong><br />
+      <label class="mini-toggle"><input id="set-autodl-images" type="checkbox" checked /> Auto-download photos</label>
+      <label class="mini-toggle"><input id="set-autodl-audio" type="checkbox" checked /> Auto-download voice messages</label>
+      <label class="mini-toggle"><input id="set-autodl-videos" type="checkbox" /> Auto-download videos (big files — off by default, tap Download instead)</label>
+    </div>
+    <div class="notify-explain">
+      <strong>Notifications</strong><br />
+      <span class="ok">✓ When your net/data is ON, new messages, calls and channel posts arrive in your phone's notification bar — even if Chat V2 is closed.</span><br />
+      <span class="warn">⚠ If the app is fully closed / force-stopped, or the phone is off, the phone can only be woken by Firebase push (FCM). That needs your Firebase setup — see FCM-SETUP.md. It is a step only you can do (Firebase console → google-services.json → send it to the agent). Nothing here claims otherwise.</span>
+    </div>
+    <button id="settings-save" class="btn-primary" type="button">Save</button>
+  </div>
+</div>
+
+<!-- Permission denied sheet: shown when camera/mic is blocked.
+     Gallery/file picks need NO camera/mic permission; this sheet is only
+     for mic/camera (voice, voice/video calls). -->
+<div id="perm-sheet" class="sheet hidden">
+  <div class="sheet-title" id="perm-title">Camera / Microphone band hai</div>
+  <div id="perm-body" class="perm-body"></div>
+  <div class="perm-btns">
+    <button id="perm-settings" class="btn-ghost hidden" type="button">App Settings kholein</button>
+    <button id="perm-retry" class="btn-primary" type="button">Dobara try karein</button>
+    <button id="perm-close" class="btn-ghost" type="button">Band karein</button>
+  </div>
+</div>
+
+<input id="file-input" type="file" class="hidden" />
+<script src="./app.js"></script>
+</body>
+</html>
