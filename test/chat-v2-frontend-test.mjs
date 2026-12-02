@@ -40,7 +40,7 @@ check("files exist: chat-v2/index.html + app.js + style.css + sw.js",
 check("bundle: no chat-v2-production.up.railway.app anywhere", !bundle.includes("chat-v2-production"));
 check("bundle: Chat V2 iframe src is /chat-v2/index.html", bundle.includes('src:"/chat-v2/index.html"'));
 check("bundle: Channels iframe src is /chat-v2/index.html?view=channels", bundle.includes('src:"/chat-v2/index.html?view=channels"'));
-check("bundle: old Chat V1 iframe untouched", bundle.includes('src:"https://a4chand-chat-production.up.railway.app/"'));
+check("bundle: old Chat V1 removed (no nav, route, iframe, or chat-app URL)", !bundle.includes('{href:"/chat",label:"Chat"') && !bundle.includes('{path:"/chat",component:Uxe}') && !bundle.includes('a4chand-chat-production'));
 check("bundle: sidebar Chat V2 + Channels entries untouched", bundle.includes('label:"Chat V2"') && bundle.includes('label:"Channels"'));
 
 // (2) Panel untouched (user: panel itself must NOT change).

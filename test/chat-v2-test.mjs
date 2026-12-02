@@ -51,8 +51,8 @@ check("(a) /api/healthz {status:ok}", r.status === 200 && r.json?.status === "ok
 r = await req("GET", "/assets/index-TnEM8t0Z.js");
 check("(b) bundle 200", r.status === 200, `got ${r.status}`);
 const b = r.text;
-check("(b) sidebar: Chat V2 directly after Chat",
-  b.includes('{href:"/chat",label:"Chat",icon:kS},{href:"/chat-v2",label:"Chat V2",icon:kS}'));
+check("(b) sidebar: old Chat (V1) removed, Chat V2 directly after Slot Generator",
+  !b.includes('{href:"/chat",label:"Chat",icon:kS}') && b.includes('{href:"/slots",label:"Slot Generator",icon:TS},{href:"/chat-v2",label:"Chat V2",icon:kS}'));
 check("(b) sidebar: Channels directly below Chat V2, mainAdminOnly",
   b.includes('{href:"/chat-v2",label:"Chat V2",icon:kS},{href:"/channels",label:"Channels",icon:LI,mainAdminOnly:!0}'));
 check("(b) sidebar guard hides mainAdminOnly from non-main-admin",
@@ -61,12 +61,13 @@ check("(b) routes /chat-v2 + /channels present",
   b.includes('{path:"/chat-v2",component:C2e}') && b.includes('{path:"/channels",component:H2e}'));
 check("(b) Chat V2 iframe src is the in-panel /chat-v2/index.html, no external V2 URL",
   b.includes(`src:"${V2}"`) && !b.includes("chat-v2-production.up.railway.app"));
-check("(b) old Chat (V1) route + URL untouched",
-  b.includes('{path:"/chat",component:Uxe}') && b.includes('src:"https://a4chand-chat-production.up.railway.app/"'));
+check("(b) old Chat (V1) route + iframe removed",
+  !b.includes('{path:"/chat",component:Uxe}') && !b.includes('a4chand-chat-production.up.railway.app') && !b.includes('function Uxe('));
 check("(b) Channels component gates on main-admin email",
   b.includes('function H2e(){const{data:e}=Nd(),t=e&&e.email&&e.email.toLowerCase()==="aymen4chand@gmail.com"'));
 // ---------- (b2) Chat V2 full-screen (Slots pattern), scoped to C2e only ----------
-// Uxe (V1 Chat) and H2e (Channels) keep their boxed calc(100dvh - 180px)
+// H2e (Channels) keeps its boxed calc(100dvh - 180px) container by design;
+// Uxe (V1 Chat) was removed entirely.
 // container by design — only C2e must be full-screen.
 const c2e = b.slice(b.indexOf("function C2e(){"), b.indexOf("function H2e(){"));
 check("(b2) C2e is full-screen: fixed inset-0, 100dvh, NO Back to Dashboard / Fullscreen buttons",
