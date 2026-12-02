@@ -12,8 +12,12 @@
  *    PWA is installed — best effort, Chrome-gated.
  *  - Anything received while no client is open is stored in the SW pending
  *    queue and handed to the page on next open ('get-pending').
- *  - Reply action: event.reply (Chrome inline reply) or the Reply button
- *    opens the app; the page then POSTs /api/chat-v2/messages/reply.
+ *  - Reply action: event.reply (Chrome inline reply) posts straight to
+ *    /api/chat-v2/messages/reply and the notification closes once the
+ *    request settles (10s timeout — the loading can never stick).
+ *  - Tapping a notification (body or Open) always lands on Chat V2 HOME
+ *    (./index.html, the chat list) — never straight inside a chat; an
+ *    already-open client is navigated back home and focused.
  *
  * HONEST LIMIT: if the browser/PWA is fully closed AND force-stopped (or
  * the phone is off), nothing in a web page can wake it — that needs real
@@ -21,7 +25,7 @@
  * only the user can create those keys (Firebase console, google-services.json,
  * FCM_SERVICE_ACCOUNT_JSON in Railway). This worker does NOT invent them.
  */
-var SW_VERSION = "a4cv2-sw-v2";
+var SW_VERSION = "a4cv2-sw-v3";
 var PENDING = []; // {id,title,body,tag,conversationId,url,at}
 
 function showNotif(item) {
@@ -104,30 +108,64 @@ self.addEventListener("periodicsync", function (e) {
 });
 
 self.addEventListener("notificationclick", function (e) {
-  e.notification.close();
   var data = e.notification.data || {};
-  var url = data.url || "./index.html";
+  // TAP DESTINATION (2026-12-02): tapping a notification opens Chat V2
+  // HOME (the chat list) — never straight inside a chat. A client that is
+  // already open is navigated back to ./index.html and focused.
+  var homeUrl = new URL("./index.html", self.registration.scope).href;
   if (e.action === "reply") {
     // Inline reply (Chrome): send straight to the backend reply endpoint.
     // Contract: POST /api/chat-v2/messages/reply {conversationId, notificationId?, body}
+    // LOADING FIX (2026-12-02): the old code closed the notification FIRST
+    // and then waited on an unbounded fetch — Chrome keeps the reply UI
+    // spinning until the event settles, so a slow/hung request left the
+    // spinner stuck even though the message had been sent. Now the fetch
+    // has a 10s timeout and the notification is closed ONLY after it
+    // settles (success or failure), so the loading can never stick.
     var text = (e.reply || "").trim();
     if (text && data.conversationId) {
       e.waitUntil(
-        fetch("/api/chat-v2/messages/reply", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversationId: data.conversationId, notificationId: data.id, body: text })
-        }).catch(function () { return null; })
+        (function () {
+          var ctrl = null;
+          try { ctrl = new AbortController(); setTimeout(function () { try { ctrl.abort(); } catch (err) {} }, 10000); } catch (err) {}
+          return fetch("/api/chat-v2/messages/reply", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ conversationId: data.conversationId, notificationId: data.id, body: text }),
+            signal: ctrl ? ctrl.signal : undefined
+          }).then(function (r) {
+            e.notification.close();
+            if (!r.ok) {
+              return self.registration.showNotification("A4CHAND Chat V2", {
+                body: "Reply could not be sent — open Chat V2 and resend.",
+                tag: "a4cv2-reply-failed",
+                icon: "./icon.png"
+              });
+            }
+            return null;
+          }).catch(function () {
+            e.notification.close();
+            return self.registration.showNotification("A4CHAND Chat V2", {
+              body: "Reply could not be sent — open Chat V2 and resend.",
+              tag: "a4cv2-reply-failed",
+              icon: "./icon.png"
+            });
+          });
+        })()
       );
       return;
     }
   }
+  e.notification.close();
   e.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (clients) {
       for (var i = 0; i < clients.length; i++) {
-        if (clients[i].url.indexOf("chat-v2") !== -1) { clients[i].focus(); return; }
+        if (clients[i].url.indexOf("chat-v2") !== -1) {
+          return clients[i].navigate(homeUrl).then(function (c) { if (c && c.focus) return c.focus(); }).catch(function () { return clients[i].focus(); });
+        }
       }
-      return self.clients.openWindow(url);
+      return self.clients.openWindow(homeUrl);
     })
   );
 });

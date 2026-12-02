@@ -3,10 +3,11 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-<meta name="theme-color" content="#ffffff" />
+<meta name="theme-color" id="meta-theme-color" content="#111b21" />
+<meta name="color-scheme" content="dark light" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>A4CHAND Chat V2</title>
 <link rel="stylesheet" href="./style.css" />
 </head>
@@ -27,12 +28,9 @@
     <header id="topbar">
       <button id="btn-hamburger" class="hamburger" type="button" aria-label="Menu" title="Menu">☰</button>
       <div class="brand">
-        <div class="avatar sm" id="my-avatar">?</div>
         <div class="brand-text">
-          <span class="brand-name">A4CHAND</span>
-          <span id="my-presence" class="my-presence">offline</span>
+          <span class="brand-name">A4Chat V2</span>
         </div>
-        <span id="net-dot" class="net-dot online" title="Connection"></span>
       </div>
       <div class="top-actions">
         <span id="backend-note" class="backend-note hidden" title="Chat V2 API not reachable — messages are kept on this device and will sync when the API is live.">offline mode</span>
@@ -754,14 +752,32 @@
   </div>
 </div>
 
-<!-- Full-screen media viewer (tap an image/video in chat) -->
+<!-- Full-screen media viewer (tap an image/video in chat) — WhatsApp-style:
+     top bar with back + sender/time + download + forward + more; tap the
+     media to hide/show the UI; pinch / double-tap to zoom (image only);
+     download saves it (Downloads / gallery on Android). -->
 <div id="media-viewer" class="media-viewer hidden">
-  <div class="media-viewer-bar">
-    <button id="media-viewer-close" type="button" aria-label="Close viewer">‹ Back</button>
-    <button id="media-viewer-download" type="button" aria-label="Download">⬇ Download</button>
+  <div class="mv-top" id="media-viewer-top">
+    <button id="media-viewer-close" type="button" aria-label="Back">‹</button>
+    <div class="mv-title">
+      <strong id="media-viewer-name">—</strong>
+      <span id="media-viewer-time">—</span>
+    </div>
+    <button id="media-viewer-download" type="button" aria-label="Save to gallery">⬇</button>
+    <button id="media-viewer-forward" type="button" aria-label="Forward">➡️</button>
+    <button id="media-viewer-more" type="button" aria-label="More options">⋮</button>
   </div>
   <div id="media-viewer-body" class="media-viewer-body"></div>
   <div id="media-viewer-cap" class="media-viewer-cap"></div>
+</div>
+
+<!-- Media viewer three-dot menu -->
+<div id="viewer-menu-sheet" class="sheet hidden">
+  <button class="menu-item" data-viewer-act="save" type="button">⬇️ Save to gallery</button>
+  <button class="menu-item" data-viewer-act="forward" type="button">➡️ Forward</button>
+  <button class="menu-item" data-viewer-act="share" type="button">🔗 Share</button>
+  <button class="menu-item" data-viewer-act="info" type="button">ⓘ Info</button>
+  <button class="menu-item" data-viewer-act="close" type="button">✕ Close</button>
 </div>
 
 <!-- Delete message dialog (selection mode) -->

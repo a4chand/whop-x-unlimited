@@ -15,6 +15,13 @@
   --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
 }
 html, body { height: 100%; }
+/* System bars blend: the page background BEHIND the app is the same colour
+   as the app itself (dark #111b21 / light #ffffff), so the status bar up top
+   and the Android navigation bar at the bottom melt into the app — no cut,
+   no line. theme-color meta (updated per theme in applyAppearance) paints
+   the status bar itself. */
+html { background: var(--bg); }
+html:has(body.dark) { background: #111b21; }
 body {
   background: var(--bg); color: var(--text);
   font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -72,8 +79,10 @@ body {
 .contact-search input { flex: 1; background: none; border: none; color: var(--text); font-size: 15px; outline: none; min-width: 0; }
 .contact-search input::placeholder { color: var(--muted); }
 .contact-search .btn-primary { padding: 8px 14px; }
-.contact-result { margin: 6px 12px 0; padding: 10px 12px; background: var(--panel); border-radius: 10px; font-size: 14px; }
-.contact-result .found { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.contact-result { margin: 6px 12px 0; padding: 10px 12px; background: var(--panel); border-radius: 10px; font-size: 14px; position: relative; transition: transform .22s cubic-bezier(.22,1,.36,1), opacity .22s ease-out; touch-action: pan-y; }
+.contact-result.dismissing { transition: transform .25s ease-in, opacity .25s ease-in; }
+.contact-result .sr-x { position: absolute; top: 6px; right: 8px; width: 28px; height: 28px; border-radius: 50%; border: none; background: var(--panel2); color: var(--muted); font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.contact-result .found { display: flex; align-items: center; gap: 10px; cursor: pointer; padding-right: 28px; }
 .contact-result .notfound { color: var(--red); }
 
 /* Filter pills */
@@ -186,11 +195,13 @@ body {
 .video-thumb .play-badge { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 22px; display: flex; align-items: center; justify-content: center; }
 .video-thumb .vid-dur { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 2px 6px; border-radius: 6px; }
 .thread-typing { padding: 4px 16px; font-size: 12px; color: var(--wa-teal); background: var(--chat-bg); }
-/* Quote block on top of a bubble (sender name + quoted text) */
-.msg-quote { border-left: 3px solid var(--wa-teal); background: rgba(18,140,126,.12); border-radius: 6px; padding: 5px 8px; margin-bottom: 5px; cursor: pointer; }
+/* Quote block on top of a bubble (sender name + quoted text).
+   FIX (2026-12-02): the quoted text used to be single-line nowrap and got
+   CUT at the right edge. It now wraps (up to 3 lines) and never clips. */
+.msg-quote { border-left: 3px solid var(--wa-teal); background: rgba(18,140,126,.12); border-radius: 6px; padding: 5px 8px; margin-bottom: 5px; cursor: pointer; min-width: 0; max-width: 100%; }
 .msg.out .msg-quote { background: rgba(7,94,84,.14); }
 .msg-quote .q-name { font-size: 13px; font-weight: 700; color: var(--wa-teal); display: block; }
-.msg-quote .q-text { font-size: 13px; color: #43524d; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-quote .q-text { font-size: 13px; color: #43524d; display: block; white-space: normal; overflow-wrap: break-word; word-break: break-word; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 /* Reaction badge on a bubble (heart etc, bottom-right corner) */
 .msg-react { position: absolute; right: 4px; bottom: -9px; background: #fff; border: 1px solid var(--border); border-radius: 12px; font-size: 14px; line-height: 1; padding: 3px 5px; box-shadow: 0 1px 3px rgba(0,0,0,.2); z-index: 2; }
 /* Link actions under a link message */
@@ -362,13 +373,28 @@ body {
 .perm-btns { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .perm-btns .btn-primary, .perm-btns .btn-ghost { flex: 1; min-width: 120px; }
 
-/* Full-screen media viewer (tap an image/video in chat) */
+/* Full-screen media viewer (tap an image/video in chat) — WhatsApp-style */
 .media-viewer { position: fixed; inset: 0; z-index: 80; background: #000; display: flex; flex-direction: column; }
 .media-viewer-bar { display: flex; align-items: center; justify-content: space-between; padding: calc(10px + var(--safe-t)) 12px 8px; color: #fff; }
 .media-viewer-bar button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 10px; }
-.media-viewer-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+.media-viewer-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
 .media-viewer-body img, .media-viewer-body video { max-width: 100%; max-height: 100%; object-fit: contain; }
 .media-viewer-cap { color: #ddd; text-align: center; padding: 10px 16px calc(14px + var(--safe-b)); font-size: 14px; }
+/* WhatsApp-style viewer top bar: back + sender/time + download + forward + more */
+#media-viewer .mv-top { display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); transition: opacity .2s ease-out, transform .2s ease-out; }
+#media-viewer .mv-top button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 8px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+#media-viewer .mv-top button:active { background: rgba(255,255,255,.15); }
+#media-viewer .mv-top .ic { width: 24px; height: 24px; }
+.mv-title { flex: 1; min-width: 0; padding: 0 4px; }
+.mv-title strong { display: block; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mv-title span { display: block; font-size: 12px; color: #ccc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.media-viewer-cap { transition: opacity .2s ease-out; }
+/* Tap the media: UI (top bar + caption) fades away / comes back */
+.media-viewer.mv-ui-hidden .mv-top { opacity: 0; pointer-events: none; transform: translateY(-8px); }
+.media-viewer.mv-ui-hidden .media-viewer-cap { opacity: 0; pointer-events: none; }
+/* Pinch / double-tap zoom (image only): transform is set from JS */
+.media-viewer-body img { transition: transform .18s ease-out; will-change: transform; }
+.media-viewer-body img.mv-zooming { transition: none; }
 
 /* In-app link viewer ("Open" — opens inside Chat V2) */
 .link-viewer { position: fixed; inset: 0; z-index: 80; background: var(--bg); display: flex; flex-direction: column; }
@@ -410,18 +436,72 @@ body {
 .dp-cam{position:relative;margin-top:-28px;margin-left:110px;background:var(--wa-green);color:#fff;border:0;border-radius:50%;width:44px;height:44px;font-size:20px;cursor:pointer}
 .avatar.ownp{width:150px;height:150px;font-size:56px;margin:0 auto}
 .profile-hero{position:relative;text-align:center}
-body.dark{background:#0b141a;color:#e9edef}
-body.dark .home-header,body.dark .profile-head{background:#008069}
-body.dark .view,body.dark .profile-view{background:#0b141a}
-body.dark .chat-row,body.dark .profile-row,body.dark .status-item{border-color:#222d34}
-body.dark .chat-name,body.dark .pr-title,body.dark h3,body.dark .updates-head{color:#e9edef}
-body.dark .chat-prev,body.dark .pr-sub,body.dark .status-meta span{color:#8696a0}
-body.dark .sheet,body.dark .modal-card{background:#111b21;color:#e9edef}
-body.dark .menu-item{color:#e9edef}
-body.dark .chip{background:#202c33;color:#e9edef;border-color:#2a3942}
-body.dark .msg.in{background:#202c33;color:#e9edef}
-body.dark .msg.in .msg-time{color:#8696a0}
-body.dark input,body.dark textarea,body.dark select{background:#202c33;color:#e9edef;border-color:#2a3942}
+/* ---- DARK THEME (default since 2026-12-02) — WhatsApp dark, exact palette:
+ * app #111b21, header/tabs/composer #1f2c34, thread #0b141a,
+ * incoming bubble #202c33, outgoing bubble #005c4b, text #e9edef,
+ * muted #8696a0, pills #2a3942. Light stays available in Appearance. ---- */
+body.dark { color-scheme: dark; background: #111b21; color: #e9edef;
+  --bg: #111b21; --bg2: #0b141a; --panel: #202c33; --panel2: #2a3942;
+  --text: #e9edef; --muted: #8696a0; --accent: #00a884; --accent2: #25d366;
+  --border: #222d34; --bubble-out: #005c4b; --bubble-in: #202c33; --chat-bg: #0b141a; }
+body.dark #topbar, body.dark .thread-head, body.dark .sel-bar, body.dark .profile-head,
+body.dark #tabs, body.dark .composer { background: #1f2c34; }
+body.dark .brand-name { color: #e9edef; }
+body.dark .hamburger { color: #e9edef; }
+body.dark .icon-btn { color: #e9edef; }
+body.dark .view, body.dark .profile-view { background: #111b21; }
+body.dark .chat-row, body.dark .profile-row, body.dark .status-item { border-color: #222d34; }
+body.dark .chat-row:active, body.dark .profile-row:active, body.dark .call-row:active, body.dark .status-row-item:active { background: #2a3942; }
+body.dark .chat-name, body.dark .pr-title, body.dark h3, body.dark .updates-head { color: #e9edef; }
+body.dark .chat-prev, body.dark .pr-sub, body.dark .status-meta span { color: #8696a0; }
+body.dark .sheet, body.dark .modal-card { background: #111b21; color: #e9edef; }
+body.dark .menu-item { color: #e9edef; }
+body.dark .chip { background: #202c33; color: #e9edef; border-color: #2a3942; }
+body.dark .chip.active { background: #00a884; color: #fff; }
+body.dark .chip-action { background: #111b21; color: #00a884; border-color: #00a884; }
+body.dark .contact-search .search-pill { background: #2a3942; }
+body.dark .contact-result { background: #202c33; }
+body.dark .msg.in { background: #202c33; color: #e9edef; }
+body.dark .msg.out { background: #005c4b; color: #e9edef; }
+body.dark .msg.in .msg-time { color: #8696a0; }
+body.dark .msg.out .msg-time { color: #a8d8c8; }
+body.dark .msg-quote { background: rgba(0,168,132,.16); border-left-color: #00a884; }
+body.dark .msg.out .msg-quote { background: rgba(0,0,0,.18); }
+body.dark .msg-quote .q-name { color: #00a884; }
+body.dark .msg-quote .q-text { color: #aebac1; }
+body.dark .msg-react { background: #202c33; border-color: #2a3942; }
+body.dark .link-actions button { background: rgba(255,255,255,.08); border-color: #2a3942; color: #53bdeb; }
+body.dark .file-card { background: rgba(255,255,255,.08); }
+body.dark .msg.out .file-card { background: rgba(255,255,255,.08); }
+body.dark .reply-preview { background: #202c33; }
+body.dark .reply-preview .rp-text { color: #8696a0; }
+body.dark .composer-pill { background: #2a3942; border-color: transparent; }
+body.dark .composer-pill .icon-btn { color: #8696a0; }
+body.dark .tab { color: #8696a0; }
+body.dark .tab.active { color: #e9edef; }
+body.dark .tab.active .tab-ico { background: #2a3942; }
+body.dark .thread-body { background-color: #0b141a; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='1' opacity='0.05'%3E%3Ccircle cx='20' cy='20' r='8'/%3E%3Cpath d='M60 10 l6 10 l10 2 -7 7 2 10 -9 -5 -9 5 2 -10 -7 -7 10 -2z'/%3E%3Ccircle cx='100' cy='60' r='5'/%3E%3Cpath d='M15 90 q10 -12 20 0'/%3E%3Ccircle cx='70' cy='100' r='7'/%3E%3C/g%3E%3C/svg%3E"); }
+body.dark .thread-typing { background: #0b141a; }
+body.dark .profile-section { border-top-color: #0b141a; }
+body.dark .profile-tabs button { color: #8696a0; }
+body.dark .profile-tabs button.active { color: #e9edef; border-bottom-color: #00a884; }
+body.dark .profile-actions .pa-ico { background: #202c33; }
+body.dark .call-shortcut .sc-ico { background: #202c33; }
+body.dark .attach-grid button, body.dark .keypad-grid button, body.dark .size-row,
+body.dark .notify-explain, body.dark .channel-admin input, body.dark #media-caption,
+body.dark .modal-card input, body.dark .modal-card textarea,
+body.dark .settings-form input, body.dark .settings-form textarea { background: #202c33; color: #e9edef; border-color: #2a3942; }
+body.dark .media-opts select { background: #202c33; color: #e9edef; border-color: #2a3942; }
+body.dark input, body.dark textarea, body.dark select { background: #202c33; color: #e9edef; border-color: #2a3942; }
+body.dark .sheet-x { background: #2a3942; color: #e9edef; }
+body.dark .react-bar { background: #111b21; border-color: #2a3942; }
+body.dark .voice-rec-bar { background: #2a1a1a; border-color: #7a2e2e; }
+body.dark .member-row { border-bottom-color: #222d34; }
+body.dark .starred-row { border-bottom-color: #222d34; }
+body.dark .channel-row { border-bottom-color: #222d34; }
+body.dark .sheet-list .chat-row { border-bottom-color: transparent; }
+body.dark .avatar { background: #2a3942; }
+body.dark .avatar .online-dot { border-color: #111b21; }
 .tint-green .thread-body{background-color:#e6f4ea}
 .tint-blue .thread-body{background-color:#e3eefc}
 .tint-purple .thread-body{background-color:#f0e6f7}

@@ -375,10 +375,10 @@
     "🖥": "monitor", "✓✓": "checkDouble", "✓": "check", "⚠": "warn",
     "♿": "access", "▶": "play", "⬇": "download", "⌄": "chevDown", "🔓": "lock", "⚙": "gear", "➕": "plus", "🤍": "heart"
   };
-  var ICONIZE_ROOTS = ["#topbar", "#tabs", ".composer", "#sel-bar", ".thread-head", ".profile-head", ".profile-actions", "#settings-list", ".call-shortcuts", ".sheet", "#view-own-profile .profile-section", ".call-overlay", ".media-viewer-bar", ".link-viewer-bar", "#profile-tabs", "#view-profile .profile-section", ".voice-rec-bar", "#status-viewer .mv-top",     "#view-updates", "#panel-drawer", "#view-own-profile .profile-hero"];
+  var ICONIZE_ROOTS = ["#topbar", "#tabs", ".composer", "#sel-bar", ".thread-head", ".profile-head", ".profile-actions", "#settings-list", ".call-shortcuts", ".sheet", "#view-own-profile .profile-section", ".call-overlay", "#media-viewer .mv-top", ".link-viewer-bar", "#profile-tabs", "#view-profile .profile-section", ".voice-rec-bar", "#status-viewer .mv-top",     "#view-updates", "#panel-drawer", "#view-own-profile .profile-hero"];
   // Subtrees iconizeUI must NEVER touch: message text, user names, previews,
   // reactions, the emoji picker, and hint text that may quote a message.
-  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title";
+  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, #media-viewer-name, #media-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title";
   function iconizeTextNode(tn) {
     var txt = tn.nodeValue; if (!txt) return;
     // Longest keys first so multi-emoji keys (👤➕, ✓✓) win over their first char.
@@ -726,6 +726,21 @@
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.remove("active"); });
     ["view-settings", "view-own-profile", "view-profile"].forEach(function (v) { $(v).classList.remove("active"); });
     $(id).classList.add("active");
+  }
+  // Notification tap destination (2026-12-02): a tapped notification must
+  // land on the Chat V2 HOME (chat list) — never straight inside a chat.
+  function goHome() {
+    try { closeMediaViewer(); } catch (e) {}
+    try { closeLinkViewer(); } catch (e) {}
+    if (state.openConv) {
+      try { publishTyping("none"); } catch (e) {}
+      try { clearTypingIndicator(); } catch (e) {}
+      state.openConv = null;
+      try { stopThreadPoll(); } catch (e) {}
+      if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; }
+    }
+    switchTab("chats");
+    renderChats();
   }
 
   // ---------- conversations (server is source of truth; bare array) ----------
@@ -1234,9 +1249,36 @@
   }
   // ---------- full-screen media viewer + in-app link viewer ----------
   var viewerState = { src: null, kind: null, name: null };
-  function openMediaViewer(src, kind, caption, name) {
+  // ---------- WhatsApp-style media viewer ----------
+  // Top bar: back + sender/time + save + forward + more. Tap the media to
+  // hide/show the UI. Image: pinch to zoom (1x–4x) + double-tap 1x/2x,
+  // one-finger pan while zoomed. Save downloads the file (Android: lands
+  // in Downloads, visible in the gallery app).
+  var viewerZoom = { scale: 1, x: 0, y: 0 };
+  function viewerApplyZoom() {
+    var im = $("media-viewer-body").querySelector("img");
+    if (im) im.style.transform = "translate(" + viewerZoom.x + "px," + viewerZoom.y + "px) scale(" + viewerZoom.scale + ")";
+  }
+  function viewerResetZoom() { viewerZoom = { scale: 1, x: 0, y: 0 }; var im = $("media-viewer-body").querySelector("img"); if (im) im.style.transform = ""; }
+  function viewerSave() {
+    if (!viewerState.src) return;
+    var btn = $("media-viewer-download");
+    downloadWithProgress(viewerState.src, function () {}).then(function (blob) {
+      if (!blob) return;
+      triggerBlobDownload(blob, viewerState.name || "media");
+      if (btn) { var old = btn.innerHTML; btn.innerHTML = "✓"; setTimeout(function () { btn.innerHTML = old; }, 1500); }
+    });
+  }
+  function viewerForward() {
+    var m = viewerState.msg; if (!m) return;
+    closeMediaViewer();
+    forwardMessages([m]);
+  }
+  function openMediaViewer(src, kind, caption, name, meta) {
     if (!src) return;
-    viewerState = { src: src, kind: kind, name: name || "media" };
+    meta = meta || {};
+    viewerState = { src: src, kind: kind, name: name || "media", msg: meta.msg || null };
+    viewerResetZoom();
     var body = $("media-viewer-body"); body.innerHTML = "";
     if (kind === "video") {
       var v = document.createElement("video");
@@ -1247,8 +1289,11 @@
       im.src = src; im.alt = "";
       body.appendChild(im);
     }
+    $("media-viewer-name").textContent = meta.sender || (name || "Media");
+    $("media-viewer-time").textContent = meta.when ? fmtDateTime(meta.when) : "";
     $("media-viewer-cap").textContent = caption || "";
     $("media-viewer").classList.remove("hidden");
+    $("media-viewer").classList.remove("mv-ui-hidden");
     pushOverlayState();
   }
   function closeMediaViewer() {
@@ -1256,9 +1301,54 @@
     var v = $("media-viewer-body").querySelector("video");
     if (v) { try { v.pause(); } catch (e) {} }
     $("media-viewer").classList.add("hidden");
+    $("media-viewer").classList.remove("mv-ui-hidden");
     $("media-viewer-body").innerHTML = "";
-    viewerState = { src: null, kind: null, name: null };
+    viewerState = { src: null, kind: null, name: null, msg: null };
+    viewerResetZoom();
     consumeOverlayState();
+  }
+  // Pinch / double-tap zoom + tap-to-hide-UI on the viewer media area.
+  function armMediaViewerGestures() {
+    var body = $("media-viewer-body"); if (!body || body._gesturesArmed) return; body._gesturesArmed = true;
+    var pointers = {}, pinchStart = 0, pinchScale = 1, lastTap = 0, tapTimer = null, panStart = null;
+    function pdist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+    body.addEventListener("touchstart", function (ev) {
+      for (var i = 0; i < ev.changedTouches.length; i++) { var t = ev.changedTouches[i]; pointers[t.identifier] = { x: t.clientX, y: t.clientY }; }
+      var keys = Object.keys(pointers);
+      if (keys.length === 2) { pinchStart = pdist(pointers[keys[0]], pointers[keys[1]]); pinchScale = viewerZoom.scale; var im = body.querySelector("img"); if (im) im.classList.add("mv-zooming"); }
+      else if (keys.length === 1) panStart = { x: pointers[keys[0]].x - viewerZoom.x, y: pointers[keys[0]].y - viewerZoom.y };
+    }, { passive: true });
+    body.addEventListener("touchmove", function (ev) {
+      for (var i = 0; i < ev.changedTouches.length; i++) { var t = ev.changedTouches[i]; if (pointers[t.identifier]) pointers[t.identifier] = { x: t.clientX, y: t.clientY }; }
+      var keys = Object.keys(pointers);
+      var im = body.querySelector("img");
+      if (keys.length === 2 && pinchStart > 0 && im) {
+        viewerZoom.scale = Math.min(4, Math.max(1, pinchScale * pdist(pointers[keys[0]], pointers[keys[1]]) / pinchStart));
+        viewerApplyZoom();
+      } else if (keys.length === 1 && panStart && viewerZoom.scale > 1 && im) {
+        viewerZoom.x = pointers[keys[0]].x - panStart.x; viewerZoom.y = pointers[keys[0]].y - panStart.y; viewerApplyZoom();
+      }
+      if (viewerZoom.scale > 1) ev.preventDefault();
+    }, { passive: false });
+    var endTouch = function (ev) {
+      for (var i = 0; i < ev.changedTouches.length; i++) delete pointers[ev.changedTouches[i].identifier];
+      var im = body.querySelector("img"); if (im) im.classList.remove("mv-zooming");
+      if (Object.keys(pointers).length === 0) {
+        if (viewerZoom.scale <= 1) { viewerZoom.x = 0; viewerZoom.y = 0; viewerApplyZoom(); }
+        var now = Date.now();
+        if (now - lastTap < 300) {
+          if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; }
+          if (im) { viewerZoom.scale = viewerZoom.scale > 1 ? 1 : 2; viewerZoom.x = 0; viewerZoom.y = 0; viewerApplyZoom(); }
+          lastTap = 0;
+        } else {
+          lastTap = now;
+          tapTimer = setTimeout(function () { $("media-viewer").classList.toggle("mv-ui-hidden"); tapTimer = null; }, 280);
+        }
+        panStart = null;
+      }
+    };
+    body.addEventListener("touchend", endTouch);
+    body.addEventListener("touchcancel", endTouch);
   }
   function openLinkViewer(url) {
     if (!url) return;
@@ -1294,7 +1384,8 @@
     node.querySelectorAll("[data-viewer-src]").forEach(function (el) {
       el.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        openMediaViewer(el.getAttribute("data-viewer-src"), el.getAttribute("data-viewer-kind"), el.getAttribute("data-viewer-cap"), fileNameOf(m));
+        var mine = me && String(m.senderId) === String(me.id);
+        openMediaViewer(el.getAttribute("data-viewer-src"), el.getAttribute("data-viewer-kind"), el.getAttribute("data-viewer-cap"), fileNameOf(m), { sender: mine ? "You" : (m.senderName || "Someone"), when: m.createdAt, msg: m });
       });
     });
     // File card (APK / document): tap downloads it (with MB progress) and
@@ -1584,13 +1675,13 @@
     var m = selFirst(); if (!m) return;
     showSheet($("delete-sheet"));
   }
-  function selForward() {
+  // Forward one or more messages (selection mode AND the media viewer share it).
+  function forwardMessages(msgs) {
     var list = $("forward-list"); list.innerHTML = "";
     state.conversations.forEach(function (c) {
       var row = document.createElement("div"); row.className = "chat-row";
       row.innerHTML = '<div class="avatar">' + esc(initials(displayName(c))) + '</div><div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(displayName(c)) + "</span></div></div>";
       row.addEventListener("click", function () {
-        var msgs = selMessages();
         hideSheets(); clearSelection();
         (function next(i) {
           if (i >= msgs.length) { openChat(c); return; }
@@ -1602,6 +1693,7 @@
     });
     showSheet($("forward-sheet"));
   }
+  function selForward() { forwardMessages(selMessages()); }
   var nextViewOnce = false; // set by the send long-press menu
   var msgMenuTarget = null;
   function openMsgMenu(c, m, mine) {
@@ -1635,6 +1727,38 @@
     });
   }
 
+  // Search result card: X clears it, and a left/right swipe dismisses it
+  // (the full chat list comes back — the search never filtered the list).
+  function clearSearchResult() {
+    var box = $("contact-search-result");
+    if (!box) return;
+    box.classList.add("hidden"); box.innerHTML = ""; box.style.transform = ""; box.style.opacity = "";
+    var input = $("contact-search-input"); if (input) input.value = "";
+    renderChats();
+  }
+  function armSearchDismiss(box) {
+    if (!box || box._dismissArmed) return; box._dismissArmed = true;
+    var sx = 0, dx = 0, dragging = false;
+    box.addEventListener("touchstart", function (ev) { var t = ev.touches[0]; if (t) { sx = t.clientX; dx = 0; dragging = true; box.classList.remove("dismissing"); } }, { passive: true });
+    box.addEventListener("touchmove", function (ev) { if (!dragging) return; var t = ev.touches[0]; if (!t) return; dx = t.clientX - sx; if (Math.abs(dx) > 8) box.style.transform = "translateX(" + dx + "px)"; }, { passive: true });
+    var end = function () {
+      if (!dragging) return; dragging = false;
+      if (Math.abs(dx) > 70) {
+        box.classList.add("dismissing");
+        box.style.transform = "translateX(" + (dx > 0 ? "110%" : "-110%") + ")"; box.style.opacity = "0";
+        setTimeout(function () { box.style.transform = ""; box.style.opacity = ""; clearSearchResult(); }, 220);
+      } else box.style.transform = "";
+      dx = 0;
+    };
+    box.addEventListener("touchend", end);
+    box.addEventListener("touchcancel", end);
+  }
+  function addSearchClearBtn(box) {
+    var x = document.createElement("button"); x.className = "sr-x"; x.type = "button"; x.setAttribute("aria-label", "Clear search"); x.textContent = "✕";
+    x.addEventListener("click", function (ev) { ev.stopPropagation(); clearSearchResult(); });
+    box.appendChild(x);
+    armSearchDismiss(box);
+  }
   // ---------- exact search: username OR email; found card -> server DM ----------
   function searchUser() {
     var input = $("contact-search-input");
@@ -1653,10 +1777,12 @@
         box.innerHTML = "";
         var row = document.createElement("div"); row.className = "found";
         row.innerHTML = '<div class="avatar">' + esc(initials(user.name || user.username)) + '</div><div><strong>' + esc(user.name || user.username) + '</strong><br /><span class="hint">@' + esc(user.username || "") + (user.email ? " · " + esc(user.email) : "") + '</span></div>';
-        row.addEventListener("click", function () { box.classList.add("hidden"); input.value = ""; startChatWith(user); });
+        row.addEventListener("click", function () { clearSearchResult(); startChatWith(user); });
         box.appendChild(row);
+        addSearchClearBtn(box);
       } else {
         box.innerHTML = '<span class="notfound">user not found</span>';
+        addSearchClearBtn(box);
       }
     });
   }
@@ -1817,7 +1943,9 @@
     } catch (e) {}
     try {
       if ("Notification" in window && Notification.permission === "granted" && !navigator.serviceWorker.controller) {
-        new Notification(payload.title, { body: payload.body, tag: payload.tag });
+        var nn = new Notification(payload.title, { body: payload.body, tag: payload.tag });
+        // Tap the notification -> Chat V2 HOME (chat list), never a chat.
+        nn.onclick = function () { try { window.focus(); } catch (e) {} goHome(); try { nn.close(); } catch (e) {} };
       }
     } catch (e) {}
   }
@@ -2652,8 +2780,8 @@
     items.slice(0, 12).forEach(function (m) {
       var cell = document.createElement("div");
       cell.className = "pm-cell";
-      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || ""); }); }
-      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || ""); }); }
+      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
+      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
       else { cell.innerHTML = svgIcon("link"); cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
       grid.appendChild(cell);
     });
@@ -2965,7 +3093,7 @@
   }
   function openAppearanceSheet() {
     var a = lsGet("appearance") || {};
-    $("app-theme").value = a.theme || "light";
+    $("app-theme").value = a.theme || "dark"; // dark is the default theme
     $("chat-tint").value = a.tint || "default";
     $("font-size-range").value = String(a.fontSize || 16);
     $("font-size-val").textContent = (a.fontSize || 16) + "px";
@@ -2973,7 +3101,15 @@
   }
   function applyAppearance() {
     var a = lsGet("appearance") || {};
-    document.body.classList.toggle("dark", a.theme === "dark");
+    // DARK is the default theme (WhatsApp dark, 2026-12-02). Light is still
+    // available in Settings > Appearance — it only applies when chosen.
+    var theme = a.theme || "dark";
+    document.body.classList.toggle("dark", theme === "dark");
+    // System bars blend: paint the status bar the same colour as the app
+    // (dark #111b21 / light #ffffff) so there is no visible cut.
+    var mc = document.getElementById("meta-theme-color");
+    if (mc) mc.setAttribute("content", theme === "dark" ? "#111b21" : "#ffffff");
+    try { document.documentElement.style.colorScheme = theme === "dark" ? "dark" : "light"; } catch (e) {}
     var tb = $("thread-body");
     if (tb) { tb.classList.remove("tint-green", "tint-blue", "tint-purple"); if (a.tint && a.tint !== "default") tb.classList.add("tint-" + a.tint); }
     document.body.style.setProperty("--msg-size", (a.fontSize || 16) + "px");
@@ -3166,7 +3302,7 @@
     var menuTop = $("btn-menu-top");
     if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); showSheet($("top-menu")); });
     document.querySelectorAll("#top-menu [data-top-act]").forEach(function (b) { b.addEventListener("click", function () { handleTopMenu(b.dataset.topAct); }); });
-    $("my-avatar").addEventListener("click", openSettingsPage);
+    var ma = $("my-avatar"); if (ma) ma.addEventListener("click", openSettingsPage);
     // Contact search (username OR email)
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
@@ -3314,10 +3450,19 @@
     $("reply-preview-cancel").addEventListener("click", clearReply);
     // Media viewer / link viewer
     $("media-viewer-close").addEventListener("click", closeMediaViewer);
-    $("media-viewer-download").addEventListener("click", function () {
-      if (!viewerState.src) return;
-      downloadWithProgress(viewerState.src, function () {}).then(function (blob) { if (blob) triggerBlobDownload(blob, viewerState.name || "media"); });
+    $("media-viewer-download").addEventListener("click", viewerSave);
+    $("media-viewer-forward").addEventListener("click", viewerForward);
+    $("media-viewer-more").addEventListener("click", function () { showSheet($("viewer-menu-sheet")); });
+    document.querySelectorAll("#viewer-menu-sheet [data-viewer-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var act = b.dataset.viewerAct; hideSheets();
+        if (act === "save") viewerSave();
+        else if (act === "forward") viewerForward();
+        else if (act === "share") { if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
+        else if (act === "info") showModal("Media info", "<p><strong>File:</strong> " + esc(viewerState.name || "Media") + "<br /><strong>Type:</strong> " + esc(viewerState.kind || "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
+      });
     });
+    armMediaViewerGestures();
     $("link-viewer-close").addEventListener("click", closeLinkViewer);
     $("link-viewer-chrome").addEventListener("click", function () { openInChrome($("link-viewer-url").textContent); });
     // Status viewer
@@ -3589,8 +3734,7 @@
         $("main").classList.remove("hidden");
         buildPanelMenu(); // re-build now that me is known (Channels: main admin only)
         renderMyAvatar();
-        $("my-presence").textContent = navigator.onLine ? "online" : "offline";
-        $("my-presence").classList.toggle("presence-online", navigator.onLine);
+        var mp2 = $("my-presence"); if (mp2) { mp2.textContent = navigator.onLine ? "online" : "offline"; mp2.classList.toggle("presence-online", navigator.onLine); }
         renderChats(); renderCalls(); renderUpdates();
         loadContacts();
         registerSW();
