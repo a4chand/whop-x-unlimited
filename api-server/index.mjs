@@ -70614,6 +70614,7 @@ var usersTable = pgTable("users", {
   password: text("password").notNull(),
   name: text("name").notNull(),
   avatarUrl: text("avatar_url"),
+  phone: text("phone"),
   role: text("role").notNull().default("user"),
   adminLevel: text("admin_level"),
   // null = limited admin, 'super' = super admin
@@ -73393,6 +73394,9 @@ async function ensureChatV2() {
     // Profile DP: users.avatar_url is the panel-wide DP column (dashboard +
     // chat peers read it via toPublic / chatV2PublicUser). Additive only.
     await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "avatar_url" text`);
+    // Profile phone: users.phone is the Chat V2 "Phone" row (own profile
+    // only — returned by GET /me and nowhere else). Additive only.
+    await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "phone" text`);
     await db.execute(sql`
         CREATE TABLE IF NOT EXISTS "chat_v2_channels" (
           "id" serial PRIMARY KEY NOT NULL,
@@ -73559,17 +73563,19 @@ function chatV2HttpError(status, message) {
 }
 function chatV2PublicUser(u) {
   if (!u) return null;
-  return { id: u.id, username: u.name, name: u.name, email: u.email, role: u.role, dpUrl: u.avatarUrl || null };
+  // Username-only display (2026-12-03): NO email ever leaves the server on
+  // any Chat V2 endpoint, and no phone either — the phone is self-only
+  // (GET /me adds it for the logged-in user only).
+  return { id: u.id, username: u.name, name: u.name, role: u.role, dpUrl: u.avatarUrl || null };
 }
 async function chatV2FindUserByUsernameExact(username) {
+  // Username-only (2026-12-03): the panel name IS the username. Email and
+  // email local-part matches were removed — a Gmail must never be usable
+  // to find a user, and no Chat V2 response ever carries an email.
   const q = String(username || "").trim().toLowerCase();
   if (!q) return null;
   const [byName] = await db.select().from(usersTable).where(sql`lower(${usersTable.name}) = ${q}`).limit(1);
-  if (byName) return byName;
-  const [byEmail] = await db.select().from(usersTable).where(sql`lower(${usersTable.email}) = ${q}`).limit(1);
-  if (byEmail) return byEmail;
-  const [byLocal] = await db.select().from(usersTable).where(sql`lower(split_part(${usersTable.email}, '@', 1)) = ${q}`).limit(1);
-  return byLocal || null;
+  return byName || null;
 }
 // Block helpers: a block is one-directional (blocker -> blocked), but DM
 // create / message send treat either direction as a wall.
@@ -73945,16 +73951,24 @@ var chatV2_default = (() => {
   // "username" other users search for is this panel users.name field.
   router.get("/me", requireAuth, async (req, res) => {
     const u = req.user;
-    res.json({ ...chatV2PublicUser(u), isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true });
+    // Phone is self-only: returned here (own profile) and nowhere else.
+    res.json({ ...chatV2PublicUser(u), phone: u.phone || null, isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true });
   });
-  // GET /search?username= (also ?q= / ?email=) — EXACT match only: panel
-  // users.name, full email, or the email local-part before '@',
-  // case-insensitive. At most ONE match; unknown or partial names return
-  // {user:null}. Users I blocked are never returned. No endpoint lists users.
+  // GET /search?username= (also ?q=) — EXACT username match only (panel
+  // users.name), case-insensitive. At most ONE match; unknown or partial
+  // names return {user:null}. Users I blocked are never returned. No
+  // endpoint lists users, and no response carries an email.
   router.get("/search", requireAuth, async (req, res) => {
     try {
-      const q = ["username", "q", "email"].map((k) => (typeof req.query[k] === "string" ? req.query[k].trim() : "")).find((v) => v) || "";
+      const q = ["username", "q"].map((k) => (typeof req.query[k] === "string" ? req.query[k].trim() : "")).find((v) => v) || "";
       if (!q) {
+        // Email lookup was removed (2026-12-03): an ?email= query can never
+        // match anyone — answer {user:null}, not an error, so a stale
+        // client just sees "user not found".
+        if (typeof req.query.email === "string" && req.query.email.trim()) {
+          res.json({ user: null });
+          return;
+        }
         res.status(400).json({ error: "username query is required" });
         return;
       }
@@ -73966,7 +73980,7 @@ var chatV2_default = (() => {
           return;
         }
       }
-      res.json({ user: found ? { id: found.id, username: found.name, name: found.name, email: found.email } : null });
+      res.json({ user: found ? { id: found.id, username: found.name, name: found.name } : null });
     } catch (err) {
       logger.error({ err }, "Chat V2 search failed");
       res.status(500).json({ error: "Search failed" });
@@ -74542,7 +74556,7 @@ var chatV2_default = (() => {
       res.json(rows.filter((r) => userById.has(r.peerId)).map((r) => {
         const u = userById.get(r.peerId);
         const customName = r.customName ? String(r.customName).trim() : "";
-        return { peerId: r.peerId, username: u.name, name: customName || u.name, email: u.email, customName };
+        return { peerId: r.peerId, username: u.name, name: customName || u.name, customName };
       }));
     } catch (err) {
       logger.error({ err }, "Failed to list Chat V2 contacts");
@@ -74577,7 +74591,7 @@ var chatV2_default = (() => {
       } else {
         await db.insert(chatV2ContactsTable).values({ userId: me.id, peerId, customName: name }).onConflictDoNothing();
       }
-      res.json({ peerId, username: peer.name, name: name || peer.name, email: peer.email, customName: name });
+      res.json({ peerId, username: peer.name, name: name || peer.name, customName: name });
     } catch (err) {
       logger.error({ err }, "Failed to save Chat V2 contact name");
       res.status(500).json({ error: "Could not save contact name" });
@@ -74634,7 +74648,7 @@ var chatV2_default = (() => {
       const userById = new Map(users.map((u) => [u.id, u]));
       res.json(rows.filter((r) => userById.has(r.blockedUserId)).map((r) => {
         const u = userById.get(r.blockedUserId);
-        return { userId: r.blockedUserId, username: u.name, name: u.name, email: u.email };
+        return { userId: r.blockedUserId, username: u.name, name: u.name };
       }));
     } catch (err) {
       logger.error({ err }, "Failed to list Chat V2 blocked users");
@@ -75114,19 +75128,22 @@ var chatV2_default = (() => {
     }
   });
 
-  // ---------- profile: DP / username / name, persisted server-side ----------
+  // ---------- profile: DP / username / name / phone, persisted server-side ----------
   // Chat V2 has no separate username: the stored panel name IS the username
   // (search + /me return name as username). Saving here updates users.name
-  // (+ avatar_url for the DP), so /api/auth/me — the panel home dashboard —
-  // and every chat peer view show the new values immediately. A name that
-  // another user already has exactly is rejected (exact-username search
-  // would become ambiguous). dpUrl "" clears the DP.
+  // (+ avatar_url for the DP, phone for the own-profile Phone row), so
+  // /api/auth/me — the panel home dashboard — and every chat peer view show
+  // the new values immediately. A name that another user already has exactly
+  // is rejected (exact-username search would become ambiguous). dpUrl ""
+  // clears the DP; phone "" clears the phone. The phone is returned only
+  // to its owner (GET /me / POST /profile responses) — never to peers.
   async function chatV2SaveProfile(user, body) {
     const name = typeof body?.name === "string" ? body.name.trim().slice(0, 100) : "";
     const username = typeof body?.username === "string" ? body.username.trim().slice(0, 100) : "";
     const dpUrl = typeof body?.dpUrl === "string" ? body.dpUrl.trim().slice(0, 1000) : "";
+    const phone = typeof body?.phone === "string" ? body.phone.trim().slice(0, 30) : undefined;
     const nextName = username || name;
-    if (!nextName && body?.dpUrl === undefined) throw chatV2HttpError(400, "Nothing to update");
+    if (!nextName && body?.dpUrl === undefined && body?.phone === undefined) throw chatV2HttpError(400, "Nothing to update");
     if (nextName) {
       const [clash] = await db.select({ id: usersTable.id }).from(usersTable).where(sql`lower(${usersTable.name}) = ${nextName.toLowerCase()}`);
       if (clash && clash.id !== user.id) throw chatV2HttpError(409, "That username is already taken");
@@ -75135,9 +75152,10 @@ var chatV2_default = (() => {
     if (nextName) patch.name = nextName;
     if (dpUrl) patch.avatarUrl = dpUrl;
     else if (body?.dpUrl === "") patch.avatarUrl = null;
+    if (phone !== undefined) patch.phone = phone || null;
     const [updated] = await db.update(usersTable).set(patch).where(eq(usersTable.id, user.id)).returning();
     if (!updated) throw chatV2HttpError(404, "User not found");
-    return { ...chatV2PublicUser(updated), dpUrl: updated.avatarUrl || null, isMainAdmin: isMainAdminUser(updated) };
+    return { ...chatV2PublicUser(updated), phone: updated.phone || null, dpUrl: updated.avatarUrl || null, isMainAdmin: isMainAdminUser(updated) };
   }
   async function chatV2ProfileRoute(req, res) {
     try {

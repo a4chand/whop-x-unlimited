@@ -1,10 +1,14 @@
 /* A4CHAND Chat V2 — standalone frontend (rewrite).
  * Uses the panel session (Bearer a4s_token from localStorage). NO separate
- * login. NO open user list: contact only by exact username or email search.
+ * login. NO open user list: contact only by exact username search.
+ * NO email is ever displayed anywhere in Chat V2 — not your own, not a
+ * contact's: profile, search results, contacts, chat header and settings
+ * show the username only. The phone number is shown only on your OWN
+ * profile (Edit Profile), never on anyone else's.
  *
  * BACKEND CONTRACT (api-server /api/chat-v2/* + /api/notifications/*):
- *   GET  /api/chat-v2/me                                  -> {id,username,name,email,isMainAdmin}
- *   GET  /api/chat-v2/search?username=|q=|email=          -> {user:{id,username,name,email}|null}
+ *   GET  /api/chat-v2/me                                  -> {id,username,name,phone,isMainAdmin} (phone: own number only; NO email)
+ *   GET  /api/chat-v2/search?username=|q=                 -> {user:{id,username,name}|null} (username-only; NO email)
  *   POST /api/chat-v2/conversations {username}            -> 201 DM (200 existing); {type:"group",title,usernames,bio,dpUrl} -> 201
  *   GET  /api/chat-v2/conversations                       -> BARE ARRAY of shaped conversations
  *   GET  /api/chat-v2/conversations/:id/messages          -> {messages:[{id,conversationId,senderId,senderName,body,mediaType,mediaUrl,viewOnce,viewedOnce,durationSec,status:"sent"|"delivered"|"read",edited,editedAt,replyTo,createdAt}],hasMore}
@@ -30,13 +34,13 @@
  *   POST /api/chat-v2/calls/:id/offer {sdp} (caller); POST .../answer {sdp} (callee)
  *   POST /api/chat-v2/calls/:id/ice {candidate}
  *   POST /api/chat-v2/upload (multipart file) -> 201 {url,filename,mimeType,size}; GET /api/chat-v2/media/:file (?audio=1 serves legacy .webm voice as audio/webm)
- *   POST /api/chat-v2/profile {name?,username?,dpUrl?} -> saved panel user (name IS username; dpUrl -> avatar_url)
+ *   POST /api/chat-v2/profile {name?,username?,dpUrl?,phone?} -> saved panel user (name IS username; dpUrl -> avatar_url; phone -> own Phone row)
  *   POST /api/chat-v2/presence/offline -> {ok,isOnline:false,lastSeen} (pagehide, keepalive)
  *   GET  /api/chat-v2/channels; GET /api/chat-v2/channels/:id/messages; POST /api/chat-v2/channels/:id/messages {body,...} (main admin only)
  *   GET  /api/chat-v2/presence/:userId -> {userId,lastSeen,isOnline}
  *   POST /api/chat-v2/presence/heartbeat -> {ok,isOnline:true,lastSeen}
  *   POST /api/chat-v2/push/subscribe {fcmToken,platform?}
- *   GET  /api/chat-v2/contacts -> [{peerId,username,name,email,customName}]
+ *   GET  /api/chat-v2/contacts -> [{peerId,username,name,customName}] (NO email)
  *   POST /api/chat-v2/contacts/:peerId {name}            (rename; empty clears)
  *   POST /api/chat-v2/block {userId}; POST /api/chat-v2/unblock {userId}; GET /api/chat-v2/blocked
  *   GET  /api/notifications; GET /api/notifications/pending
@@ -67,7 +71,6 @@
  */
 (function () {
   "use strict";
-  var ADMIN_EMAIL = "aymen4chand@gmail.com";
   var TOKEN_KEYS = ["a4s_token", "token"];
   var POLL_MS = 5000, HEARTBEAT_MS = 10000, THREAD_POLL_MS = 2000, CALL_POLL_MS = 2000;
   var STUN = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
@@ -140,7 +143,7 @@
 
   // ---------- per-user local store: ONLY the net-off outbox ----------
   // Key includes the logged-in user id; a different owner wipes the old data.
-  var me = null; // {id,username,name,email,isMainAdmin}
+  var me = null; // {id,username,name,phone,isMainAdmin} — NO email anywhere in Chat V2
   var OWNER_KEY = "a4cv2:owner";
   function outboxKey() { return "a4cv2:" + (me && me.id ? me.id : "anon") + ":outbox"; }
   function loadOutbox() {
@@ -729,7 +732,7 @@
   }
   function buildPanelMenu() {
     var list = $("panel-menu-list"); list.innerHTML = "";
-    var isMainAdmin = (me && me.isMainAdmin) || (me && me.email && me.email.toLowerCase() === ADMIN_EMAIL);
+    var isMainAdmin = !!(me && me.isMainAdmin); // server decides (GET /me); no email fallback
     PANEL_MENU.forEach(function (item) {
       if (item[3] && !isMainAdmin) return; // Channels: main admin only, like the panel
       if (item[2]) {
@@ -2203,7 +2206,8 @@
     box.appendChild(x);
     armSearchDismiss(box);
   }
-  // ---------- exact search: username OR email; found card -> server DM ----------
+  // ---------- exact search: username ONLY; found card -> server DM ----------
+  // No email search, no email shown: the found card shows name + @username.
   function searchUser() {
     var input = $("contact-search-input");
     var q = input.value.trim();
@@ -2211,16 +2215,13 @@
     if (!q) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     box.innerHTML = '<span class="hint">Searching…</span>';
-    // email param handling: full email (or local-part) goes as email=, otherwise username=
-    var url = q.indexOf("@") >= 0
-      ? "/api/chat-v2/search?email=" + encodeURIComponent(q)
-      : "/api/chat-v2/search?username=" + encodeURIComponent(q) + "&q=" + encodeURIComponent(q);
+    var url = "/api/chat-v2/search?username=" + encodeURIComponent(q) + "&q=" + encodeURIComponent(q);
     api(url).then(function (j) {
       var user = j && (j.user || null);
-      if (user && (user.username || user.email)) {
+      if (user && user.username) {
         box.innerHTML = "";
         var row = document.createElement("div"); row.className = "found";
-        row.innerHTML = '<div class="avatar">' + esc(initials(user.name || user.username)) + '</div><div><strong>' + esc(user.name || user.username) + '</strong><br /><span class="hint">@' + esc(user.username || "") + (user.email ? " · " + esc(user.email) : "") + '</span></div>';
+        row.innerHTML = '<div class="avatar">' + esc(initials(user.name || user.username)) + '</div><div><strong>' + esc(user.name || user.username) + '</strong><br /><span class="hint">@' + esc(user.username || "") + '</span></div>';
         row.addEventListener("click", function () { clearSearchResult(); startChatWith(user); });
         box.appendChild(row);
         addSearchClearBtn(box);
@@ -2788,7 +2789,7 @@
       statusItems = items.filter(function (s) { return now - new Date(s.createdAt || s.at || s.expiresAt).getTime() < 86400000; });
       renderStatusList();
     });
-    var isAdmin = (me && me.isMainAdmin) || (me && me.email && me.email.toLowerCase() === ADMIN_EMAIL);
+    var isAdmin = !!(me && me.isMainAdmin); // server decides (GET /me); no email fallback
     $("channel-admin-box").classList.toggle("hidden", !isAdmin);
     renderChannels(false);
   }
@@ -4244,7 +4245,7 @@
       setProfileTab("members");
     } else {
       var peer = peerOf(c);
-      $("profile-sub").textContent = (peer && peer.username ? "@" + peer.username : "") + (peer && peer.email ? " · " + peer.email : "");
+      $("profile-sub").textContent = (peer && peer.username ? "@" + peer.username : ""); // username only — never an email
       var pr = peer && state.presence[String(peer.id)];
       $("profile-lastseen").textContent = pr ? (pr.isOnline ? "online" : fmtLastSeen(pr.lastSeen)) : (peer ? fmtLastSeen(peer.lastSeen) : "");
       $("profile-desc-wrap").classList.add("hidden");
@@ -4441,7 +4442,7 @@
   function openSettingsRow(kind) {
     if (kind === "subscriptions") { showModal("Subscriptions", "<p>Coming soon — no premium plans in Chat V2 yet.</p>", "OK"); return; }
     if (kind === "linked") { showModal("Linked devices", "<p>Coming soon.</p>", "OK"); return; }
-    if (kind === "account") { showModal("Account", "<p>Your account is the panel login" + (me && me.email ? " (" + esc(me.email) + ")" : "") + ". Change it from the panel, not from Chat V2.</p>", "OK"); return; }
+    if (kind === "account") { showModal("Account", "<p>Your account is the panel login. Change it from the panel, not from Chat V2.</p>", "OK"); return; }
     if (kind === "privacy") { openPrivacySheet(); return; }
     if (kind === "lists") { openListsSheet(); return; }
     if (kind === "chats") { openChatsSettings(); return; }
@@ -4630,7 +4631,7 @@
     $("ownp-name").textContent = (me && me.name) || "—";
     $("ownp-about").textContent = lsGet("about").text || "Set About";
     $("ownp-username").textContent = (me && me.username) ? "@" + me.username : "Reserve username";
-    $("ownp-phone").textContent = (me && me.email) || "—";
+    $("ownp-phone").textContent = (me && me.phone) || "Add number"; // own saved number only — never an email, never another user's number
     var links = lsGet("links").items || [];
     $("ownp-links").textContent = links.length ? links.join(", ") : "Add links";
     $("ownp-note").textContent = "";
@@ -4702,7 +4703,7 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-overlay").addEventListener("click", closeDrawer);
     // Header
-    $("btn-camera").addEventListener("click", function () { switchTab("calls"); showModal("New call", "<p>Search an exact username or email first, then call from their chat.</p>", "OK"); });
+    $("btn-camera").addEventListener("click", function () { switchTab("calls"); showModal("New call", "<p>Search an exact username first, then call from their chat.</p>", "OK"); });
     // Top-right three-dot (home header) opens ONLY the small V2 menu:
     // Link Device + Edit. The green hamburger (top-left) is the one that
     // opens the real panel sidebar drawer. There is NO three-dot in the
@@ -4711,7 +4712,7 @@
     if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); showSheet($("top-menu")); });
     document.querySelectorAll("#top-menu [data-top-act]").forEach(function (b) { b.addEventListener("click", function () { handleTopMenu(b.dataset.topAct); }); });
     var ma = $("my-avatar"); if (ma) ma.addEventListener("click", openSettingsPage);
-    // Contact search (username OR email)
+    // Contact search (username only)
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
@@ -5090,6 +5091,16 @@
         var v = $("ownp-username-input").value.trim(); if (v) saveProfileFields({ username: v }, $("ownp-note"));
       });
     });
+    // Phone row (own number only): tap to add/change it; it is saved on the
+    // server and shown again every time Settings / Profile is opened.
+    // Empty + Save clears it. Nobody else ever sees this number.
+    var ownpPhoneRow = $("ownp-phone-row");
+    if (ownpPhoneRow) ownpPhoneRow.addEventListener("click", function () {
+      showModal("Phone", '<input id="ownp-phone-input" type="tel" inputmode="tel" value="' + esc(me && me.phone || "") + '" placeholder="e.g. +92 300 1234567" />', "Save", function () {
+        var v = $("ownp-phone-input").value.trim();
+        saveProfileFields({ phone: v }, $("ownp-note"));
+      });
+    });
     $("ownp-links-row").addEventListener("click", function () {
       showModal("Links", '<input id="ownp-link-input" type="text" placeholder="https://…" />', "Add", function () {
         var v = $("ownp-link-input").value.trim(); if (!v) return;
@@ -5162,12 +5173,12 @@
     // Auth gate
     if (!getToken()) { showGate(); return; }
     api("/api/auth/me").then(function (j) {
-      if (!j || (!j.email && !j.user)) { showGate(); return; }
+      if (!j || (!j.user && !j.id)) { showGate(); return; } // panel /api/auth/me: flat user ({id}) or {user}
       var authUser = j.user || j;
       // Identity from the chat-v2 contract; fall back to the panel auth user.
       api("/api/chat-v2/me").then(function (m2) {
         me = m2 || authUser;
-        me.username = me.username || (me.email ? me.email.split("@")[0] : "");
+        me.username = me.username || me.name || "";
         outbox = loadOutbox(); // per-user key; wipes the previous account's outbox
         $("main").classList.remove("hidden");
         buildPanelMenu(); // re-build now that me is known (Channels: main admin only)

@@ -135,7 +135,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
       <div id="panel-menu-list" class="drawer-list"></div>
     </nav>
 
-    <!-- Exact-username / email contact search (WhatsApp-style search pill) -->
+    <!-- Exact-username contact search (WhatsApp-style search pill) -->
     <div id="contact-search" class="contact-search">
       <div class="search-pill">
         <span class="mag">🔍</span>
@@ -160,7 +160,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
       <!-- CHATS -->
       <section id="view-chats" class="view active">
         <div id="chat-list" class="chat-list"></div>
-        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username or email above to start chatting.</div>
+        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username above to start chatting.</div>
       </section>
 
       <!-- UPDATES: Status then Channels -->
@@ -408,7 +408,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
             <div class="pr-body"><div class="pr-title">Clear chat</div></div>
           </div>
         </div>
-        <p class="profile-note">A4CHAND Chat V2 — original A4CHAND branding. This profile is the contact's panel account (username / email), not a phone number.</p>
+        <p class="profile-note">A4CHAND Chat V2 — original A4CHAND branding. This profile is the contact's panel account (username only).</p>
       </section>
       <!-- SETTINGS -->
       <section id="view-settings" class="view">
@@ -454,7 +454,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
           <div class="profile-row" id="ownp-name-row"><span class="pr-ico">👤</span><div class="pr-body"><div class="pr-title">Name</div><div class="pr-sub" id="ownp-name">—</div></div></div>
           <div class="profile-row" id="ownp-about-row"><span class="pr-ico">ⓘ</span><div class="pr-body"><div class="pr-title">About</div><div class="pr-sub" id="ownp-about">Set About</div></div></div>
           <div class="profile-row" id="ownp-username-row"><span class="pr-ico">@</span><div class="pr-body"><div class="pr-title">Username</div><div class="pr-sub" id="ownp-username">Reserve username</div></div></div>
-          <div class="profile-row"><span class="pr-ico">📞</span><div class="pr-body"><div class="pr-title">Phone</div><div class="pr-sub" id="ownp-phone">—</div></div></div>
+          <div class="profile-row" id="ownp-phone-row"><span class="pr-ico">📞</span><div class="pr-body"><div class="pr-title">Phone</div><div class="pr-sub" id="ownp-phone">Add number</div></div></div>
           <div class="profile-row" id="ownp-links-row"><span class="pr-ico">🔗</span><div class="pr-body"><div class="pr-title">Links</div><div class="pr-sub" id="ownp-links">Add links</div></div></div>
         </div>
         <p class="profile-note" id="ownp-note"></p>
@@ -652,7 +652,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
 <div id="help-sheet" class="sheet hidden">
   <div class="sheet-title">Help and feedback</div>
   <div class="settings-form">
-    <p class="hint">A4CHAND Chat V2 — original A4CHAND branding. Chats are panel accounts (username / email), no separate login. If a call or media send fails, check the phone's mic/camera/storage permission and that the other person has Chat V2 open.</p>
+    <p class="hint">A4CHAND Chat V2 — original A4CHAND branding. Chats are panel accounts (username only), no separate login. If a call or media send fails, check the phone's mic/camera/storage permission and that the other person has Chat V2 open.</p>
     <button id="help-close" class="btn-ghost" type="button">Close</button>
   </div>
 </div>
