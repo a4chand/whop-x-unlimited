@@ -1,0 +1,5 @@
+org.gradle.jvmargs=-Xmx2048m
+android.useAndroidX=true
+# NOTE: the local build VM adds proxy lines (systemProp.http.proxy*) to gradle.properties.
+# They are NOT in this repo (they contain a VM-local credential). Copy this file to
+# gradle.properties and add your own proxy lines only if your build machine needs them.
