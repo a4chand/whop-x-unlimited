@@ -14,7 +14,12 @@
  *    queue and handed to the page on next open ('get-pending').
  *  - Reply action: event.reply (Chrome inline reply) posts straight to
  *    /api/chat-v2/messages/reply and the notification closes once the
- *    request settles (10s timeout — the loading can never stick).
+ *    request settles (10s abort + an ABSOLUTE 8s deadline that closes it
+ *    no matter what — the loading can never stick).
+ *  - NOTE (2026-12-02): in the APK the notifications are NATIVE
+ *    (NotifyService + ReplyReceiver), not this worker — the stuck
+ *    spinner there was fixed natively by always cancelling the
+ *    notification after a reply. This worker is the browser/PWA path.
  *  - Tapping a notification (body or Open) always lands on Chat V2 HOME
  *    (./index.html, the chat list) — never straight inside a chat; an
  *    already-open client is navigated back home and focused.
@@ -25,7 +30,7 @@
  * only the user can create those keys (Firebase console, google-services.json,
  * FCM_SERVICE_ACCOUNT_JSON in Railway). This worker does NOT invent them.
  */
-var SW_VERSION = "a4cv2-sw-v3";
+var SW_VERSION = "a4cv2-sw-v4";
 var PENDING = []; // {id,title,body,tag,conversationId,url,at}
 
 function showNotif(item) {
@@ -116,42 +121,59 @@ self.addEventListener("notificationclick", function (e) {
   if (e.action === "reply") {
     // Inline reply (Chrome): send straight to the backend reply endpoint.
     // Contract: POST /api/chat-v2/messages/reply {conversationId, notificationId?, body}
-    // LOADING FIX (2026-12-02): the old code closed the notification FIRST
-    // and then waited on an unbounded fetch — Chrome keeps the reply UI
-    // spinning until the event settles, so a slow/hung request left the
-    // spinner stuck even though the message had been sent. Now the fetch
-    // has a 10s timeout and the notification is closed ONLY after it
-    // settles (success or failure), so the loading can never stick.
+    // LOADING FIX (2026-12-02, hardened): the old code closed the
+    // notification FIRST and then waited on an unbounded fetch — Chrome
+    // keeps the reply UI spinning until the event settles, so a slow/hung
+    // request left the spinner stuck even though the message had been
+    // sent. Now the fetch has a 10s abort AND an 8s absolute deadline
+    // that closes the notification no matter what, so the loading can
+    // never stick. (In the APK the native ReplyReceiver does the same
+    // by always cancelling the notification — see the APK wrapper.)
     var text = (e.reply || "").trim();
     if (text && data.conversationId) {
+      // Close-once guard: the reply spinner is cleared the moment this
+      // notification closes, so it must happen exactly once, whatever
+      // the fetch does.
+      var closed = false;
+      var closeOnce = function () {
+        if (closed) return;
+        closed = true;
+        try { e.notification.close(); } catch (err) {}
+      };
+      var failNote = function () {
+        return self.registration.showNotification("A4CHAND Chat V2", {
+          body: "Reply could not be sent — open Chat V2 and resend.",
+          tag: "a4cv2-reply-failed",
+          icon: "./icon.png"
+        }).catch(function () {});
+      };
       e.waitUntil(
         (function () {
           var ctrl = null;
           try { ctrl = new AbortController(); setTimeout(function () { try { ctrl.abort(); } catch (err) {} }, 10000); } catch (err) {}
-          return fetch("/api/chat-v2/messages/reply", {
+          var send = fetch("/api/chat-v2/messages/reply", {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ conversationId: data.conversationId, notificationId: data.id, body: text }),
             signal: ctrl ? ctrl.signal : undefined
           }).then(function (r) {
-            e.notification.close();
-            if (!r.ok) {
-              return self.registration.showNotification("A4CHAND Chat V2", {
-                body: "Reply could not be sent — open Chat V2 and resend.",
-                tag: "a4cv2-reply-failed",
-                icon: "./icon.png"
-              });
-            }
+            closeOnce();
+            if (!r.ok) return failNote();
             return null;
           }).catch(function () {
-            e.notification.close();
-            return self.registration.showNotification("A4CHAND Chat V2", {
-              body: "Reply could not be sent — open Chat V2 and resend.",
-              tag: "a4cv2-reply-failed",
-              icon: "./icon.png"
-            });
+            closeOnce();
+            return failNote();
           });
+          // ABSOLUTE DEADLINE (2026-12-02): even if the fetch never
+          // settles (hung network, worker killed before the abort
+          // fires), the notification closes within 8s, so the reply
+          // spinner can never stick. The send keeps running in the
+          // background; if it later fails the failure notice still posts.
+          var deadline = new Promise(function (resolve) {
+            setTimeout(function () { closeOnce(); resolve("deadline"); }, 8000);
+          });
+          return Promise.race([send, deadline]).catch(function () { closeOnce(); });
         })()
       );
       return;

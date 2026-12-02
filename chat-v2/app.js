@@ -331,6 +331,11 @@
     image: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
     music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    zap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    sparkles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.6L18.5 9l-4.6 1.9L12 15.5l-1.9-4.6L5.5 9l4.6-1.4z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>',
+    refreshCw: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>',
+    rotateCw: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    crop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"/><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"/></svg>',
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
     play: '<polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="none"/>',
     pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
@@ -378,7 +383,7 @@
   var ICONIZE_ROOTS = ["#topbar", "#tabs", ".composer", "#sel-bar", ".thread-head", ".profile-head", ".profile-actions", "#settings-list", ".call-shortcuts", ".sheet", "#view-own-profile .profile-section", ".call-overlay", "#media-viewer .mv-top", ".link-viewer-bar", "#profile-tabs", "#view-profile .profile-section", ".voice-rec-bar", "#status-viewer .mv-top",     "#view-updates", "#panel-drawer", "#view-own-profile .profile-hero"];
   // Subtrees iconizeUI must NEVER touch: message text, user names, previews,
   // reactions, the emoji picker, and hint text that may quote a message.
-  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, #media-viewer-name, #media-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title";
+  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, #media-viewer-name, #media-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title, #cam-video, #cam-edit-video, #cam-edit-canvas";
   function iconizeTextNode(tn) {
     var txt = tn.nodeValue; if (!txt) return;
     // Longest keys first so multi-emoji keys (👤➕, ✓✓) win over their first char.
@@ -489,10 +494,72 @@
   // If the APK wrapper swallows back (closes the app instead of going
   // back in the WebView), the in-page back handling cannot run — X /
   // backdrop / swipe-down still close everything.
+  // BACK NAVIGATION (2026-12-02 fix): views (thread, profile, settings,
+  // own-profile, non-chats tab) push one history state each, exactly like
+  // overlays do. One back press = one step: overlay -> profile -> thread
+  // -> home; only a back press ON home leaves Chat V2 for the panel.
+  // The in-page "<" buttons do the same by consuming their own state, so
+  // both back paths behave identically. expectPop is a COUNTER (not a
+  // boolean) so unwinding several stale states at once (history.go(-n))
+  // still balances: one popstate per traversal.
   var openSheetEl = null;
-  var overlayDepth = 0, expectPop = false;
-  function pushOverlayState() { try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {} }
-  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop = true; try { history.back(); } catch (e) { expectPop = false; } } }
+  var overlayDepth = 0, expectPop = 0;
+  var viewStack = []; // e.g. ["thread"], ["thread","profile"], ["settings","own-profile"], ["tab:updates"]
+  var pendingPush = null; // one deferred push: {overlay:true} or {view:kind}
+  function pushOverlayState() {
+    // A programmatic back is still in flight when expectPop > 0: its
+    // popstate has not landed yet. Pushing now would let that pending
+    // traversal eat the new entry — the UI would sit on a view whose
+    // history entry is already gone, and the NEXT back would jump out of
+    // Chat V2 entirely (this bit the settings page: menu sheet close +
+    // openSettingsPage in the same tap). So the push waits for the
+    // popstate, then lands (see the popstate handler below).
+    if (expectPop > 0) { pendingPush = { overlay: true }; return; }
+    try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {}
+  }
+  function flushPendingPush() {
+    if (!pendingPush || expectPop > 0) return;
+    var p = pendingPush; pendingPush = null;
+    if (p.overlay) pushOverlayState();
+    else pushViewState(p.view);
+  }
+  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop++; try { history.back(); } catch (e) { expectPop--; } } }
+  function topView() { return viewStack.length ? viewStack[viewStack.length - 1] : null; }
+  function pushViewState(kind) {
+    if (topView() === kind) return;
+    if (expectPop > 0) { pendingPush = { view: kind }; return; }
+    try { history.pushState({ a4cv2: 1, view: kind }, ""); viewStack.push(kind); } catch (e) {}
+  }
+  function consumeViewState() { if (viewStack.length > 0) { viewStack.pop(); expectPop++; try { history.back(); } catch (e) { expectPop--; } } }
+  function unwindViewStates() {
+    // Drop every stacked view state in ONE traversal (history.go(-n)
+    // fires exactly one popstate). Used when the UI has already jumped
+    // home (notification tap, delete/block, thread-back) so the states
+    // underneath can never be reached again — without this the next
+    // system back would be a dead press.
+    var n = viewStack.length; if (n === 0) return; viewStack.length = 0; pendingPush = null;
+    expectPop++; try { history.go(-n); } catch (e) { expectPop--; }
+  }
+  function isHomeUI() {
+    return !state.openConv && !$("view-profile").classList.contains("active")
+      && !$("view-settings").classList.contains("active")
+      && !$("view-own-profile").classList.contains("active")
+      && state.tab === "chats";
+  }
+  function afterViewClose() { if (isHomeUI()) unwindViewStates(); }
+  function closeViewKind(kind) {
+    // One real system-back step: the state was already popped by the
+    // popstate event, so this only moves the UI — never consumes again.
+    if (kind === "profile") { closeProfile(); return; }
+    if (kind === "thread") { closeThread(); return; }
+    if (kind === "own-profile") { openSettingsPage(true); return; }
+    if (kind === "settings") {
+      var prev = topView();
+      if (prev && prev.indexOf("tab:") === 0) { switchTab(prev.slice(4)); return; }
+      switchTab("chats"); return;
+    }
+    if (kind && kind.indexOf("tab:") === 0) { switchTab("chats"); return; }
+  }
   function showSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.remove("hidden"); }
   function hideSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.add("hidden"); }
   function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; showSheetBackdrop(); pushOverlayState(); } }
@@ -506,6 +573,7 @@
     if (had) consumeOverlayState();
   }
   function closeTopOverlay() {
+    if (!$("vo-page").classList.contains("hidden")) { closeVoPage(); return true; }
     if (!$("media-viewer").classList.contains("hidden")) { closeMediaViewer(); return true; }
     if (!$("link-viewer").classList.contains("hidden")) { closeLinkViewer(); return true; }
     if (!$("status-viewer").classList.contains("hidden")) { closeStatusViewer(); return true; }
@@ -514,9 +582,11 @@
     return false;
   }
   window.addEventListener("popstate", function () {
-    if (expectPop) { expectPop = false; return; }
-    if (overlayDepth > 0) overlayDepth--;
-    closeTopOverlay();
+    if (expectPop > 0) { expectPop--; flushPendingPush(); return; }
+    if (overlayDepth > 0) { overlayDepth--; closeTopOverlay(); return; }
+    if (viewStack.length > 0) { var kind = viewStack.pop(); closeViewKind(kind); return; }
+    // At home with nothing stacked: this back press leaves Chat V2 for
+    // the panel — nothing to close here.
   });
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") closeTopOverlay(); });
   function showModal(title, bodyHtml, okLabel, onOk) {
@@ -721,6 +791,13 @@
     if (tab === "updates") renderUpdates();
     if (tab === "community") renderCommunity();
     updateFab();
+    // BACK NAVIGATION: a non-chats tab is one back step (back returns to
+    // the Chats tab); sibling tabs replace each other's step, they never
+    // stack. Returning to Chats unwinds any stale view states (see
+    // afterViewClose) so the next system back leaves Chat V2 for the panel.
+    if (tab === "chats") { afterViewClose(); }
+    else if (topView() && topView().indexOf("tab:") === 0) { viewStack[viewStack.length - 1] = "tab:" + tab; }
+    else { pushViewState("tab:" + tab); }
   }
   function switchView(id) {
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.remove("active"); });
@@ -732,6 +809,7 @@
   function goHome() {
     try { closeMediaViewer(); } catch (e) {}
     try { closeLinkViewer(); } catch (e) {}
+    try { closeVoPage(); } catch (e) {} // also clears FLAG_SECURE (voSetSecure(false))
     if (state.openConv) {
       try { publishTyping("none"); } catch (e) {}
       try { clearTypingIndicator(); } catch (e) {}
@@ -861,6 +939,7 @@
   function openChat(c) {
     state.openConv = c;
     clearSelection();
+    pushViewState("thread"); // BACK NAVIGATION: opening a chat is one back step (back -> home)
     $("view-profile").classList.remove("active");
     switchView("view-thread");
     setHomeChrome(true); // inside a chat: NO home header at all — thread fills the screen
@@ -878,6 +957,15 @@
     markRead(c);
     startPresencePoll(c);
     startThreadPoll(c);
+  }
+  function closeThread() {
+    // BACK NAVIGATION: the thread-back "<" button and the system back
+    // press both land here. switchTab("chats") runs afterViewClose, which
+    // unwinds this thread's state (and any stale state beneath it) so the
+    // next back press leaves Chat V2 for the panel.
+    publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll();
+    if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; }
+    switchTab("chats"); renderChats();
   }
   function updatePresenceLine(c) {
     var p = peerOf(c); if (!p) { $("thread-presence").textContent = ""; return; }
@@ -917,6 +1005,10 @@
         state.popMsgIds = {};
         if (hadPrev) freshPeer.forEach(function (m) { state.popMsgIds[String(m.id)] = true; });
         state.threadMessages = msgs;
+        // Cache view-once URLs on arrival — the next 2s poll comes back
+        // with mediaUrl: null (server consumes on first fetch), so the
+        // first sighting is the only chance to keep the URL.
+        msgs.forEach(function (mm) { if (mm.viewOnce && mm.mediaUrl) voMediaRemember(mm); });
         msgs.forEach(function (mm) { replyCache[String(mm.id)] = mm; });
         if (msgs.length) { var lm = msgs[msgs.length - 1]; lastStatusByConv[String(c.id)] = { status: lm.status || "sent", senderId: lm.senderId }; }
         renderThread(c);
@@ -1057,8 +1149,7 @@
       if (day && day !== lastDay) {
         lastDay = day;
         var sep = document.createElement("div");
-        sep.className = "date-sep";
-        sep.style.cssText = "align-self:center;background:#fff;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.12);color:#667781;font-size:12px;padding:5px 12px;margin:8px 0;";
+        sep.className = "date-sep"; // colours from .date-sep in style.css (theme-aware)
         var dd = new Date(m.createdAt), now = new Date();
         var y = new Date(now); y.setDate(now.getDate() - 1);
         sep.textContent = dd.toDateString() === now.toDateString() ? "Today" : dd.toDateString() === y.toDateString() ? "Yesterday" : MONTHS[dd.getMonth()] + " " + dd.getDate() + ", " + dd.getFullYear();
@@ -1068,6 +1159,10 @@
       if ((animateSentId && String(m.id) === String(animateSentId)) || (state.popMsgIds && state.popMsgIds[String(m.id)])) node.classList.add("msg-pop");
       body.appendChild(node);
     });
+    // Send-time upload bubbles: one WhatsApp-style progress ring per
+    // in-flight upload (re-rendered with the thread, ring filled from
+    // real bytes by updateUploadRing).
+    (state.uploads || []).forEach(function (job) { body.appendChild(uploadBubbleNode(job)); });
     animateSentId = null; state.popMsgIds = {};
     // Instant scroll to bottom: CSS smooth-scroll would make every 2s poll re-render glide.
     var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto"; body.scrollTop = body.scrollHeight; body.style.scrollBehavior = prevSb;
@@ -1101,6 +1196,8 @@
     var e = esc(txt || "");
     e = e.replace(URL_RE, function (u) { return '<a class="msg-link" href="' + u + '" target="_blank" rel="noopener">' + u + "</a>"; });
     e = e.replace(PHONE_RE, function (all, pre, num) { return pre + '<a class="msg-link" href="tel:' + num.replace(/[- ]/g, "") + '">' + num + "</a>"; });
+    // Multi-line messages (2026-12-02): keep line breaks in bubbles.
+    e = e.replace(/\n/g, "<br>");
     return e;
   }
   function firstUrl(txt) { var m = String(txt || "").match(/https?:\/\/[^\s<]+/); return m ? m[0] : null; }
@@ -1130,6 +1227,16 @@
     if (m.body && String(m.body).indexOf(".") > 0) return m.body;
     try { return decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "") || (m.body || "Document"); } catch (e) { return m.body || "Document"; }
   }
+  // Caption of a photo/video message — WITHOUT a caption there is NO caption
+  // row at all (WhatsApp shows only the image). Defensive: older messages
+  // were sent with the file name as the body (send bug, fixed 2026-12-02),
+  // so a body that is exactly the uploaded file's name is NOT a caption.
+  function captionTextOf(m) {
+    var b = (m.body || "").trim();
+    if (!b) return "";
+    try { var fn = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || ""); if (fn && b === fn) return ""; } catch (e) {}
+    return b;
+  }
   function fileExt(name) { var parts = String(name || "").split("."); var ext = parts.length > 1 ? parts.pop() : ""; return ext.length > 0 && ext.length <= 5 ? ext.toUpperCase() : "FILE"; }
   function fileCardHtml(m) {
     var name = fileNameOf(m);
@@ -1147,6 +1254,252 @@
     if (viewedOnceText(String(m.id))) return '<span class="view-once">' + svgIcon("eye") + " View once message — already viewed</span>";
     return '<span class="view-once" data-vo-text="' + esc(String(m.id)) + '" style="cursor:pointer">' + svgIcon("eye") + " View once message — tap to view</span>";
   }
+  // ---------- WhatsApp-style voice messages (VOICE-BLOCK-START) ----------
+  // Voice bubble: speed pill (1x/1.5x/2x) + play/pause + waveform bars
+  // (played bars change colour, dot rides the playhead) + duration below.
+  // Incoming bubbles carry the sender's DP at the right end with a small
+  // mic badge, like WhatsApp. View-once voice: one listen, then "opened".
+  function voVoiceOpened(id) { try { return !!lsGet("vovoice")[String(id)]; } catch (e) { return false; } }
+  function markVoVoiceOpened(id) { var v = lsGet("vovoice"); v[String(id)] = true; lsSet("vovoice", v); }
+  // ---------- View-once MEDIA (VO-MEDIA-BLOCK-START) ----------
+  // WHY this exists: the server consumes view-once media on the FIRST
+  // foreground fetch (GET /messages?deliver=1) — the moment the receiver
+  // opens the chat the message is marked viewed in the DB, and the next
+  // 2s poll returns mediaUrl: null + viewedOnce: true. The client used to
+  // re-render from that, so view-once media could NEVER be played/viewed,
+  // not even once ("Voice message (6s)" with no player at all). So the
+  // viewing device is the authority here: the first time a view-once URL
+  // arrives it is cached (per user, in localStorage), rendering reads the
+  // CACHE + the device-local viewed flag, and the server's viewedOnce flag
+  // is ignored until this device really views it. Viewing consumes it:
+  // the cached URL is deleted and the message shows as opened. Exactly
+  // once, on this device. (The server file itself stays served by its
+  // unguessable URL; only this device's cached copy is dropped.)
+  var voMediaMem = {};
+  function voMediaCacheGet() { try { return JSON.parse(localStorage.getItem(lsKey("vomedia")) || "{}"); } catch (e) { return {}; } }
+  function voMediaCacheSet(v) { try { localStorage.setItem(lsKey("vomedia"), JSON.stringify(v)); } catch (e) {} }
+  function voMediaUrl(m) {
+    var id = String(m.id);
+    if (voMediaMem[id]) return voMediaMem[id];
+    var c = voMediaCacheGet();
+    if (c[id] && c[id].url) { voMediaMem[id] = c[id].url; return c[id].url; }
+    return null;
+  }
+  function voMediaRemember(m) {
+    if (!m || !m.viewOnce || !m.mediaUrl) return;
+    var id = String(m.id);
+    if (voMediaMem[id]) return;
+    voMediaMem[id] = m.mediaUrl;
+    var c = voMediaCacheGet();
+    if (!c[id]) {
+      c[id] = { url: m.mediaUrl, kind: m.mediaType || "", size: m.mediaSize || 0 };
+      var keys = Object.keys(c);
+      if (keys.length > 50) delete c[keys[0]];
+      voMediaCacheSet(c);
+    }
+  }
+  function voMediaViewed(id) { try { return !!lsGet("voviewed")[String(id)]; } catch (e) { return false; } }
+  function voMediaConsume(id) {
+    var v = lsGet("voviewed"); v[String(id)] = true; lsSet("voviewed", v);
+    delete voMediaMem[String(id)];
+    var c = voMediaCacheGet();
+    if (c[String(id)]) { delete c[String(id)]; voMediaCacheSet(c); }
+  }
+  function voMediaOpenedHtml(label) {
+    return '<span class="view-once">' + svgIcon("eye") + " " + esc(label || "View once message \u2014 already viewed") + "</span>";
+  }
+  function voMediaTileHtml(m, kindLabel, hint) {
+    return '<div class="vo-tile" data-vo-view="' + esc(String(m.id)) + '"><span class="vo-tile-eye">' + svgIcon("eye") + '</span><span class="vo-tile-label">' + esc(kindLabel) + '</span><span class="vo-tile-hint">' + esc(hint || "Tap to view once") + "</span></div>";
+  }
+  // ---------- View-once PAGE (VO-PAGE) ----------
+  // Tapping a view-once message opens a NEW full-screen page showing ONLY
+  // that one-time item — text, voice player, photo or video — with no
+  // Save / Forward / Share anywhere on it. Viewing/listening consumes it:
+  //   * text — on display (the text is on screen)
+  //   * photo / video — when it actually loads (a failed load never consumes)
+  //   * voice — when playback ENDS (one full listen; closing mid-play does
+  //     not consume, so it can still be listened to once)
+  // Going back shows the message as "opened" and it never opens again.
+  // The consume is also reported to the server (POST .../messages/:id/viewed)
+  // so the SENDER's side shows "opened" too — that is the only thing that
+  // consumes view-once on the server (a plain fetch never does).
+  var voPageMsg = null;
+  function voReportViewed(m) {
+    var c = state.openConv; if (!c || !m) return;
+    try {
+      apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages/" + encodeURIComponent(m.id) + "/viewed", {}).catch(function () {});
+    } catch (e) {}
+  }
+  function voConsume(m) {
+    if (!m || !m.viewOnce) return;
+    var id = String(m.id);
+    var mt = m.mediaType || "text";
+    if (mt === "voice" || mt === "audio") markVoVoiceOpened(id);
+    else if (mt === "text") markViewedOnceText(id);
+    else voMediaConsume(id);
+    voReportViewed(m);
+    if (state.openConv) renderThread(state.openConv);
+  }
+  function voAlreadyOpened(m) {
+    if (!m || !m.viewOnce) return false;
+    var id = String(m.id);
+    var mt = m.mediaType || "text";
+    if (mt === "text") return viewedOnceText(id);
+    if (mt === "voice" || mt === "audio") return voVoiceOpened(id);
+    return voMediaViewed(id);
+  }
+  // VO-SECURE: tell the APK wrapper to block screenshots / screen
+  // recording while a view-once page is open (FLAG_SECURE). No-op in a
+  // plain browser — the web cannot block system screenshots there; the
+  // APK wrapper is what enforces it.
+  function voSetSecure(on) {
+    try { if (window.A4PanelBridge && window.A4PanelBridge.setSecure) window.A4PanelBridge.setSecure(!!on); } catch (e) {}
+  }
+  function openVoPage(m) {
+    if (!m || !m.viewOnce) return;
+    var mine = me && String(m.senderId) === String(me.id);
+    if (mine) return; // senders never open their own view-once message
+    if (voAlreadyOpened(m)) return; // opened once already: never reopen
+    var mt = m.mediaType || "text";
+    var id = String(m.id);
+    var c = state.openConv;
+    var page = $("vo-page"); if (!page) return;
+    var kindLabel = mt === "text" ? "View once message"
+      : (mt === "voice" || mt === "audio") ? "View once voice message"
+      : mt === "video" ? "View once video" : "View once photo";
+    // Pause anything playing in the thread so the one-time listen is clean.
+    document.querySelectorAll("#thread-body audio.msg-audio").forEach(function (a) { try { if (!a.paused) a.pause(); } catch (e) {} });
+    $("vo-page-name").textContent = m.senderName || "Someone";
+    $("vo-page-sub").textContent = kindLabel;
+    var foot = $("vo-page-foot"); if (foot) foot.textContent = "This message can only be viewed once";
+    var body = $("vo-page-body"); body.innerHTML = "";
+    voPageMsg = m;
+    if (mt === "text") {
+      body.innerHTML = '<div class="vo-page-text">' + linkify(voTextCache[id] || m.body || "") + "</div>";
+      page.classList.remove("hidden"); pushOverlayState();
+      voSetSecure(true); // screenshots / recording blocked while viewing
+      voConsume(m); // the text is on screen: seen once, now opened
+      return;
+    }
+    var url = voMediaUrl(m) || m.mediaUrl;
+    if (!url) { voPageMsg = null; showModal("View once", "<p>This media is no longer available.</p>", "OK"); return; }
+    if (mt === "video") {
+      var v = document.createElement("video");
+      v.src = url; v.controls = true; v.playsInline = true; v.autoplay = true; v.draggable = false;
+      v.addEventListener("loadeddata", function () { voConsume(m); });
+      v.addEventListener("error", function () { showMiniToast("Couldn't load this video"); });
+      body.appendChild(v);
+    } else if (mt === "image" || mt === "photo") {
+      var im = document.createElement("img");
+      im.src = url; im.alt = ""; im.draggable = false;
+      im.addEventListener("load", function () { voConsume(m); });
+      im.addEventListener("error", function () { showMiniToast("Couldn't load this photo"); });
+      body.appendChild(im);
+    } else { // voice / audio: the player lives on this page, not in the bubble
+      var aurl = url; if (/\.webm$/i.test(aurl)) aurl += "?audio=1";
+      body.innerHTML = '<div class="vo-page-voice">' + voicePlayerHtml(m, aurl, false, true, c) + "</div>";
+      wireVoPageVoice(m);
+    }
+    page.classList.remove("hidden"); pushOverlayState();
+    voSetSecure(true); // screenshots / recording blocked while viewing
+  }
+  function closeVoPage() {
+    var page = $("vo-page"); if (!page || page.classList.contains("hidden")) return;
+    var a = page.querySelector("audio"); if (a) { try { a.pause(); } catch (e) {} }
+    var v = page.querySelector("video"); if (v) { try { v.pause(); } catch (e) {} }
+    page.classList.add("hidden");
+    voSetSecure(false); // VO page closed: screenshots / recording allowed again
+    var body = $("vo-page-body"); if (body) body.innerHTML = "";
+    voPageMsg = null;
+    consumeOverlayState();
+    if (state.openConv) renderThread(state.openConv);
+  }
+  // Voice player wiring for the VO page: same WhatsApp-style waveform
+  // behaviour as the thread player (play/pause, speed, seek, live time),
+  // but the listen only counts when playback ENDS — that is what consumes
+  // the message and shows "opened" right here on the page.
+  function wireVoPageVoice(m) {
+    var body = $("vo-page-body"); if (!body) return;
+    var audio = body.querySelector("audio.msg-audio"); if (!audio) return;
+    var playBtn = body.querySelector(".voice-play");
+    var waveEl = body.querySelector(".voice-wave");
+    var bars = waveEl ? waveEl.querySelectorAll(".vw-bar") : [];
+    var dotEl = body.querySelector(".voice-dot");
+    var timeEl = body.querySelector(".voice-time");
+    var speedBtn = body.querySelector(".voice-speed");
+    var rates = [1, 1.5, 2], rateIdx = 0;
+    var fmtT = function () {
+      var cur = audio.currentTime || 0;
+      var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+      if (timeEl) timeEl.textContent = fmtDur(audio.paused ? (cur > 0 && cur < tot ? cur : tot) : cur);
+      var frac = tot > 0 ? Math.max(0, Math.min(1, cur / tot)) : 0;
+      for (var bi = 0; bi < bars.length; bi++) bars[bi].classList.toggle("played", (bi + 1) / bars.length <= frac);
+      if (dotEl) dotEl.style.left = (frac * 100) + "%";
+    };
+    audio.addEventListener("loadedmetadata", fmtT);
+    audio.addEventListener("error", function () {
+      // A dead file must never silently sit at 0:00 — say so, and do NOT
+      // mark it opened: the user never heard it.
+      if (timeEl) timeEl.textContent = "Couldn't load \u2014 tap play to retry";
+    });
+    audio.addEventListener("timeupdate", fmtT);
+    audio.addEventListener("play", function () { if (playBtn) playBtn.innerHTML = svgIcon("pause"); });
+    audio.addEventListener("pause", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); fmtT(); });
+    audio.addEventListener("ended", function () {
+      if (playBtn) playBtn.innerHTML = svgIcon("play");
+      fmtT();
+      voConsume(m); // one full listen: opened, never plays again
+      var b = $("vo-page-body");
+      if (b) b.innerHTML = '<div class="vo-page-opened">' + svgIcon("eye") + "<div>Voice message opened</div>" + '<div class="vo-page-opened-sub">This message can\u2019t be played again</div></div>';
+      var f = $("vo-page-foot"); if (f) f.textContent = "Opened \u2014 this message can't be viewed again";
+    });
+    if (playBtn) playBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      if (audio.paused) { if (audio.error) { try { audio.load(); } catch (e) {} } var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+      else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
+    });
+    if (speedBtn) speedBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      rateIdx = (rateIdx + 1) % rates.length;
+      audio.playbackRate = rates[rateIdx];
+      speedBtn.textContent = (rates[rateIdx] === 1 ? "1" : rates[rateIdx]) + "\u00d7";
+    });
+    if (waveEl) waveEl.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var r = waveEl.getBoundingClientRect();
+      var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+      if (tot > 0) { audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * tot; fmtT(); }
+    });
+    fmtT();
+  }
+  // ---------- View-once MEDIA (VO-MEDIA-BLOCK-END) ----------
+  function voiceWaveBars(seedStr, n) {
+    var h = 7; for (var i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) % 9973;
+    var bars = [];
+    for (var j = 0; j < n; j++) { h = (h * 1103515245 + 12345) % 2147483648; bars.push(0.25 + ((h % 100) / 100) * 0.75); }
+    return bars;
+  }
+  function voicePlayerHtml(m, audioUrl, mine, isVO, c) {
+    var bars = voiceWaveBars(String(m.id || "") + "|" + String(m.createdAt || ""), 32);
+    var barsHtml = "";
+    for (var i = 0; i < bars.length; i++) barsHtml += '<i class="vw-bar" style="height:' + Math.round(bars[i] * 100) + '%"></i>';
+    var dpHtml = "";
+    if (!mine) {
+      var sender = null;
+      if (isGroupConv(c)) { var mm = (c.members || []).filter(function (x) { return String(x.id) === String(m.senderId); }); sender = mm[0] || null; }
+      var dpUrl = (sender && sender.dpUrl) || (!isGroupConv(c) && peerOf(c) && peerOf(c).dpUrl) || "";
+      dpHtml = '<span class="voice-dp">' + (dpUrl ? '<img src="' + esc(dpUrl) + '" alt="" />' : esc(initials(m.senderName || "?"))) + '<span class="voice-dp-mic">' + svgIcon("mic") + '</span></span>';
+    }
+    return '<div class="voice-player' + (isVO ? " vo" : "") + '">' +
+      '<button class="voice-speed" type="button" aria-label="Playback speed">1×</button>' +
+      '<button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
+      '<div class="voice-wave">' + barsHtml + '<span class="voice-dot"></span></div>' +
+      (isVO ? '<span class="voice-vo-badge" title="View once">1</span>' : "") +
+      dpHtml + '</div>' +
+      '<div class="voice-meta"><span class="voice-time">' + esc(fmtDur(m.durationSec || 0)) + '</span></div>' +
+      '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>';
+  }
+  // ---------- WhatsApp-style voice messages (VOICE-BLOCK-END) ----------
   // Group sender colours (one colour per member, WhatsApp-style).
   var SENDER_COLORS = ["#128c7e", "#7b1fa2", "#c2185b", "#1565c0", "#ef6c00", "#2e7d32", "#6a1b9a", "#00838f"];
   function senderColor(id) { var n = 0; String(id || "").split("").forEach(function (ch) { n = (n * 31 + ch.charCodeAt(0)) % 997; }); return SENDER_COLORS[n % SENDER_COLORS.length]; }
@@ -1166,40 +1519,68 @@
     var qHtml = q ? '<div class="msg-quote" data-qtarget="' + esc(String(q.id || "")) + '"><span class="q-name">' + esc(q.name) + '</span><span class="q-text">' + esc(q.text) + "</span></div>" : "";
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
     else if (mt === "image" || mt === "photo") {
-      if (m.mediaUrl) {
+      if (m.viewOnce) {
+        // View-once photo: the receiver taps once to view it; the sender
+        // sees a placeholder (like view-once voice/text). The URL comes
+        // from the device cache — the server strips it on the next poll.
+        if (mine) inner = m.viewedOnce ? voMediaOpenedHtml("View once photo \u2014 opened") : voMediaOpenedHtml("View once photo");
+        else if (voMediaViewed(String(m.id))) inner = voMediaOpenedHtml("View once photo \u2014 already viewed");
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once photo");
+        else inner = voMediaOpenedHtml("View once photo \u2014 no longer available");
+        var capI = captionTextOf(m);
+        if (capI) inner += '<span class="msg-cap">' + linkify(capI) + "</span>";
+      } else if (m.mediaUrl) {
         var src = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id] || autoDlEnabled("image")) {
-          inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(m.body || "") + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
+          // Downloaded: just the image (WhatsApp shows no Download row
+          // once the photo is in the chat — the viewer has Save).
+          inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(captionTextOf(m)) + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
         } else {
-          inner += '<div class="msg-media-ph" data-kind="image">' + svgIcon("image") + " Photo " + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
+          // Not downloaded yet: compact WhatsApp-style tile (tap it to
+          // download) — no separate size + Download button row.
+          inner += '<div class="msg-media-ph" data-kind="image" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Photo' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+        var capI2 = captionTextOf(m);
+        if (capI2) inner += '<span class="msg-cap">' + linkify(capI2) + "</span>";
       } else inner = svgIcon("image") + " Photo";
-      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "video") {
-      if (m.mediaUrl) {
+      if (m.viewOnce) {
+        // View-once video: same once-only flow as a view-once photo.
+        if (mine) inner = m.viewedOnce ? voMediaOpenedHtml("View once video \u2014 opened") : voMediaOpenedHtml("View once video");
+        else if (voMediaViewed(String(m.id))) inner = voMediaOpenedHtml("View once video \u2014 already viewed");
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once video");
+        else inner = voMediaOpenedHtml("View once video \u2014 no longer available");
+        var capV = captionTextOf(m);
+        if (capV) inner += '<span class="msg-cap">' + linkify(capV) + "</span>";
+      } else if (m.mediaUrl) {
         var vsrc = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id]) {
-          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(m.body || "") + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
+          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(captionTextOf(m)) + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
         } else {
-          inner += '<div class="msg-media-ph" data-kind="video">' + svgIcon("video") + " Video " + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
+          inner += '<div class="msg-media-ph" data-kind="video" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Video' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+        var capV2 = captionTextOf(m);
+        if (capV2) inner += '<span class="msg-cap">' + linkify(capV2) + "</span>";
       } else inner = svgIcon("video") + " Video";
-      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "audio" || mt === "voice") {
       var audioUrl = m.mediaUrl || "";
       if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
-      inner = m.mediaUrl
-        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
-          '<div class="voice-track"><div class="voice-fill"></div></div>' +
-          '<span class="voice-time">' + esc(fmtDur(0) + " / " + fmtDur(m.durationSec || 0)) + "</span></div>" +
-          '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>' +
-          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Save") + "</div>"
-        : "Voice message";
-      if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
+      if (m.viewOnce) {
+        // View-once voice: the sender sees a placeholder (or "opened" once
+        // the receiver listened); the receiver taps the tile to open the
+        // full-screen VO page, where the player lives — one full listen,
+        // then it shows as opened. The URL comes from the device cache:
+        // only a real listen on this device (voVoiceOpened) counts.
+        if (mine) inner = '<span class="view-once">' + svgIcon("eye") + (m.viewedOnce ? " View once message \u2014 opened" : " View once message") + "</span>";
+        else if (voVoiceOpened(String(m.id))) inner = '<span class="view-once">' + svgIcon("eye") + " Voice message opened</span>";
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once voice message", "Tap to listen once");
+        else inner = voMediaOpenedHtml("Voice message \u2014 no longer available");
+      } else {
+        inner = m.mediaUrl ? voicePlayerHtml(m, audioUrl, mine, false, c) : "Voice message";
+      }
+      if (m.durationSec && !m.mediaUrl && !m.viewOnce) inner += " (" + m.durationSec + "s)";
     }
     else if (mt === "document") {
       inner = m.mediaUrl ? fileCardHtml(m) : svgIcon("doc") + " " + esc(m.body || "Document");
@@ -1207,7 +1588,7 @@
     else if (mt === "text" && m.viewOnce) {
       // Sender sees a view-once placeholder (WhatsApp: you cannot view your
       // own view-once message); the receiver taps once to reveal it.
-      inner = mine ? '<span class="view-once">' + svgIcon("eye") + " View once message</span>" : voTextHtml(m);
+      inner = mine ? '<span class="view-once">' + svgIcon("eye") + (m.viewedOnce ? " View once message \u2014 opened" : " View once message") + "</span>" : voTextHtml(m);
     }
     else inner = linkify(m.body || "");
     // BUG 2 FIX: prepend the quote (skipped for deleted messages).
@@ -1262,6 +1643,7 @@
   function viewerResetZoom() { viewerZoom = { scale: 1, x: 0, y: 0 }; var im = $("media-viewer-body").querySelector("img"); if (im) im.style.transform = ""; }
   function viewerSave() {
     if (!viewerState.src) return;
+    if (viewerState.viewOnce) return; // view-once media is never saved
     var btn = $("media-viewer-download");
     downloadWithProgress(viewerState.src, function () {}).then(function (blob) {
       if (!blob) return;
@@ -1271,13 +1653,16 @@
   }
   function viewerForward() {
     var m = viewerState.msg; if (!m) return;
+    if (viewerState.viewOnce) { showMiniToast("View once media can't be forwarded"); return; }
     closeMediaViewer();
     forwardMessages([m]);
   }
   function openMediaViewer(src, kind, caption, name, meta) {
     if (!src) return;
     meta = meta || {};
-    viewerState = { src: src, kind: kind, name: name || "media", msg: meta.msg || null };
+    viewerState = { src: src, kind: kind, name: name || "media", msg: meta.msg || null, viewOnce: !!meta.viewOnce };
+    // View-once media can never be saved, forwarded or shared (WhatsApp).
+    ["media-viewer-download", "media-viewer-forward", "media-viewer-more"].forEach(function (id) { var b = $(id); if (b) b.classList.toggle("hidden", !!meta.viewOnce); });
     viewerResetZoom();
     var body = $("media-viewer-body"); body.innerHTML = "";
     if (kind === "video") {
@@ -1303,7 +1688,7 @@
     $("media-viewer").classList.add("hidden");
     $("media-viewer").classList.remove("mv-ui-hidden");
     $("media-viewer-body").innerHTML = "";
-    viewerState = { src: null, kind: null, name: null, msg: null };
+    viewerState = { src: null, kind: null, name: null, msg: null, viewOnce: null };
     viewerResetZoom();
     consumeOverlayState();
   }
@@ -1388,6 +1773,10 @@
         openMediaViewer(el.getAttribute("data-viewer-src"), el.getAttribute("data-viewer-kind"), el.getAttribute("data-viewer-cap"), fileNameOf(m), { sender: mine ? "You" : (m.senderName || "Someone"), when: m.createdAt, msg: m });
       });
     });
+    // View-once photo/video tile: tap opens it exactly once (no download).
+    node.querySelectorAll("[data-vo-view]").forEach(function (el) {
+      el.addEventListener("click", function (ev) { ev.stopPropagation(); openVoPage(m); });
+    });
     // File card (APK / document): tap downloads it (with MB progress) and
     // the browser opens it from the download.
     node.querySelectorAll(".file-card").forEach(function (el) {
@@ -1414,11 +1803,15 @@
         else if (act === "open") openLinkViewer(url);
       });
     });
-    // View-once text: tap once to reveal.
+    // View-once text: tap opens the full-screen VO page (one view only).
     node.querySelectorAll("[data-vo-text]").forEach(function (el) {
       el.addEventListener("click", function (ev) {
         ev.stopPropagation();
         var id = el.getAttribute("data-vo-text");
+        var found = null;
+        (state.threadMessages || []).forEach(function (x) { if (String(x.id) === String(id)) found = x; });
+        if (found) { openVoPage(found); return; }
+        // Fallback (message not in the loaded page): reveal inline once.
         voRevealed[id] = true;
         markViewedOnceText(id);
         el.outerHTML = linkify(voTextCache[id] || "");
@@ -1434,33 +1827,61 @@
       });
     });
     var mt = m.mediaType || "text";
-    // --- voice player ---
+    // --- voice player (WhatsApp-style waveform) ---
     var audio = node.querySelector("audio.msg-audio");
     if (audio) {
       var playBtn = node.querySelector(".voice-play");
-      var fill = node.querySelector(".voice-fill");
-      var track = node.querySelector(".voice-track");
+      var waveEl = node.querySelector(".voice-wave");
+      var bars = waveEl ? waveEl.querySelectorAll(".vw-bar") : [];
+      var dotEl = node.querySelector(".voice-dot");
       var timeEl = node.querySelector(".voice-time");
+      var speedBtn = node.querySelector(".voice-speed");
+      var rates = [1, 1.5, 2], rateIdx = 0;
       var fmtVoiceTime = function () {
         var cur = audio.currentTime || 0;
         var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
-        if (timeEl) timeEl.textContent = fmtDur(cur) + " / " + fmtDur(tot);
-        if (fill && tot > 0) fill.style.width = Math.min(100, (cur / tot) * 100) + "%";
+        // WhatsApp shows the elapsed time while playing, the total when idle.
+        if (timeEl) timeEl.textContent = fmtDur(audio.paused ? (cur > 0 && cur < tot ? cur : tot) : cur);
+        var frac = tot > 0 ? Math.max(0, Math.min(1, cur / tot)) : 0;
+        for (var bi = 0; bi < bars.length; bi++) bars[bi].classList.toggle("played", (bi + 1) / bars.length <= frac);
+        if (dotEl) dotEl.style.left = (frac * 100) + "%";
+      };
+      var pauseOthers = function () {
+        document.querySelectorAll("#thread-body audio.msg-audio").forEach(function (a) { if (a !== audio && !a.paused) a.pause(); });
+        document.querySelectorAll("#thread-body .voice-play").forEach(function (b) { if (b !== playBtn) b.innerHTML = svgIcon("play"); });
       };
       audio.addEventListener("loadedmetadata", fmtVoiceTime);
+      audio.addEventListener("error", function () {
+        // A dead file (e.g. wiped from the server disk by a redeploy)
+        // must never silently sit at 0:00 — say so, and do NOT mark a
+        // view-once voice opened: the user never heard it.
+        if (timeEl) timeEl.textContent = "Couldn't load \u2014 tap play to retry";
+      });
       audio.addEventListener("timeupdate", fmtVoiceTime);
-      audio.addEventListener("ended", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); });
+      audio.addEventListener("ended", function () {
+        if (playBtn) playBtn.innerHTML = svgIcon("play");
+        fmtVoiceTime();
+        // View-once voice: one listen only — after it ends it is opened.
+        if (m.viewOnce) { markVoVoiceOpened(String(m.id)); renderThread(state.openConv); }
+      });
       if (playBtn) playBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+        if (audio.paused) { pauseOthers(); if (audio.error) { try { audio.load(); } catch (e) {} } var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
         else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
       });
-      if (track) track.addEventListener("click", function (ev) {
+      if (speedBtn) speedBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        var r = track.getBoundingClientRect();
+        rateIdx = (rateIdx + 1) % rates.length;
+        audio.playbackRate = rates[rateIdx];
+        speedBtn.textContent = (rates[rateIdx] === 1 ? "1" : rates[rateIdx]) + "×";
+      });
+      if (waveEl) waveEl.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var r = waveEl.getBoundingClientRect();
         var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
         if (tot > 0) { audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * tot; fmtVoiceTime(); }
       });
+      fmtVoiceTime();
     }
     // --- download buttons (photo / video / voice): fetch WITH progress in
     // MB, save a copy to the device, and swap the placeholder for the
@@ -1470,20 +1891,28 @@
       var name = btn.getAttribute("data-name") || "media";
       if (!url || btn.disabled) return Promise.resolve(null);
       btn.disabled = true;
+      // The placeholder TILE is itself the download button now: never
+      // overwrite its inner HTML (that would wipe the download circle) —
+      // write progress into its .dl-status line instead. A plain
+      // Download button keeps the old textContent behaviour.
+      var isTile = !!(btn.classList && btn.classList.contains("msg-media-ph"));
       var orig = btn.textContent;
-      btn.textContent = "Downloading… 0%";
+      var setLabel = function (t) {
+        if (isTile) { var s = node.querySelector(".dl-status"); if (s) s.textContent = t; }
+        else btn.textContent = t;
+      };
+      setLabel("Downloading… 0%");
       var total = (m.mediaSize != null) ? Number(m.mediaSize) : 0;
       return downloadWithProgress(url, function (loaded, tot) {
         var t = tot || total;
-        btn.textContent = t > 0
+        setLabel(t > 0
           ? "Downloading… " + fmtMB(loaded) + " / " + fmtMB(t) + " · " + Math.round((loaded / t) * 100) + "%"
-          : "Downloading… " + fmtMB(loaded);
-        var st = node.querySelector(".dl-status");
-        if (st) st.textContent = btn.textContent;
+          : "Downloading… " + fmtMB(loaded));
       }).then(function (blob) {
-        btn.disabled = false; btn.textContent = orig;
+        btn.disabled = false;
+        if (!isTile) btn.textContent = orig;
         var st2 = node.querySelector(".dl-status");
-        if (st2) st2.textContent = "Downloaded ✓ — tap play";
+        if (st2) st2.textContent = "Downloaded ✓ — tap to view";
         var ph = node.querySelector(".msg-media-ph");
         if (ph) {
           var kind = ph.getAttribute("data-kind");
@@ -1502,7 +1931,8 @@
         triggerBlobDownload(blob, name);
         return blob;
       }).catch(function () {
-        btn.disabled = false; btn.textContent = orig;
+        btn.disabled = false;
+        if (!isTile) btn.textContent = orig;
         var st3 = node.querySelector(".dl-status");
         if (st3) st3.textContent = "Download failed — try again";
         return null;
@@ -1514,7 +1944,7 @@
     // Video auto-download (Settings ON): start the download as soon as
     // the message renders, with MB progress in the placeholder — at most
     // once per message (the thread re-renders every 2s).
-    if ((mt === "video") && m.mediaUrl && autoDlEnabled("video") && !mediaBlobCache[m.id] && !autoDlStarted[m.id]) {
+    if ((mt === "video") && !m.viewOnce && m.mediaUrl && autoDlEnabled("video") && !mediaBlobCache[m.id] && !autoDlStarted[m.id]) {
       autoDlStarted[m.id] = true;
       var btn = node.querySelector("[data-dl]");
       if (btn) startDownload(btn);
@@ -1677,6 +2107,13 @@
   }
   // Forward one or more messages (selection mode AND the media viewer share it).
   function forwardMessages(msgs) {
+    // View-once messages can never be forwarded (WhatsApp): forwarding
+    // would leak media the sender meant to be seen once.
+    if (msgs.some(function (x) { return x.viewOnce; })) {
+      msgs = msgs.filter(function (x) { return !x.viewOnce; });
+      if (!msgs.length) { showModal("Forward", "<p>View once messages can't be forwarded.</p>", "OK"); return; }
+      showMiniToast("View once messages were not forwarded");
+    }
     var list = $("forward-list"); list.innerHTML = "";
     state.conversations.forEach(function (c) {
       var row = document.createElement("div"); row.className = "chat-row";
@@ -1700,6 +2137,8 @@
     msgMenuTarget = { conv: c, msg: m, mine: mine };
     var editBtn = document.querySelector('#msg-menu [data-msg-act="edit"]');
     if (editBtn) editBtn.classList.toggle("hidden", !mine);
+    var dlBtn = document.querySelector('#msg-menu [data-msg-act="download"]');
+    if (dlBtn) dlBtn.classList.toggle("hidden", !m.mediaUrl || !!m.viewOnce);
     showSheet($("msg-menu"));
   }
   function handleMsgAction(act) {
@@ -1708,6 +2147,11 @@
     var c = msgMenuTarget.conv, m = msgMenuTarget.msg;
     if (act === "close") return;
     if (act === "reply") { clearSelection(); setReply(m); return; }
+    if (act === "download") {
+      if (m.viewOnce) { showMiniToast("View once media can't be downloaded"); return; }
+      if (m.mediaUrl) downloadWithProgress(m.mediaUrl, function () {}).then(function (blob) { if (blob) triggerBlobDownload(blob, fileNameOf(m) || "media"); });
+      return;
+    }
     if (act === "delete-me") {
       apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-me" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "delete-all") {
@@ -1833,6 +2277,7 @@
     var c = state.openConv; if (!c) return;
     var inp = $("composer-input"); var text = inp.value.trim(); if (!text) return;
     inp.value = "";
+    autoGrowComposer();
     updateComposerToggle();
     publishTyping("none"); // sent: the "typing..." indicator clears at once
     // Optimistic bubble (status "sent" = single grey tick) then re-fetch for the real tick.
@@ -1850,6 +2295,15 @@
     var hasText = $("composer-input").value.trim().length > 0;
     $("btn-send").classList.toggle("hidden", !hasText);
     $("btn-voice").classList.toggle("hidden", hasText);
+  }
+  // Multi-line auto-grow composer (2026-12-02): the textarea grows as lines
+  // fill, up to ~5 lines (105px), then scrolls inside — WhatsApp-style.
+  function autoGrowComposer() {
+    var inp = $("composer-input"); if (!inp) return;
+    inp.style.height = "auto";
+    var max = 105;
+    inp.style.height = Math.min(inp.scrollHeight, max) + "px";
+    inp.style.overflowY = inp.scrollHeight > max ? "auto" : "hidden";
   }
 
   // ---------- polling: notifications (system only) + conversations (15s) ----------
@@ -2450,9 +2904,877 @@
   function insertEmoji(e) {
     if (window.__reactMode) { window.__reactMode = false; hideSheets(); selReact(e); return; }
     var inp = $("composer-input"); inp.value += e; inp.focus();
+    autoGrowComposer();
     updateComposerToggle();
     if (!$("emoji-sheet").classList.contains("hidden")) hideSheets();
   }
+
+  // ===== In-app camera (WhatsApp-style) — CAMERA-BLOCK-START =====
+  // Composer camera button opens a real in-app camera (getUserMedia):
+  // live preview, flash, flip, Photo/Video, gallery strip + Recents grid
+  // with multi-select, and a media editor (rotate / crop / text / draw /
+  // sticker) before sending. If the camera is unavailable (e.g. APK
+  // WebView without getUserMedia) it falls back to the native file picker
+  // instead of hanging on a black screen.
+  var camStream = null, camFacing = "environment", camMode = "photo", camFlashOn = false;
+  var camBound = false, camScreenOpen = false, camGridOpen = false, camEditOpen = false;
+  var camRec = null; // {rec, chunks, start, timer}
+  var camItems = [], camCurrent = 0, camTool = "move";
+  var camEditViewOnce = false; // one-time toggle on the media edit/send screen
+  var camTextColor = "#ffffff", camPendingTextPoint = null;
+  var camGridSel = [];
+  var CAM_FILTERS = [
+    { name: "Normal", css: "none" },
+    { name: "Warm", css: "sepia(.45) saturate(1.4)" },
+    { name: "Cool", css: "saturate(1.2) hue-rotate(160deg)" },
+    { name: "B&W", css: "grayscale(1)" },
+    { name: "Bright", css: "contrast(1.15) brightness(1.12)" }
+  ];
+  var camFilterIdx = 0;
+
+  // ---------- send-time upload animation (WhatsApp-style ring) ----------
+  // state.uploads: [{id, thumbs:[dataUrl|""], total, loaded, frac, cancelled, xhr}]
+  // renderThread appends one bubble per job at the end of the thread; the
+  // ring fills with REAL upload bytes (bigger file = slower fill), X cancels.
+  function uploadRingSvg(frac) {
+    var C = 2 * Math.PI * 26;
+    var off = C * (1 - Math.max(0, Math.min(1, frac || 0)));
+    return '<svg class="up-ring" viewBox="0 0 60 60"><circle cx="30" cy="30" r="26" class="up-ring-bg"/><circle cx="30" cy="30" r="26" class="up-ring-fg" stroke-dasharray="' + C.toFixed(1) + '" stroke-dashoffset="' + off.toFixed(1) + '"/></svg>';
+  }
+  function uploadBubbleNode(job) {
+    var d = document.createElement("div");
+    d.className = "msg out media-msg uploading";
+    d.dataset.upid = job.id;
+    var tiles = "";
+    job.thumbs.slice(0, 4).forEach(function (t, i) {
+      var extra = (i === 3 && job.thumbs.length > 4) ? '<span class="up-more">+' + (job.thumbs.length - 4) + '</span>' : "";
+      if (t) tiles += '<div class="up-tile"><img src="' + t + '" alt="" />' + extra + '</div>';
+      else tiles += '<div class="up-tile up-video-tile">' + svgIcon("video") + extra + '</div>';
+    });
+    var pct = Math.round((job.frac || 0) * 100);
+    d.innerHTML = '<div class="up-grid' + (job.thumbs.length <= 1 ? " single" : "") + '">' + tiles + '<div class="up-overlay">' + uploadRingSvg(job.frac) + '<button class="up-cancel" type="button" data-up-cancel="' + job.id + '" aria-label="Cancel upload">✕</button></div></div>'
+      + '<span class="msg-time">Uploading… ' + pct + '%</span>';
+    var x = d.querySelector("[data-up-cancel]");
+    if (x) x.addEventListener("click", function (ev) { ev.stopPropagation(); cancelUpload(job.id); });
+    return d;
+  }
+  function updateUploadRing(job) {
+    var node = document.querySelector('[data-upid="' + job.id + '"]');
+    if (!node) return;
+    var pct = Math.round((job.frac || 0) * 100);
+    var ring = node.querySelector(".up-ring-fg");
+    if (ring) { var C = 2 * Math.PI * 26; ring.setAttribute("stroke-dashoffset", (C * (1 - Math.max(0, Math.min(1, job.frac || 0)))).toFixed(1)); }
+    var t = node.querySelector(".msg-time"); if (t) t.textContent = "Uploading… " + pct + "%";
+  }
+  function cancelUpload(id) {
+    var jobs = state.uploads || [];
+    var job = null;
+    jobs.forEach(function (j) { if (j.id === id) job = j; });
+    if (!job) return;
+    job.cancelled = true;
+    if (job.xhr) { try { job.xhr.abort(); } catch (e) {} }
+    state.uploads = jobs.filter(function (j) { return j.id !== id; });
+    if (state.openConv) renderThread(state.openConv);
+  }
+  // Upload files one by one; one temp bubble with the progress ring.
+  // opts: {caption, viewOnce, replyTo, durationSec}. Resolves when done.
+  function sendMediaFiles(files, opts) {
+    var c = state.openConv; if (!c || !files || !files.length) return Promise.resolve(false);
+    opts = opts || {};
+    var caption = (opts.caption || "").trim();
+    var total = 0; files.forEach(function (f) { total += f.size || 0; });
+    var job = { id: "up-" + uid(), thumbs: [], total: total, loaded: 0, frac: 0, cancelled: false, xhr: null };
+    var thumbJobs = files.slice(0, 4).map(function (f) {
+      return new Promise(function (res) {
+        if (/image/i.test(f.type)) { var r = new FileReader(); r.onload = function () { res(r.result); }; r.onerror = function () { res(""); }; r.readAsDataURL(f); }
+        else res("");
+      });
+    });
+    return Promise.all(thumbJobs).then(function (thumbs) {
+      job.thumbs = thumbs;
+      state.uploads = state.uploads || [];
+      state.uploads.push(job);
+      if (state.openConv) renderThread(state.openConv);
+      var sentBytes = 0, idx = 0;
+      var step = function () {
+        if (job.cancelled) return Promise.resolve(false);
+        if (idx >= files.length) {
+          state.uploads = (state.uploads || []).filter(function (j) { return j.id !== job.id; });
+          if (state.openConv) fetchThread(state.openConv);
+          return Promise.resolve(true);
+        }
+        var f = files[idx]; idx++;
+        if (f.size > CHATV2_MAX_UPLOAD) {
+          state.uploads = (state.uploads || []).filter(function (j) { return j.id !== job.id; });
+          if (state.openConv) renderThread(state.openConv);
+          showModal("Send media", "<p>This file is " + esc(fmtMB(f.size)) + " — the limit is 15 MB.</p>", "OK");
+          return Promise.resolve(false);
+        }
+        var isVideo = /video/i.test(f.type);
+        return apiUpload(f, function (loaded) {
+          job.loaded = sentBytes + loaded; job.frac = job.total > 0 ? job.loaded / job.total : 0;
+          updateUploadRing(job);
+        }, function (xhr) { job.xhr = xhr; }).then(function (up) {
+          job.xhr = null;
+          if (job.cancelled) return false;
+          if (!up) {
+            state.uploads = (state.uploads || []).filter(function (j) { return j.id !== job.id; });
+            if (state.openConv) renderThread(state.openConv);
+            showModal("Send media", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK");
+            return false;
+          }
+          sentBytes += f.size;
+          job.loaded = sentBytes; job.frac = job.total > 0 ? sentBytes / job.total : 0;
+          updateUploadRing(job);
+          var rt = opts.replyTo || (replyTarget ? replyTarget.id : null);
+          if (idx === 1) clearReply();
+          sendMessage(c, {
+            body: (idx === 1) ? caption : "",  // FILENAME FIX (2026-12-02): never store the file name as the body — no caption means NO text at all
+            mediaType: isVideo ? "video" : "image",
+            mediaUrl: up.url,
+            mediaSize: up.size || f.size,
+            viewOnce: !!opts.viewOnce,
+            durationSec: opts.durationSec || undefined,
+            replyTo: rt || undefined
+          });
+          return step();
+        });
+      };
+      return step();
+    });
+  }
+
+  // ---------- in-app camera ----------
+  function camStopStream() { if (camStream) { camStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); camStream = null; } }
+  function camShow(id) { $(id).classList.remove("hidden"); }
+  function camHide(id) { $(id).classList.add("hidden"); }
+  function camApplyFilter() { var v = $("cam-video"); if (v) v.style.filter = CAM_FILTERS[camFilterIdx].css; }
+  function openInAppCamera() {
+    var c = state.openConv;
+    if (!c) { showModal("Camera", "<p>Open a chat first, then tap the camera.</p>", "OK"); return; }
+    bindCamUI();
+    // No getUserMedia at all (old WebView / insecure context): fall back to
+    // the native picker instead of hanging on a black screen.
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { handleAttachCameraFallback(); return; }
+    if (camScreenOpen) return;
+    camShow("cam-screen"); camScreenOpen = true; pushOverlayState();
+    camBuildStrip();
+    requestMedia({ video: { facingMode: camFacing }, audio: true }, "Camera", function () { openInAppCamera(); }).then(function (stream) {
+      camStream = stream;
+      var v = $("cam-video");
+      v.srcObject = stream;
+      v.classList.toggle("mirror", camFacing === "user");
+      camApplyFilter();
+    }).catch(function () {
+      // requestMedia already showed the permission sheet; close the camera
+      // screen so the sheet is visible instead of a black screen.
+      closeCamera();
+    });
+  }
+  function handleAttachCameraFallback() {
+    var fi = $("file-input");
+    fi.accept = "image/*,video/*"; fi.setAttribute("capture", "environment"); fi.removeAttribute("multiple");
+    fi.onchange = function () {
+      var f = fi.files && fi.files[0]; if (!f) return;
+      var isVideo = /video/i.test(f.type);
+      if (isVideo || /image/i.test(f.type)) {
+        var r = new FileReader();
+        r.onload = function () { openCamEdit([{ file: f, kind: isVideo ? "video" : "image", dataUrl: r.result }]); };
+        r.readAsDataURL(f);
+      }
+      fi.value = "";
+    };
+    fi.click();
+  }
+  function closeCamera() {
+    if (!camScreenOpen) return;
+    camStopStream();
+    if (camRec) camStopRec(true);
+    camHide("cam-screen"); camScreenOpen = false;
+    consumeOverlayState();
+  }
+  function camThreadMedia() {
+    return (state.threadMessages || []).filter(function (m) { return m.mediaUrl && (m.mediaType === "image" || m.mediaType === "photo" || m.mediaType === "video"); }).slice(-24);
+  }
+  function camBuildStrip() {
+    var strip = $("cam-strip"); strip.innerHTML = "";
+    camThreadMedia().slice(-10).forEach(function (m) {
+      var t = document.createElement("div"); t.className = "cam-thumb";
+      var src = mediaBlobCache[m.id] || m.mediaUrl;
+      if (m.mediaType === "video") t.innerHTML = '<span class="cam-thumb-play">' + svgIcon("play") + '</span>';
+      else t.innerHTML = '<img src="' + esc(src) + '" alt="" />';
+      t.addEventListener("click", function () { camPickThreadMedia(m); });
+      strip.appendChild(t);
+    });
+  }
+  function camPickThreadMedia(m) {
+    downloadWithProgress(m.mediaUrl, function () {}).then(function (blob) {
+      if (!blob) { showModal("Gallery", "<p>Could not load that photo/video.</p>", "OK"); return; }
+      var kind = (m.mediaType === "video") ? "video" : "image";
+      var file = new File([blob], fileNameOf(m) || ("media-" + Date.now()), { type: blob.type || (kind === "video" ? "video/mp4" : "image/jpeg") });
+      var r = new FileReader();
+      r.onload = function () { closeCamera(); openCamEdit([{ file: file, kind: kind, dataUrl: r.result }]); };
+      r.readAsDataURL(file);
+    }).catch(function () { showModal("Gallery", "<p>Could not load that photo/video.</p>", "OK"); });
+  }
+  function camFlip() {
+    camFacing = camFacing === "environment" ? "user" : "environment";
+    if (!camStream) return;
+    camStopStream();
+    requestMedia({ video: { facingMode: camFacing }, audio: true }, "Camera", function () { openInAppCamera(); }).then(function (s) {
+      camStream = s;
+      var v = $("cam-video");
+      v.srcObject = s; v.classList.toggle("mirror", camFacing === "user");
+      camApplyFilter();
+    }).catch(function () { closeCamera(); });
+  }
+  function camToggleFlash() {
+    camFlashOn = !camFlashOn;
+    var b = $("cam-flash"); if (b) b.classList.toggle("on", camFlashOn);
+    try {
+      var tr = camStream && camStream.getVideoTracks()[0];
+      if (tr && tr.applyConstraints) tr.applyConstraints({ advanced: [{ torch: camFlashOn }] }).catch(function () {});
+    } catch (e) {}
+  }
+  function camCycleFilter() {
+    camFilterIdx = (camFilterIdx + 1) % CAM_FILTERS.length;
+    camApplyFilter();
+    var n = $("cam-filter-name");
+    if (n) {
+      n.textContent = CAM_FILTERS[camFilterIdx].name;
+      n.classList.remove("hidden");
+      clearTimeout(n._t);
+      n._t = setTimeout(function () { n.classList.add("hidden"); }, 1200);
+    }
+  }
+  function camSetMode(mode) {
+    camMode = mode;
+    $("cam-mode-photo").classList.toggle("active", mode === "photo");
+    $("cam-mode-video").classList.toggle("active", mode === "video");
+    $("cam-shutter").setAttribute("aria-label", mode === "photo" ? "Take photo" : "Hold to record video");
+  }
+  var camShutterHeld = false, camShutterTimer = null;
+  function camShutterDown() {
+    if (!camStream || camRec) return;
+    if (camMode === "photo") { camTakePhoto(); return; }
+    camShutterHeld = true;
+    camShutterTimer = setTimeout(function () { if (camShutterHeld) camStartRec(); }, 250);
+  }
+  function camShutterUp() {
+    camShutterHeld = false;
+    if (camShutterTimer) { clearTimeout(camShutterTimer); camShutterTimer = null; }
+    if (camRec) camStopRec(false);
+  }
+  function camTakePhoto() {
+    var v = $("cam-video"); if (!v || !v.videoWidth) return;
+    var cv = document.createElement("canvas");
+    cv.width = v.videoWidth; cv.height = v.videoHeight;
+    var cx = cv.getContext("2d");
+    if (camFacing === "user") { cx.translate(cv.width, 0); cx.scale(-1, 1); }
+    try { cx.filter = CAM_FILTERS[camFilterIdx].css; } catch (e) {}
+    cx.drawImage(v, 0, 0);
+    var url = cv.toDataURL("image/jpeg", 0.92);
+    cv.toBlob(function (blob) {
+      if (!blob) return;
+      var file = new File([blob], "photo-" + Date.now() + ".jpg", { type: "image/jpeg" });
+      closeCamera();
+      openCamEdit([{ file: file, kind: "image", dataUrl: url }]);
+    }, "image/jpeg", 0.92);
+  }
+  function camPickVideoMime() {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+    if (MediaRecorder.isTypeSupported("video/mp4")) return "video/mp4";
+    if (MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")) return "video/webm;codecs=vp9,opus";
+    if (MediaRecorder.isTypeSupported("video/webm")) return "video/webm";
+    return "";
+  }
+  function camStartRec() {
+    if (!camStream || camRec) return;
+    if (!window.MediaRecorder) { showModal("Video", "<p>Video recording is not supported in this browser.</p>", "OK"); return; }
+    var mime = camPickVideoMime();
+    var rec;
+    try { rec = mime ? new MediaRecorder(camStream, { mimeType: mime }) : new MediaRecorder(camStream); }
+    catch (e) { showModal("Video", "<p>Video recording could not start.</p>", "OK"); return; }
+    var chunks = [];
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = function () {
+      if (!chunks.length) return; // cancelled: nothing to send
+      var type = (rec.mimeType || "video/webm").split(";")[0];
+      var blob = new Blob(chunks, { type: type });
+      var ext = type.indexOf("mp4") >= 0 ? ".mp4" : ".webm";
+      var file = new File([blob], "video-" + Date.now() + ext, { type: type });
+      var url = URL.createObjectURL(blob);
+      closeCamera();
+      openCamEdit([{ file: file, kind: "video", dataUrl: url }]);
+    };
+    rec.start(250);
+    var start = Date.now();
+    camRec = { rec: rec, chunks: chunks, start: start, timer: null };
+    $("cam-rec").classList.remove("hidden");
+    $("cam-shutter").classList.add("recording");
+    camRec.timer = setInterval(function () {
+      var s = Math.floor((Date.now() - start) / 1000);
+      $("cam-rec-time").textContent = Math.floor(s / 60) + ":" + pad(s % 60);
+      if (s >= 60) camStopRec(false);
+    }, 250);
+  }
+  function camStopRec(cancel) {
+    if (!camRec) return;
+    var r = camRec; camRec = null;
+    if (r.timer) clearInterval(r.timer);
+    $("cam-rec").classList.add("hidden");
+    $("cam-shutter").classList.remove("recording");
+    if (cancel) r.chunks.length = 0; // onstop then sees nothing and skips
+    try { if (r.rec.state !== "inactive") r.rec.stop(); } catch (e) {}
+  }
+
+  // ---------- Recents grid (multi-select) ----------
+  function camOpenGrid() {
+    bindCamUI();
+    camGridSel = [];
+    camRenderGrid();
+    if (camGridOpen) return;
+    camShow("cam-grid"); camGridOpen = true; pushOverlayState();
+  }
+  function closeCamGrid() {
+    if (!camGridOpen) return;
+    camHide("cam-grid"); camGridOpen = false;
+    consumeOverlayState();
+  }
+  function camRenderGrid() {
+    var body = $("cam-grid-body"); body.innerHTML = "";
+    var dev = document.createElement("div");
+    dev.className = "cam-grid-tile cam-grid-device";
+    dev.innerHTML = '<span class="cam-grid-dev-ico">' + svgIcon("image") + '</span><span>Device</span>';
+    dev.addEventListener("click", function () { $("cam-gallery-input").click(); });
+    body.appendChild(dev);
+    camThreadMedia().forEach(function (m) {
+      var t = document.createElement("div");
+      t.className = "cam-grid-tile"; t.dataset.mid = String(m.id);
+      var src = mediaBlobCache[m.id] || m.mediaUrl;
+      t.innerHTML = (m.mediaType === "video" ? '<span class="cam-grid-play">' + svgIcon("play") + '</span>' : "") + '<img src="' + esc(src) + '" alt="" /><span class="cam-grid-num hidden"></span>';
+      t.addEventListener("click", function () { camGridToggle(m, t); });
+      body.appendChild(t);
+    });
+    camGridUpdateSend();
+  }
+  function camGridToggle(m, tile) {
+    var i = camGridSel.indexOf(m);
+    if (i >= 0) { camGridSel.splice(i, 1); tile.classList.remove("sel"); }
+    else { camGridSel.push(m); tile.classList.add("sel"); }
+    var order = {};
+    camGridSel.forEach(function (mm, k) { order[String(mm.id)] = k + 1; });
+    document.querySelectorAll("#cam-grid-body .cam-grid-tile").forEach(function (t) {
+      var n = t.querySelector(".cam-grid-num");
+      if (!n) return;
+      var num = order[t.dataset.mid];
+      if (num) { n.textContent = String(num); n.classList.remove("hidden"); }
+      else n.classList.add("hidden");
+    });
+    camGridUpdateSend();
+  }
+  function camGridUpdateSend() {
+    $("cam-grid-count").textContent = String(camGridSel.length);
+    $("cam-grid-send").classList.toggle("hidden", camGridSel.length === 0);
+  }
+  function camGridSend() {
+    var sel = camGridSel.slice();
+    if (!sel.length) return;
+    closeCamGrid();
+    var jobs = sel.map(function (m) {
+      return downloadWithProgress(m.mediaUrl, function () {}).then(function (blob) {
+        if (!blob) return null;
+        var kind = (m.mediaType === "video") ? "video" : "image";
+        return new File([blob], fileNameOf(m) || ("media-" + Date.now()), { type: blob.type || (kind === "video" ? "video/mp4" : "image/jpeg") });
+      }).catch(function () { return null; });
+    });
+    Promise.all(jobs).then(function (files) {
+      files = files.filter(Boolean);
+      if (!files.length) { showModal("Send", "<p>Could not load the selected media.</p>", "OK"); return; }
+      sendMediaFiles(files, {});
+    });
+  }
+  function camDevicePicked(files) {
+    var arr = [];
+    for (var i = 0; i < (files || []).length; i++) arr.push(files[i]);
+    if (!arr.length) return;
+    var media = arr.filter(function (f) { return /image|video/i.test(f.type); });
+    if (!media.length) { showModal("Gallery", "<p>Pick a photo or video.</p>", "OK"); return; }
+    var reads = media.map(function (f) {
+      return new Promise(function (res) {
+        var r = new FileReader();
+        r.onload = function () { res({ file: f, kind: /video/i.test(f.type) ? "video" : "image", dataUrl: r.result }); };
+        r.onerror = function () { res(null); };
+        r.readAsDataURL(f);
+      });
+    });
+    Promise.all(reads).then(function (items) {
+      items = items.filter(Boolean);
+      if (!items.length) return;
+      closeCamGrid(); closeCamera();
+      openCamEdit(items);
+    });
+  }
+
+  // ---------- media editor ----------
+  function camMakeItem(raw) {
+    return { id: uid(), file: raw.file, kind: raw.kind, dataUrl: raw.dataUrl, rotation: 0, crop: { s: 1, dx: 0, dy: 0 }, texts: [], draws: [], stickers: [], img: null, imgLoaded: false, _rect: null };
+  }
+  function openCamEdit(rawItems) {
+    var c = state.openConv;
+    if (!c) { showModal("Send media", "<p>Open a chat first.</p>", "OK"); return; }
+    bindCamUI();
+    camItems = rawItems.map(camMakeItem);
+    camCurrent = 0; camTool = "move";
+    camShow("cam-edit"); camEditOpen = true; pushOverlayState();
+    camRenderFilm();
+    $("cam-edit-caption").value = "";
+    camEditViewOnce = false; var voB = $("cam-edit-vo"); if (voB) voB.classList.remove("on");
+    $("cam-edit-textrow").classList.add("hidden");
+    $("cam-edit-hint").classList.add("hidden");
+    camLoadCurrent();
+    camSetTool("move");
+  }
+  function closeCamEdit() {
+    if (!camEditOpen) return;
+    camHide("cam-edit"); camEditOpen = false;
+    var v = $("cam-edit-video");
+    if (v) { try { v.pause(); } catch (e) {} v.removeAttribute("src"); try { v.load(); } catch (e) {} }
+    consumeOverlayState();
+  }
+  function camCurrentItem() { return camItems[camCurrent]; }
+  function camRenderFilm() {
+    var film = $("cam-edit-film"); film.innerHTML = "";
+    camItems.forEach(function (it, i) {
+      var t = document.createElement("div");
+      t.className = "cam-thumb" + (i === camCurrent ? " active" : "");
+      t.innerHTML = it.kind === "video" ? '<span class="cam-thumb-play">' + svgIcon("play") + '</span>' : '<img src="' + esc(it.dataUrl) + '" alt="" />';
+      t.addEventListener("click", function () { camCurrent = i; camRenderFilm(); camLoadCurrent(); });
+      film.appendChild(t);
+    });
+  }
+  function camLoadCurrent() {
+    var it = camCurrentItem(); if (!it) return;
+    var cv = $("cam-edit-canvas"), vd = $("cam-edit-video");
+    if (it.kind === "video") {
+      cv.classList.add("hidden"); vd.classList.remove("hidden");
+      vd.src = it.dataUrl; try { vd.load(); } catch (e) {}
+    } else {
+      vd.classList.add("hidden"); cv.classList.remove("hidden");
+      if (!it.img) {
+        var im = new Image();
+        im.onload = function () { it.img = im; it.imgLoaded = true; camRenderEdit(); };
+        im.onerror = function () { it.imgLoaded = false; };
+        im.src = it.dataUrl;
+      } else camRenderEdit();
+    }
+    camUpdateToolButtons();
+  }
+  function camSetTool(tool) {
+    var it = camCurrentItem();
+    if (it && it.kind === "video" && (tool === "draw" || tool === "text" || tool === "crop")) {
+      showModal("Edit", "<p>Editing (draw / text / crop) works for photos. Videos send as-is with a caption.</p>", "OK");
+      return;
+    }
+    camTool = tool;
+    $("cam-edit-hint").classList.toggle("hidden", tool !== "crop");
+    if (tool !== "text") $("cam-edit-textrow").classList.add("hidden");
+    camUpdateToolButtons();
+  }
+  function camUpdateToolButtons() {
+    var d = $("cam-edit-draw"), cr = $("cam-edit-crop"), tx = $("cam-edit-text");
+    if (d) d.classList.toggle("active", camTool === "draw");
+    if (cr) cr.classList.toggle("active", camTool === "crop");
+    if (tx) tx.classList.toggle("active", camTool === "text");
+  }
+  function camRotate() {
+    var it = camCurrentItem(); if (!it || it.kind !== "image") return;
+    it.rotation = (it.rotation + 90) % 360;
+    camRenderEdit();
+  }
+  // Base image -> canvas (contain fit), rotation + crop applied. Returns the
+  // visible image rect; overlays are stored as fractions of that rect so
+  // stage and export match exactly.
+  function camDrawBase(ctx, it, W, H) {
+    var img = it.img; if (!img) return null;
+    var iw = img.naturalWidth, ih = img.naturalHeight;
+    var rot = ((it.rotation % 360) + 360) % 360;
+    var sw = (rot === 90 || rot === 270) ? ih : iw;
+    var sh = (rot === 90 || rot === 270) ? iw : ih;
+    var scale = Math.min(W / sw, H / sh) * it.crop.s;
+    var dw = sw * scale, dh = sh * scale;
+    var dx = (W - dw) / 2 + it.crop.dx * dw, dy = (H - dh) / 2 + it.crop.dy * dh;
+    ctx.save();
+    ctx.translate(dx + dw / 2, dy + dh / 2);
+    ctx.rotate(rot * Math.PI / 180);
+    ctx.drawImage(img, -iw * scale / 2, -ih * scale / 2, iw * scale, ih * scale);
+    ctx.restore();
+    return { x: dx, y: dy, w: dw, h: dh };
+  }
+  function camDrawSticker(ctx, st, rect) {
+    var x = rect.x + st.fx * rect.w, y = rect.y + st.fy * rect.h;
+    var s = rect.w * 0.16 * (st.scale || 1);
+    ctx.save(); ctx.translate(x, y);
+    ctx.lineWidth = Math.max(2, s * 0.06); ctx.strokeStyle = st.color || "#ffffff"; ctx.fillStyle = st.color || "#ffffff";
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    if (st.shape === "circle") { ctx.beginPath(); ctx.arc(0, 0, s / 2, 0, Math.PI * 2); ctx.stroke(); }
+    else if (st.shape === "square") { ctx.strokeRect(-s / 2, -s / 2, s, s); }
+    else if (st.shape === "arrow") {
+      ctx.beginPath(); ctx.moveTo(-s / 2, s / 2); ctx.lineTo(s / 2, -s / 2);
+      ctx.moveTo(s / 2, -s / 2 + s * 0.32); ctx.lineTo(s / 2, -s / 2); ctx.lineTo(s / 2 - s * 0.32, -s / 2); ctx.stroke();
+    }
+    else if (st.shape === "heart") {
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.35);
+      ctx.bezierCurveTo(-s * 0.55, -s * 0.1, -s * 0.3, -s * 0.55, 0, -s * 0.2);
+      ctx.bezierCurveTo(s * 0.3, -s * 0.55, s * 0.55, -s * 0.1, 0, s * 0.35);
+      ctx.fill();
+    }
+    else if (st.shape === "star") {
+      ctx.beginPath();
+      for (var i = 0; i < 10; i++) {
+        var r = (i % 2 === 0) ? s / 2 : s / 5;
+        var a = -Math.PI / 2 + i * Math.PI / 5;
+        var px = Math.cos(a) * r, py = Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+    }
+    else if (st.shape === "thought") {
+      ctx.beginPath(); ctx.ellipse(0, -s * 0.1, s * 0.42, s * 0.3, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(s * 0.3, s * 0.32, s * 0.09, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(s * 0.45, s * 0.45, s * 0.05, 0, Math.PI * 2); ctx.stroke();
+    }
+    else if (st.shape === "speech") {
+      var w = s * 0.9, h = s * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(-w / 2 + 8, -h / 2); ctx.lineTo(w / 2 - 8, -h / 2);
+      ctx.quadraticCurveTo(w / 2, -h / 2, w / 2, -h / 2 + 8);
+      ctx.lineTo(w / 2, h / 2 - 8); ctx.quadraticCurveTo(w / 2, h / 2, w / 2 - 8, h / 2);
+      ctx.lineTo(-w / 2 + s * 0.2, h / 2); ctx.lineTo(-w / 2 + s * 0.05, h / 2 + s * 0.25); ctx.lineTo(-w / 2 + s * 0.02, h / 2);
+      ctx.lineTo(-w / 2 + 8, h / 2); ctx.quadraticCurveTo(-w / 2, h / 2, -w / 2, h / 2 - 8);
+      ctx.lineTo(-w / 2, -h / 2 + 8); ctx.quadraticCurveTo(-w / 2, -h / 2, -w / 2 + 8, -h / 2);
+      ctx.stroke();
+    }
+    else if (st.shape === "clock") {
+      ctx.beginPath(); ctx.arc(0, 0, s / 2, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -s * 0.28); ctx.moveTo(0, 0); ctx.lineTo(s * 0.2, s * 0.1); ctx.stroke();
+      ctx.font = "bold " + Math.round(s * 0.22) + "px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText(fmtTime(new Date()), 0, s * 0.62);
+    }
+    else if (st.shape === "location") {
+      ctx.beginPath(); ctx.arc(0, -s * 0.1, s * 0.26, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-s * 0.2, s * 0.08); ctx.lineTo(0, s * 0.42); ctx.lineTo(s * 0.2, s * 0.08); ctx.closePath(); ctx.stroke();
+      ctx.font = "bold " + Math.round(s * 0.2) + "px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText("Location", 0, s * 0.55);
+    }
+    else if (st.shape === "date") {
+      ctx.font = "bold " + Math.round(s * 0.24) + "px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(new Date().toDateString(), 0, 0);
+    }
+    ctx.restore();
+  }
+  function camDrawOverlays(ctx, it, rect) {
+    if (!rect) return;
+    it.stickers.forEach(function (st) { camDrawSticker(ctx, st, rect); });
+    it.texts.forEach(function (t) {
+      ctx.save();
+      ctx.font = "bold " + Math.round(rect.h * 0.055 * (t.size || 1)) + "px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,.55)";
+      var x = rect.x + t.fx * rect.w, y = rect.y + t.fy * rect.h;
+      ctx.strokeText(t.text, x, y);
+      ctx.fillStyle = t.color || "#ffffff"; ctx.fillText(t.text, x, y);
+      ctx.restore();
+    });
+    it.draws.forEach(function (stroke) {
+      if (!stroke.pts || stroke.pts.length < 2) return;
+      ctx.save();
+      ctx.strokeStyle = stroke.color || "#ffffff"; ctx.lineWidth = Math.max(2, rect.w * 0.008);
+      ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.beginPath();
+      stroke.pts.forEach(function (p, i) {
+        var x = rect.x + p.fx * rect.w, y = rect.y + p.fy * rect.h;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke(); ctx.restore();
+    });
+  }
+  function camRenderEdit() {
+    var it = camCurrentItem(); if (!it || it.kind !== "image" || !it.imgLoaded) return;
+    var cv = $("cam-edit-canvas");
+    var stage = $("cam-edit-stage");
+    var W = stage.clientWidth || 320, H = stage.clientHeight || 320;
+    if (W < 10 || H < 10) { setTimeout(camRenderEdit, 60); return; }
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    var ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, W, H);
+    var rect = camDrawBase(ctx, it, W, H);
+    it._rect = rect;
+    camDrawOverlays(ctx, it, rect);
+  }
+  function camCanvasFrac(ev) {
+    var it = camCurrentItem(); if (!it || !it._rect) return null;
+    var cv = $("cam-edit-canvas");
+    var r = cv.getBoundingClientRect();
+    var px = (ev.clientX - r.left) / (r.width || 1) * cv.width;
+    var py = (ev.clientY - r.top) / (r.height || 1) * cv.height;
+    var rect = it._rect;
+    return { fx: (px - rect.x) / (rect.w || 1), fy: (py - rect.y) / (rect.h || 1), px: px, py: py };
+  }
+  function camArmEditCanvas() {
+    var cv = $("cam-edit-canvas");
+    if (!cv || cv._camArmed) return; cv._camArmed = true;
+    var pointers = {}, dragTarget = null, curStroke = null, panStart = null, pinchStart = 0, pinchS = 1;
+    var posOf = function (e) { var r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / (r.width || 1) * cv.width, y: (e.clientY - r.top) / (r.height || 1) * cv.height }; };
+    cv.addEventListener("pointerdown", function (e) {
+      var it = camCurrentItem(); if (!it || it.kind !== "image") return;
+      try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+      pointers[e.pointerId] = posOf(e);
+      var keys = Object.keys(pointers);
+      if (keys.length === 2 && camTool === "crop") {
+        var a = pointers[keys[0]], b = pointers[keys[1]];
+        pinchStart = Math.hypot(a.x - b.x, a.y - b.y); pinchS = it.crop.s;
+        panStart = null;
+        return;
+      }
+      if (camTool === "draw") {
+        var f0 = camCanvasFrac(e);
+        if (!f0) return;
+        curStroke = { color: camTextColor, pts: [{ fx: f0.fx, fy: f0.fy }] };
+        it.draws.push(curStroke);
+        return;
+      }
+      if (camTool === "crop") {
+        panStart = { x: pointers[e.pointerId].x, y: pointers[e.pointerId].y, dx: it.crop.dx, dy: it.crop.dy, rect: it._rect };
+        return;
+      }
+      if (camTool === "text") {
+        var f1 = camCanvasFrac(e);
+        if (!f1) return;
+        camPendingTextPoint = { fx: Math.max(0, Math.min(1, f1.fx)), fy: Math.max(0, Math.min(1, f1.fy)) };
+        $("cam-edit-textrow").classList.remove("hidden");
+        var inp = $("cam-edit-text-input"); if (inp) inp.focus();
+        return;
+      }
+      // move: hit-test overlays (nearest within threshold)
+      var f2 = camCanvasFrac(e); if (!f2) return;
+      var best = null, bestD = 0.12;
+      it.texts.forEach(function (t) { var d = Math.hypot(t.fx - f2.fx, t.fy - f2.fy); if (d < bestD) { bestD = d; best = { kind: "text", obj: t }; } });
+      it.stickers.forEach(function (s) { var d = Math.hypot(s.fx - f2.fx, s.fy - f2.fy); if (d < bestD) { bestD = d; best = { kind: "sticker", obj: s }; } });
+      if (best) dragTarget = { obj: best.obj, offx: best.obj.fx - f2.fx, offy: best.obj.fy - f2.fy };
+    });
+    cv.addEventListener("pointermove", function (e) {
+      var it = camCurrentItem(); if (!it || it.kind !== "image") return;
+      if (!pointers[e.pointerId]) return;
+      pointers[e.pointerId] = posOf(e);
+      var keys = Object.keys(pointers);
+      if (keys.length === 2 && camTool === "crop" && pinchStart > 0) {
+        var a = pointers[keys[0]], b = pointers[keys[1]];
+        var d = Math.hypot(a.x - b.x, a.y - b.y);
+        it.crop.s = Math.max(1, Math.min(4, pinchS * d / pinchStart));
+        camRenderEdit();
+        return;
+      }
+      if (curStroke) {
+        var f = camCanvasFrac(e); if (!f) return;
+        curStroke.pts.push({ fx: f.fx, fy: f.fy });
+        camRenderEdit();
+        return;
+      }
+      if (panStart) {
+        var p = pointers[e.pointerId];
+        var rect = panStart.rect || { w: 300, h: 300 };
+        it.crop.dx = Math.max(-0.5, Math.min(0.5, panStart.dx + (p.x - panStart.x) / (rect.w || 1)));
+        it.crop.dy = Math.max(-0.5, Math.min(0.5, panStart.dy + (p.y - panStart.y) / (rect.h || 1)));
+        camRenderEdit();
+        return;
+      }
+      if (dragTarget) {
+        var f2 = camCanvasFrac(e); if (!f2) return;
+        dragTarget.obj.fx = Math.max(0, Math.min(1, f2.fx + dragTarget.offx));
+        dragTarget.obj.fy = Math.max(0, Math.min(1, f2.fy + dragTarget.offy));
+        camRenderEdit();
+      }
+    });
+    var endPtr = function (e) {
+      delete pointers[e.pointerId];
+      curStroke = null; dragTarget = null; panStart = null; pinchStart = 0;
+    };
+    cv.addEventListener("pointerup", endPtr);
+    cv.addEventListener("pointercancel", endPtr);
+    cv.addEventListener("wheel", function (e) {
+      var it = camCurrentItem(); if (!it || it.kind !== "image" || camTool !== "crop") return;
+      e.preventDefault();
+      it.crop.s = Math.max(1, Math.min(4, it.crop.s * Math.exp(-e.deltaY * 0.0015)));
+      camRenderEdit();
+    }, { passive: false });
+  }
+  function camAddText() {
+    var it = camCurrentItem(); if (!it || it.kind !== "image") return;
+    var v = $("cam-edit-text-input").value.trim(); if (!v) return;
+    var p = camPendingTextPoint || { fx: 0.5, fy: 0.5 };
+    it.texts.push({ fx: p.fx, fy: p.fy, text: v, color: camTextColor, size: 1 });
+    $("cam-edit-text-input").value = "";
+    $("cam-edit-textrow").classList.add("hidden");
+    camPendingTextPoint = null;
+    camRenderEdit();
+  }
+  // ---------- stickers ----------
+  var CAM_STICKERS = {
+    content: [
+      { id: "clock", label: "🕐 Time", shape: "clock" },
+      { id: "loc", label: "📍 Location", shape: "location" },
+      { id: "date", label: "📅 Date", shape: "date" }
+    ],
+    shapes: [
+      { id: "arrow", label: "↗ Arrow", shape: "arrow" },
+      { id: "circle", label: "○ Circle", shape: "circle" },
+      { id: "square", label: "▢ Square", shape: "square" },
+      { id: "thought", label: "💭 Thought", shape: "thought" },
+      { id: "speech", label: "💬 Speech", shape: "speech" },
+      { id: "heart", label: "❤️ Heart", shape: "heart" },
+      { id: "star", label: "⭐ Star", shape: "star" }
+    ]
+  };
+  function camStickerStore() { try { return JSON.parse(localStorage.getItem("a4cv2:stickers") || '{"recent":[],"fav":[]}'); } catch (e) { return { recent: [], fav: [] }; } }
+  function camStickerSave(s) { try { localStorage.setItem("a4cv2:stickers", JSON.stringify(s)); } catch (e) {} }
+  function camStickerById(id) {
+    var all = CAM_STICKERS.content.concat(CAM_STICKERS.shapes);
+    for (var i = 0; i < all.length; i++) if (all[i].id === id) return all[i];
+    return null;
+  }
+  function openStickerSheet() {
+    renderStickers("recent");
+    showSheet($("cam-sticker-sheet"));
+  }
+  function renderStickers(tab) {
+    document.querySelectorAll("#cam-sticker-sheet [data-stk-tab]").forEach(function (b) { b.classList.toggle("active", b.dataset.stkTab === tab); });
+    var grid = $("cam-sticker-grid"); grid.innerHTML = "";
+    var store = camStickerStore();
+    var list = [];
+    if (tab === "recent") list = store.recent.map(camStickerById).filter(Boolean);
+    else if (tab === "fav") list = store.fav.map(camStickerById).filter(Boolean);
+    else list = CAM_STICKERS[tab] || [];
+    if (!list.length) { grid.innerHTML = '<p class="hint">Nothing here yet — use a sticker and it will show up.</p>'; return; }
+    list.forEach(function (st) {
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "cam-sticker-item";
+      b.textContent = st.label;
+      b.addEventListener("click", function () { camAddSticker(st); });
+      b.addEventListener("dblclick", function () {
+        var s2 = camStickerStore();
+        var i = s2.fav.indexOf(st.id);
+        if (i >= 0) s2.fav.splice(i, 1); else s2.fav.push(st.id);
+        camStickerSave(s2);
+        renderStickers(tab);
+      });
+      grid.appendChild(b);
+    });
+  }
+  function camAddSticker(st) {
+    var it = camCurrentItem(); if (!it || it.kind !== "image") return;
+    it.stickers.push({ shape: st.shape, id: st.id, fx: 0.5, fy: 0.5, scale: 1, color: "#ffffff" });
+    var store = camStickerStore();
+    store.recent = [st.id].concat(store.recent.filter(function (x) { return x !== st.id; })).slice(0, 12);
+    camStickerSave(store);
+    hideSheets();
+    camRenderEdit();
+  }
+  function camExportItem(it) {
+    return new Promise(function (res) {
+      if (it.kind === "video" || !it.img) { res(it.file); return; }
+      var iw = it.img.naturalWidth, ih = it.img.naturalHeight;
+      var rot = ((it.rotation % 360) + 360) % 360;
+      var sw = (rot === 90 || rot === 270) ? ih : iw;
+      var sh = (rot === 90 || rot === 270) ? iw : ih;
+      var scale = Math.min(1, 1600 / Math.max(sw, sh));
+      var cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(sw * scale)); cv.height = Math.max(1, Math.round(sh * scale));
+      var ctx = cv.getContext("2d");
+      ctx.save();
+      ctx.translate(cv.width / 2, cv.height / 2);
+      ctx.rotate(rot * Math.PI / 180);
+      ctx.scale(it.crop.s, it.crop.s);
+      ctx.translate(it.crop.dx * cv.width, it.crop.dy * cv.height);
+      ctx.drawImage(it.img, -iw * scale / 2, -ih * scale / 2, iw * scale, ih * scale);
+      ctx.restore();
+      camDrawOverlays(ctx, it, { x: 0, y: 0, w: cv.width, h: cv.height });
+      cv.toBlob(function (blob) {
+        if (!blob) { res(it.file); return; }
+        res(new File([blob], "photo-" + Date.now() + ".jpg", { type: "image/jpeg" }));
+      }, "image/jpeg", 0.9);
+    });
+  }
+  function camSendEdit() {
+    var c = state.openConv; if (!c) return;
+    var items = camItems.slice();
+    var caption = $("cam-edit-caption").value.trim();
+    var vo = camEditViewOnce;
+    camEditViewOnce = false; var voB2 = $("cam-edit-vo"); if (voB2) voB2.classList.remove("on");
+    closeCamEdit();
+    Promise.all(items.map(camExportItem)).then(function (files) {
+      files = files.filter(Boolean);
+      if (!files.length) return;
+      sendMediaFiles(files, { caption: caption, viewOnce: vo });
+    });
+  }
+  function bindCamUI() {
+    if (camBound) return; camBound = true;
+    var setIc = function (id, name, txt) { var el = $(id); if (el) el.innerHTML = name ? svgIcon(name) : txt; };
+    setIc("cam-close", "close"); setIc("cam-flash", "zap"); setIc("cam-gallery-btn", "image");
+    setIc("cam-fx", "sparkles"); setIc("cam-flip", "refreshCw");
+    setIc("cam-grid-close", "close");
+    setIc("cam-edit-back", "back"); setIc("cam-edit-rotate", "rotateCw");
+    setIc("cam-edit-sticker", "smile"); setIc("cam-edit-draw", "edit"); setIc("cam-edit-crop", "crop");
+    setIc("cam-edit-send", "send");
+    var aa = $("cam-edit-text"); if (aa) aa.innerHTML = '<span class="txt-aa">Aa</span>';
+    $("cam-close").addEventListener("click", closeCamera);
+    $("cam-flash").addEventListener("click", camToggleFlash);
+    $("cam-flip").addEventListener("click", camFlip);
+    $("cam-gallery-btn").addEventListener("click", camOpenGrid);
+    $("cam-fx").addEventListener("click", camCycleFilter);
+    $("cam-mode-photo").addEventListener("click", function () { camSetMode("photo"); });
+    $("cam-mode-video").addEventListener("click", function () { camSetMode("video"); });
+    var sh = $("cam-shutter");
+    sh.addEventListener("pointerdown", function (ev) { ev.preventDefault(); camShutterDown(); });
+    ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev2) { sh.addEventListener(ev2, function () { camShutterUp(); }); });
+    $("cam-gallery-input").addEventListener("change", function () { camDevicePicked(this.files); this.value = ""; });
+    $("cam-grid-close").addEventListener("click", closeCamGrid);
+    $("cam-grid-send").addEventListener("click", camGridSend);
+    $("cam-edit-back").addEventListener("click", closeCamEdit);
+    $("cam-edit-rotate").addEventListener("click", camRotate);
+    $("cam-edit-sticker").addEventListener("click", openStickerSheet);
+    $("cam-edit-text").addEventListener("click", function () { camSetTool("text"); });
+    $("cam-edit-draw").addEventListener("click", function () { camSetTool(camTool === "draw" ? "move" : "draw"); });
+    $("cam-edit-crop").addEventListener("click", function () { camSetTool(camTool === "crop" ? "move" : "crop"); });
+    $("cam-edit-text-add").addEventListener("click", camAddText);
+    $("cam-edit-send").addEventListener("click", camSendEdit);
+    var voBtn = $("cam-edit-vo");
+    if (voBtn) voBtn.addEventListener("click", function () {
+      camEditViewOnce = !camEditViewOnce;
+      voBtn.classList.toggle("on", camEditViewOnce);
+      showMiniToast(camEditViewOnce ? "View once on \u2014 the receiver can open it once" : "View once off");
+    });
+    document.querySelectorAll("#cam-sticker-sheet [data-stk-tab]").forEach(function (b) { b.addEventListener("click", function () { renderStickers(b.dataset.stkTab); }); });
+    // text colour dots
+    var colors = ["#ffffff", "#000000", "#ffeb3b", "#25d366", "#f44336", "#2196f3"];
+    var cw = $("cam-edit-colors");
+    colors.forEach(function (col, i) {
+      var d = document.createElement("span");
+      d.className = "cdot" + (i === 0 ? " on" : "");
+      d.style.background = col;
+      d.addEventListener("click", function () {
+        camTextColor = col;
+        cw.querySelectorAll(".cdot").forEach(function (x) { x.classList.remove("on"); });
+        d.classList.add("on");
+      });
+      cw.appendChild(d);
+    });
+    camArmEditCanvas();
+    window.addEventListener("resize", function () { if (camEditOpen) camRenderEdit(); });
+  }
+  // ===== In-app camera — CAMERA-BLOCK-END =====
 
   // ---------- attach / media preview / voice ----------
   var mediaRecorder = null, voiceChunks = [], voiceStart = 0;
@@ -2468,29 +3790,42 @@
       });
       return;
     }
+    if (kind === "camera") { openInAppCamera(); return; }
     var fi = $("file-input");
-    fi.accept = kind === "gallery" ? "image/*,video/*" : kind === "camera" ? "image/*,video/*" : kind === "document" ? "*/*" : "audio/*";
-    if (kind === "camera") fi.setAttribute("capture", "environment"); else fi.removeAttribute("capture");
+    fi.accept = kind === "gallery" ? "image/*,video/*" : kind === "document" ? "*/*" : "audio/*";
+    fi.removeAttribute("capture");
+    if (kind === "gallery") fi.setAttribute("multiple", ""); else fi.removeAttribute("multiple");
     fi.onchange = function () {
-      var f = fi.files && fi.files[0]; if (!f) return;
-      var isVideo = /video/i.test(f.type), isAudio = /audio/i.test(f.type);
-      if (isVideo || /image/i.test(f.type)) {
-        var r = new FileReader();
-        r.onload = function () { openMediaPreview(f, isVideo ? "video" : "image", r.result); };
-        r.readAsDataURL(f);
-      } else {
-        // Document / audio: upload the real file first, then send the URL.
-        // Progress shows live in the thread ("3.2 MB / 12.5 MB · 26%"),
-        // exactly like video/image — it used to upload with no progress.
-        if (f.size > CHATV2_MAX_UPLOAD) { showModal("Attach", "<p>This file is " + esc(fmtMB(f.size)) + " — the limit is 15 MB.</p>", "OK"); return; }
-        setMediaProgress(0, 0, f.size);
-        apiUpload(f, function (loaded, total) { setMediaProgress(total > 0 ? loaded / total : 0, loaded, total); }).then(function (up) {
-          var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
-          if (!up) { showModal("Attach", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
-          sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url, mediaSize: up.size || f.size });
-        });
-      }
+      var picked = [];
+      for (var i = 0; i < (fi.files || []).length; i++) picked.push(fi.files[i]);
       fi.value = "";
+      if (!picked.length) return;
+      if (kind === "gallery") {
+        var media = picked.filter(function (f) { return /image|video/i.test(f.type); });
+        if (!media.length) { showModal("Attach", "<p>Pick a photo or video.</p>", "OK"); return; }
+        var reads = media.map(function (f) {
+          return new Promise(function (res) {
+            var r = new FileReader();
+            r.onload = function () { res({ file: f, kind: /video/i.test(f.type) ? "video" : "image", dataUrl: r.result }); };
+            r.onerror = function () { res(null); };
+            r.readAsDataURL(f);
+          });
+        });
+        Promise.all(reads).then(function (items) {
+          items = items.filter(Boolean);
+          if (items.length) openCamEdit(items);
+        });
+        return;
+      }
+      var f = picked[0];
+      var isAudio = /audio/i.test(f.type);
+      if (f.size > CHATV2_MAX_UPLOAD) { showModal("Attach", "<p>This file is " + esc(fmtMB(f.size)) + " — the limit is 15 MB.</p>", "OK"); return; }
+      setMediaProgress(0, 0, f.size);
+      apiUpload(f, function (loaded, total) { setMediaProgress(total > 0 ? loaded / total : 0, loaded, total); }).then(function (up) {
+        var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
+        if (!up) { showModal("Attach", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
+        sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url, mediaSize: up.size || f.size });
+      });
     };
     fi.click();
   }
@@ -2572,32 +3907,10 @@
       showModal("Send media", "<p>This file is " + esc(fmtMB(fileToSend.size)) + " — the limit is 15 MB. Pick a smaller file or choose Standard quality for photos.</p>", "OK");
       return;
     }
-    // Upload the real file first — the message stores only the returned URL.
-    // Progress bar shows MB sent / MB total + % while it uploads.
-    setMediaProgress(0, 0, fileToSend.size);
-    $("media-send-btn").disabled = true;
-    apiUpload(fileToSend, function (loaded, total) { setMediaProgress(total > 0 ? loaded / total : 0, loaded, total); }).then(function (up) {
-      $("media-send-btn").disabled = false;
-      var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
-      if (!up) { showModal("Send media", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
-      var rt2 = replyTarget ? replyTarget.id : null;
-      clearReply();
-      sendMessage(c, {
-        body: caption || file.name,
-        mediaType: kind,
-        mediaUrl: up.url,
-        mediaSize: up.size || fileToSend.size,
-        viewOnce: viewOnce,
-        durationSec: trim || undefined,
-        replyTo: rt2 || undefined
-      });
-    });
+    // Uploads through the progress-ring pipeline: one temp bubble with a
+    // WhatsApp-style ring that fills with real upload bytes.
+    sendMediaFiles([fileToSend], { caption: caption, viewOnce: viewOnce, durationSec: trim || undefined });
   }
-  // Voice MIME: prefer audio/mp4 (plays everywhere, incl. iOS), then
-  // audio/webm;codecs=opus, then the browser default. NEVER record as
-  // video/webm: a .webm file is served as video/webm and <audio> players
-  // on mobile refuse it (that was the voice-doesn't-play bug — the
-  // backend now also stores audio/webm uploads as .weba).
   function pickVoiceMime() {
     if (window.MediaRecorder && MediaRecorder.isTypeSupported) {
       if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
@@ -2606,14 +3919,94 @@
     }
     return "";
   }
-  // The old build hid recording behind a generic modal with no timer at
-  // all — the user could not see that anything was recording. Now the
-  // composer shows a red recording bar with elapsed seconds (0:00, 0:01…),
-  // Stop & send, and Cancel. Upload shows its % in the same bar.
+  // WhatsApp-style voice recording: live timer + live waveform on the top
+  // row, trash / Pause-Resume / green send on the bottom row, and a "1"
+  // view-once toggle (a small toast confirms it). The composer row hides
+  // while recording so the bar sits at the very bottom, like WhatsApp.
+  // Pause uses MediaRecorder.pause()/resume(); the timer freezes with it.
   var voiceTimer = null, voiceStream = null, voiceCancelled = false, voiceLocked = false;
+  var voiceViewOnce = false, voicePaused = false, voiceElapsedBase = 0, voiceRecStart = 0;
+  var voiceAudioCtx = null, voiceAnalyser = null, voiceWaveSrc = null, voiceWaveRaf = null, voiceWaveLevels = [];
   function fmtRecSecs(ms) { var s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + pad(s % 60); }
-  function showVoiceBar() { $("voice-rec-bar").classList.remove("hidden"); $("voice-rec-status").textContent = ""; }
-  function hideVoiceBar() { $("voice-rec-bar").classList.add("hidden"); if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null; }
+  function voiceRecElapsedMs() { return voicePaused ? voiceElapsedBase : voiceElapsedBase + (Date.now() - voiceRecStart); }
+  // Small transient toast for ACTION feedback only (e.g. view-once set).
+  // Incoming messages deliberately still get NO in-app toast/banner.
+  function showMiniToast(text) {
+    var t = $("mini-toast");
+    if (!t) { t = document.createElement("div"); t.id = "mini-toast"; t.className = "mini-toast"; document.body.appendChild(t); }
+    t.textContent = text; t.classList.add("show");
+    clearTimeout(t._t); t._t = setTimeout(function () { t.classList.remove("show"); }, 1800);
+  }
+  function showVoiceBar() {
+    $("voice-rec-bar").classList.remove("hidden");
+    var comp = $("voice-rec-bar").closest(".composer"); if (comp) comp.classList.add("recording");
+    $("voice-rec-status").textContent = ""; $("voice-rec-status").classList.add("hidden");
+    var wv = $("voice-rec-wave"); if (wv) wv.classList.remove("hidden");
+    voiceViewOnce = false; voicePaused = false; voiceElapsedBase = 0; voiceWaveLevels = [];
+    var vo = $("voice-rec-vo"); if (vo) vo.classList.remove("on");
+    var pl = $("voice-rec-pause-label"); if (pl) pl.textContent = "Pause";
+    var pi = $("voice-rec-pause-ico"); if (pi) pi.textContent = "⏸";
+  }
+  function hideVoiceBar() {
+    $("voice-rec-bar").classList.add("hidden");
+    var comp = $("voice-rec-bar").closest(".composer"); if (comp) comp.classList.remove("recording");
+    if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null;
+    voiceStopWave();
+  }
+  function voiceStopWave() {
+    if (voiceWaveRaf) cancelAnimationFrame(voiceWaveRaf); voiceWaveRaf = null;
+    try { if (voiceWaveSrc) voiceWaveSrc.disconnect(); } catch (e) {}
+    voiceWaveSrc = null; voiceAnalyser = null;
+  }
+  function voiceDrawWave() {
+    var cv = $("voice-rec-wave");
+    if (!cv || $("voice-rec-bar").classList.contains("hidden")) { voiceWaveRaf = null; return; }
+    var ctx = cv.getContext("2d"); if (!ctx) return;
+    var level = 0.25;
+    if (voiceAnalyser) {
+      var buf = new Uint8Array(voiceAnalyser.fftSize);
+      voiceAnalyser.getByteTimeDomainData(buf);
+      var sum = 0; for (var i = 0; i < buf.length; i++) { var d = (buf[i] - 128) / 128; sum += d * d; }
+      level = Math.min(1, Math.sqrt(sum / buf.length) * 4 + 0.12);
+    } else { level = 0.2 + Math.random() * 0.55; }
+    if (!voicePaused) { voiceWaveLevels.push(level); if (voiceWaveLevels.length > 48) voiceWaveLevels.shift(); }
+    var W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = document.body.classList.contains("dark") ? "#ffffff" : "#111b21";
+    var n = voiceWaveLevels.length, bw = 4, gap = 2;
+    for (var j = 0; j < n; j++) {
+      var h = Math.max(4, voiceWaveLevels[j] * H);
+      ctx.fillRect(W - (n - j) * (bw + gap), (H - h) / 2, bw, h);
+    }
+    voiceWaveRaf = requestAnimationFrame(voiceDrawWave);
+  }
+  function voiceStartWave(stream) {
+    try {
+      voiceAudioCtx = voiceAudioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (voiceAudioCtx.state === "suspended") voiceAudioCtx.resume();
+      voiceWaveSrc = voiceAudioCtx.createMediaStreamSource(stream);
+      voiceAnalyser = voiceAudioCtx.createAnalyser(); voiceAnalyser.fftSize = 512;
+      voiceWaveSrc.connect(voiceAnalyser);
+    } catch (e) { voiceAnalyser = null; }
+    voiceDrawWave();
+  }
+  function toggleVoicePause() {
+    if (!mediaRecorder) return;
+    try {
+      if (mediaRecorder.state === "recording") {
+        voiceElapsedBase = voiceElapsedBase + (Date.now() - voiceRecStart);
+        voicePaused = true;
+        mediaRecorder.pause();
+        var pl = $("voice-rec-pause-label"); if (pl) pl.textContent = "Resume";
+        var pi = $("voice-rec-pause-ico"); if (pi) pi.textContent = "🎙️";
+      } else if (mediaRecorder.state === "paused") {
+        mediaRecorder.resume();
+        voiceRecStart = Date.now(); voicePaused = false;
+        var pl2 = $("voice-rec-pause-label"); if (pl2) pl2.textContent = "Pause";
+        var pi2 = $("voice-rec-pause-ico"); if (pi2) pi2.textContent = "⏸";
+      }
+    } catch (e) {}
+  }
   function stopVoiceTracks() { if (voiceStream) { voiceStream.getTracks().forEach(function (t) { t.stop(); }); voiceStream = null; } }
   function toggleVoice() {
     var c = state.openConv;
@@ -2629,7 +4022,8 @@
       mediaRecorder.onstop = function () {
         stopVoiceTracks();
         $("btn-voice").classList.remove("recording");
-        var secs = Math.max(1, Math.round((Date.now() - voiceStart) / 1000));
+        var secs = Math.max(1, Math.round(voiceRecElapsedMs() / 1000));
+        var sendVO = voiceViewOnce; voiceViewOnce = false;
         var mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
         mediaRecorder = null;
         if (voiceCancelled) { hideVoiceBar(); return; }
@@ -2637,12 +4031,15 @@
         // with no mediaUrl is rejected by the server (400) — that is why
         // voice messages never arrived before.
         var blob = new Blob(voiceChunks, { type: mime });
+        // An empty recording must never be sent as a dead 0:00 message.
+        if (!blob.size) { hideVoiceBar(); showModal("Voice message", "<p>Nothing was recorded — hold the mic and try again.</p>", "OK"); return; }
         // Audio extension matches the MIME: .m4a for audio/mp4, .weba for
         // audio/webm — never .webm (served as video/webm, unplayable).
         var vext = mime.indexOf("audio/mp4") === 0 ? ".m4a" : (mime.indexOf("audio/webm") === 0 ? ".weba" : ".webm");
         var file = new File([blob], "voice-" + Date.now() + vext, { type: blob.type });
         if (file.size > CHATV2_MAX_UPLOAD) { hideVoiceBar(); showModal("Voice message", "<p>That recording is " + esc(fmtMB(file.size)) + " — over the 15 MB limit.</p>", "OK"); return; }
-        $("voice-rec-status").textContent = "Uploading… 0%";
+        var wvU = $("voice-rec-wave"); if (wvU) wvU.classList.add("hidden");
+        var stU = $("voice-rec-status"); stU.classList.remove("hidden"); stU.textContent = "Uploading… 0%";
         apiUpload(file, function (loaded, total) {
           $("voice-rec-status").textContent = total > 0
             ? "Uploading… " + fmtMB(loaded) + " / " + fmtMB(total) + " · " + Math.round((loaded / total) * 100) + "%"
@@ -2652,15 +4049,17 @@
           if (!up) { showModal("Voice message", "<p>Upload failed — " + esc(apiUploadLastError || "the voice message was not sent.") + "</p>", "OK"); return; }
           var rt3 = replyTarget ? replyTarget.id : null;
           clearReply();
-          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs, replyTo: rt3 || undefined });
+          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs, viewOnce: sendVO || undefined, replyTo: rt3 || undefined });
         });
       };
       mediaRecorder.start();
       $("btn-voice").classList.add("recording");
+      voiceRecStart = Date.now(); voiceElapsedBase = 0; voicePaused = false;
       showVoiceBar();
+      voiceStartWave(stream);
       publishTyping("recording"); // the other side sees "recording voice..."
       $("voice-rec-time").textContent = "0:00";
-      voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(Date.now() - voiceStart); }, 250);
+      voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(voiceRecElapsedMs()); }, 250);
     }).catch(function () { /* requestMedia already showed the settings sheet on denial */ });
   }
   function finishVoice(cancel) {
@@ -2770,7 +4169,9 @@
 
   // ---------- contact / group profile ----------
   function profileMediaItems() {
-    return (state.threadMessages || []).filter(function (m) { return m.mediaUrl || firstUrl(m.body || ""); });
+    // View-once media never appears in the profile media grid: it is
+    // viewable once, in the thread, and must not be re-openable from here.
+    return (state.threadMessages || []).filter(function (m) { return !m.viewOnce && (m.mediaUrl || firstUrl(m.body || "")); });
   }
   function renderProfileMedia() {
     var grid = $("profile-media-grid"); if (!grid) return;
@@ -2862,6 +4263,7 @@
     }
     $("view-thread").classList.remove("active");
     $("view-profile").classList.add("active");
+    pushViewState("profile"); // BACK NAVIGATION: profile is one back step (back -> thread)
   }
   function closeProfile() {
     $("view-profile").classList.remove("active");
@@ -3018,12 +4420,17 @@
     renderChats();
   }
   // ---------- Settings page ----------
-  function openSettingsPage() {
+  function openSettingsPage(fromOwnProfile) {
     hideSheets();
     document.querySelectorAll(".view").forEach(function (v) { v.classList.remove("active"); });
     $("view-settings").classList.add("active");
     $("tabs").classList.add("hidden");
     setHomeChrome(true);
+    // BACK NAVIGATION: settings is one back step (back -> home, or back
+    // -> the tab it was opened from). Coming back from own-profile only
+    // pops the own-profile state — the settings state underneath stays.
+    if (fromOwnProfile) { if (topView() === "own-profile") consumeViewState(); }
+    else pushViewState("settings");
     var av = $("own-avatar");
     av.innerHTML = (me && me.dpUrl) ? '<img src="' + esc(me.dpUrl) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
     $("own-name").textContent = (me && (me.name || me.username)) || "?";
@@ -3234,6 +4641,7 @@
     $("view-own-profile").classList.add("active");
     $("tabs").classList.add("hidden");
     setHomeChrome(true);
+    pushViewState("own-profile"); // BACK NAVIGATION: own profile is one back step (back -> settings)
     renderOwnProfile();
   }
   function saveProfileFields(data, noteEl, cb) {
@@ -3307,7 +4715,7 @@
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
-    $("thread-back").addEventListener("click", function () { publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
+    $("thread-back").addEventListener("click", function () { closeThread(); });
     $("thread-peer").addEventListener("click", openProfile);
     $("thread-avatar").addEventListener("click", openProfile);
     // Send button: tap = send; long-press (550ms) = Schedule / View once.
@@ -3348,7 +4756,7 @@
       var at = new Date($("schedule-datetime").value).getTime();
       if (!at || at <= Date.now()) { showModal("Schedule message", "<p>Pick a future date and time.</p>", "OK"); return; }
       scheduleSend({ convId: c.id, body: body, replyTo: replyTarget ? replyTarget.id : null, at: at });
-      $("composer-input").value = ""; updateComposerToggle(); clearReply(); hideSheets();
+      $("composer-input").value = ""; autoGrowComposer(); updateComposerToggle(); clearReply(); hideSheets();
     });
     // Mic button: tap = record with the bar (Stop & send / Cancel);
     // HOLD (350ms) = record while held, release sends; slide left = cancel.
@@ -3368,9 +4776,21 @@
       });
       bv.addEventListener("pointercancel", function () { clearTimeout(holdTimer); });
     })();
-    $("voice-rec-lock").addEventListener("click", function () { voiceLocked = true; $("voice-rec-status").textContent = "Locked — tap Stop & send when done."; });
-    $("composer-input").addEventListener("keydown", function (e) { if (e.key === "Enter") sendText(); });
+    $("composer-input").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        // WhatsApp-style: Enter = new line, never send. Send only via the
+        // green send button (or the send long-press menu).
+        e.preventDefault();
+        var inp = $("composer-input");
+        var s = inp.selectionStart == null ? inp.value.length : inp.selectionStart;
+        var en = inp.selectionEnd == null ? inp.value.length : inp.selectionEnd;
+        inp.value = inp.value.slice(0, s) + "\n" + inp.value.slice(en);
+        inp.selectionStart = inp.selectionEnd = s + 1;
+        autoGrowComposer(); updateComposerToggle();
+      }
+    });
     $("composer-input").addEventListener("input", function () {
+      autoGrowComposer();
       updateComposerToggle();
       // Typing indicator: publish while there is text, clear when emptied.
       if ($("composer-input").value.trim().length > 0) { publishTyping("typing"); publishTypingIdle(); }
@@ -3378,7 +4798,7 @@
     });
     $("btn-emoji").addEventListener("click", function () { showSheet($("emoji-sheet")); });
     $("btn-attach").addEventListener("click", openAttach);
-    $("btn-camera-send").addEventListener("click", function () { handleAttach("camera"); });
+    $("btn-camera-send").addEventListener("click", function () { openInAppCamera(); });
     $("btn-voice").addEventListener("click", toggleVoice);
     (function () {
       var r = $("perm-retry"), s = $("perm-settings"), c = $("perm-close");
@@ -3388,6 +4808,12 @@
     })();
     $("voice-rec-stop").addEventListener("click", function () { voiceLocked = false; finishVoice(false); });
     $("voice-rec-cancel").addEventListener("click", function () { voiceLocked = false; finishVoice(true); });
+    $("voice-rec-pause").addEventListener("click", function () { toggleVoicePause(); });
+    $("voice-rec-vo").addEventListener("click", function () {
+      voiceViewOnce = !voiceViewOnce;
+      $("voice-rec-vo").classList.toggle("on", voiceViewOnce);
+      showMiniToast(voiceViewOnce ? "Voice message set to view once" : "View once off");
+    });
     $("media-send-btn").addEventListener("click", sendPendingMedia);
     document.querySelectorAll("#attach-sheet [data-attach]").forEach(function (b) { b.addEventListener("click", function () { handleAttach(b.dataset.attach); }); });
     document.querySelectorAll("#msg-menu [data-msg-act]").forEach(function (b) { b.addEventListener("click", function () { handleMsgAction(b.dataset.msgAct); }); });
@@ -3448,8 +4874,20 @@
     });
     // Reply preview cancel
     $("reply-preview-cancel").addEventListener("click", clearReply);
+    // VO-SECURE (web side): no context menu / long-press menu, no text
+    // selection, no drag, no copy/cut on the view-once page. This stops
+    // every in-page Save / Share / Forward path; it cannot block a
+    // system screenshot in a browser (the APK wrapper's FLAG_SECURE
+    // does that — see voSetSecure).
+    (function () {
+      var vp = $("vo-page"); if (!vp) return;
+      ["contextmenu", "selectstart", "dragstart", "copy", "cut"].forEach(function (ev) {
+        vp.addEventListener(ev, function (e) { e.preventDefault(); });
+      });
+    })();
     // Media viewer / link viewer
     $("media-viewer-close").addEventListener("click", closeMediaViewer);
+    $("vo-page-back").addEventListener("click", closeVoPage);
     $("media-viewer-download").addEventListener("click", viewerSave);
     $("media-viewer-forward").addEventListener("click", viewerForward);
     $("media-viewer-more").addEventListener("click", function () { showSheet($("viewer-menu-sheet")); });
@@ -3458,7 +4896,7 @@
         var act = b.dataset.viewerAct; hideSheets();
         if (act === "save") viewerSave();
         else if (act === "forward") viewerForward();
-        else if (act === "share") { if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
+        else if (act === "share") { if (viewerState.viewOnce) { showMiniToast("View once media can't be shared"); return; } if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
         else if (act === "info") showModal("Media info", "<p><strong>File:</strong> " + esc(viewerState.name || "Media") + "<br /><strong>Type:</strong> " + esc(viewerState.kind || "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
       });
     });
@@ -3520,7 +4958,7 @@
     // FAB: new chat
     $("fab-new-chat").addEventListener("click", function () { switchTab("chats"); setTimeout(function () { $("contact-search-input").focus(); }, 50); });
     // Profile page
-    $("profile-back").addEventListener("click", closeProfile);
+    $("profile-back").addEventListener("click", function () { closeProfile(); if (topView() === "profile") consumeViewState(); afterViewClose(); });
     $("profile-menu").addEventListener("click", function () {
       var c = state.openConv; if (!c) return;
       if (isGroupConv(c)) showSheet($("group-menu-sheet"));
@@ -3625,7 +5063,7 @@
     document.querySelectorAll("#settings-list [data-set]").forEach(function (row) {
       row.addEventListener("click", function () { openSettingsRow(row.dataset.set); });
     });
-    $("ownp-back").addEventListener("click", openSettingsPage);
+    $("ownp-back").addEventListener("click", function () { openSettingsPage(true); });
     $("ownp-dp-btn").addEventListener("click", function () { $("ownp-dp-file").click(); });
     $("ownp-dp-file").addEventListener("change", function () {
       var f = $("ownp-dp-file").files && $("ownp-dp-file").files[0]; if (!f) return;

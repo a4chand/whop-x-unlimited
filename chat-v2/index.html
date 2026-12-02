@@ -12,6 +12,91 @@
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+<!-- In-app camera (WhatsApp-style) — CAMERA-BLOCK-START -->
+<div id="cam-screen" class="cam-screen hidden" aria-label="Camera">
+  <video id="cam-video" autoplay playsinline muted></video>
+  <div class="cam-top">
+    <button id="cam-close" class="cam-round" type="button" aria-label="Close">✕</button>
+    <span class="cam-top-spacer"></span>
+    <button id="cam-flash" class="cam-round" type="button" aria-label="Flash">⚡</button>
+  </div>
+  <div id="cam-rec" class="cam-rec hidden"><span class="rec-dot"></span><span id="cam-rec-time">0:00</span><span class="cam-rec-hint">Recording… release to stop</span></div>
+  <div id="cam-filter-name" class="cam-filter-name hidden"></div>
+  <div id="cam-strip" class="cam-strip"></div>
+  <div class="cam-bottom">
+    <button id="cam-gallery-btn" class="cam-round" type="button" aria-label="Gallery">🖼️</button>
+    <button id="cam-fx" class="cam-round" type="button" aria-label="Effects">✨</button>
+    <button id="cam-shutter" class="cam-shutter" type="button" aria-label="Take photo"></button>
+    <button id="cam-flip" class="cam-round" type="button" aria-label="Switch camera">🔄</button>
+  </div>
+  <div class="cam-mode">
+    <button id="cam-mode-video" type="button">Video</button>
+    <button id="cam-mode-photo" class="active" type="button">Photo</button>
+  </div>
+  <input id="cam-gallery-input" type="file" accept="image/*,video/*" multiple class="hidden" />
+</div>
+
+<!-- Recents grid (multi-select, WhatsApp-style) -->
+<div id="cam-grid" class="cam-screen hidden" aria-label="Recents">
+  <div class="cam-grid-head">
+    <button id="cam-grid-close" class="cam-round" type="button" aria-label="Close">✕</button>
+    <strong>Recents ▾</strong>
+    <span style="flex:1"></span>
+  </div>
+  <div id="cam-grid-body" class="cam-grid-body"></div>
+  <button id="cam-grid-send" class="cam-grid-send hidden" type="button">➤ <span id="cam-grid-count">0</span></button>
+</div>
+
+<!-- Media edit (capture / pick ke baad) -->
+<div id="cam-edit" class="cam-screen hidden" aria-label="Edit media">
+  <div class="cam-edit-top">
+    <button id="cam-edit-back" class="cam-round" type="button" aria-label="Back">‹</button>
+    <span style="flex:1"></span>
+    <button id="cam-edit-rotate" class="cam-round" type="button" aria-label="Rotate">🔃</button>
+    <button id="cam-edit-sticker" class="cam-round" type="button" aria-label="Sticker">😀</button>
+    <button id="cam-edit-text" class="cam-round" type="button" aria-label="Add text">Aa</button>
+    <button id="cam-edit-draw" class="cam-round" type="button" aria-label="Draw">✏️</button>
+    <button id="cam-edit-crop" class="cam-round" type="button" aria-label="Crop">◫</button>
+  </div>
+  <div class="cam-edit-stage" id="cam-edit-stage">
+    <canvas id="cam-edit-canvas"></canvas>
+    <video id="cam-edit-video" class="hidden" controls playsinline></video>
+    <div id="cam-edit-hint" class="cam-edit-hint hidden">Drag to move the photo • scroll / pinch to zoom • tap Crop again when done</div>
+  </div>
+  <div id="cam-edit-film" class="cam-strip cam-film"></div>
+  <div id="cam-edit-textrow" class="cam-text-row hidden">
+    <input id="cam-edit-text-input" type="text" placeholder="Type text…" autocomplete="off" />
+    <span id="cam-edit-colors" class="cam-colors"></span>
+    <button id="cam-edit-text-add" class="btn-primary" type="button">Add</button>
+  </div>
+  <div class="cam-edit-bottom">
+    <input id="cam-edit-caption" type="text" placeholder="Add a caption…" autocomplete="off" />
+    <button id="cam-edit-vo" class="cam-vo-btn" type="button" aria-label="View once">1 &middot; View once</button>
+    <button id="cam-edit-send" class="cam-send-btn" type="button" aria-label="Send">➤</button>
+  </div>
+</div>
+
+<!-- Sticker picker -->
+<div id="cam-sticker-sheet" class="sheet hidden">
+  <div class="sheet-title">Stickers</div>
+  <div class="cam-sticker-tabs">
+    <button data-stk-tab="recent" class="active" type="button">Recent</button>
+    <button data-stk-tab="content" type="button">Content</button>
+    <button data-stk-tab="shapes" type="button">Shapes</button>
+    <button data-stk-tab="fav" type="button">Favorites</button>
+  </div>
+  <div id="cam-sticker-grid" class="cam-sticker-grid"></div>
+  <p class="hint">Double-tap a sticker to add it to Favorites.</p>
+</div>
+<!-- CAMERA-BLOCK-END -->
+
+<script>
+/* Paint dark BEFORE first paint: dark is the default theme, and the
+   .dark class is otherwise only added by app.js after load — without
+   this the page (and the overscroll / status-bar area behind it) flashes
+   white on every open. Reads any saved appearance (light stays light). */
+try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { var __k = localStorage.key(__i); if (__k && /:appearance$/.test(__k)) { try { var __a = JSON.parse(localStorage.getItem(__k) || "{}"); if (__a && __a.theme === "light") __dark = false; } catch (e) {} } } if (__dark) document.body.classList.add("dark"); } catch (e) {}
+</script>
 <div id="app">
   <!-- Login-first gate: no separate Chat V2 login, uses the panel session -->
   <div id="login-gate" class="gate hidden">
@@ -166,20 +251,26 @@
             </div>
             <button id="reply-preview-cancel" class="rp-cancel" type="button" aria-label="Cancel reply">✕</button>
           </div>
-          <!-- Voice recording bar: visible while recording, live seconds. -->
+          <!-- Voice recording bar (WhatsApp-style): live timer + live waveform
+               on the top row, trash / Pause-Resume / green send on the bottom. -->
           <div id="voice-rec-bar" class="voice-rec-bar hidden">
-            <span class="rec-dot" aria-hidden="true"></span>
-            <span class="rec-label">Recording</span>
-            <span id="voice-rec-time" class="rec-time">0:00</span>
-            <span id="voice-rec-status" class="rec-status"></span>
-            <button id="voice-rec-lock" class="btn-ghost" type="button" title="Lock recording">🔒 Lock</button>
-            <button id="voice-rec-cancel" class="btn-ghost" type="button">Cancel</button>
-            <button id="voice-rec-stop" class="btn-primary" type="button">Stop &amp; send</button>
+            <div class="vr-row1">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span id="voice-rec-time" class="rec-time">0:00</span>
+              <canvas id="voice-rec-wave" class="vr-wave" width="320" height="36" aria-hidden="true"></canvas>
+              <span id="voice-rec-status" class="rec-status hidden"></span>
+              <button id="voice-rec-vo" class="vr-vo" type="button" aria-label="Send as view once">1</button>
+            </div>
+            <div class="vr-row2">
+              <button id="voice-rec-cancel" class="vr-trash" type="button" aria-label="Delete recording">🗑️</button>
+              <button id="voice-rec-pause" class="vr-pause" type="button"><span id="voice-rec-pause-ico">⏸</span> <span id="voice-rec-pause-label">Pause</span></button>
+              <button id="voice-rec-stop" class="vr-send" type="button" aria-label="Send voice message">➤</button>
+            </div>
           </div>
           <div class="composer-row">
             <div class="composer-pill">
               <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
-              <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
+              <textarea id="composer-input" rows="1" placeholder="Message" autocomplete="off" enterkeyhint="enter"></textarea>
               <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
               <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
             </div>
@@ -583,6 +674,7 @@
     <button type="button" data-react="👍" aria-label="Like">👍</button>
   </div>
   <button class="menu-item" data-msg-act="reply" type="button">↩️ Reply</button>
+  <button class="menu-item" data-msg-act="download" type="button">⬇️ Download</button>
   <button class="menu-item" data-msg-act="edit" type="button">✏️ Edit</button>
   <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
   <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>
@@ -769,6 +861,22 @@
   </div>
   <div id="media-viewer-body" class="media-viewer-body"></div>
   <div id="media-viewer-cap" class="media-viewer-cap"></div>
+</div>
+
+<!-- View-once page (full screen): tapping a view-once message opens ONLY
+     that one-time item here — text, voice player, photo or video. No Save /
+     Forward / Share anywhere on this page. After viewing/listening once and
+     going back, the message shows "opened" and never opens again. -->
+<div id="vo-page" class="media-viewer hidden">
+  <div class="mv-top">
+    <button id="vo-page-back" type="button" aria-label="Back">&#8249;</button>
+    <div class="mv-title">
+      <strong id="vo-page-name">&mdash;</strong>
+      <span id="vo-page-sub">View once</span>
+    </div>
+  </div>
+  <div id="vo-page-body" class="vo-page-body"></div>
+  <div id="vo-page-foot" class="vo-page-foot">This message can only be viewed once</div>
 </div>
 
 <!-- Media viewer three-dot menu -->

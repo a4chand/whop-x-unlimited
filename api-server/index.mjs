@@ -73698,6 +73698,10 @@ async function chatV2ShapeMessages(rows, viewerId, memberIds) {
   return rows.map((m) => {
     const viewedOnceBy = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
     const alreadyViewed = m.viewOnce && m.senderId !== viewerId && viewedOnceBy.includes(viewerId);
+    // Sender side: "opened" means a recipient really opened it (reported
+    // through POST .../messages/:id/viewed). The receiver's own side keeps
+    // using alreadyViewed only.
+    const openedByRecipient = m.viewOnce && m.senderId === viewerId && viewedOnceBy.length > 0;
     const sender = senderById.get(m.senderId);
     return {
       id: m.id,
@@ -73709,7 +73713,7 @@ async function chatV2ShapeMessages(rows, viewerId, memberIds) {
       mediaUrl: m.viewOnce && m.senderId !== viewerId ? (alreadyViewed ? null : m.mediaUrl || null) : m.mediaUrl || null,
       mediaSize: (m.mediaSize ?? null) === null ? null : Number(m.mediaSize),
       viewOnce: !!m.viewOnce,
-      viewedOnce: alreadyViewed,
+      viewedOnce: alreadyViewed || openedByRecipient,
       durationSec: m.durationSec ?? null,
       status: chatV2ComputeStatus(m, memberIds, readsByMsg.get(m.id) || new Set(), onlineIds),
       edited: !!m.edited,
@@ -74083,11 +74087,13 @@ var chatV2_default = (() => {
   // Hides deleted-for-everyone and my deleted-for-me. Delivery is an
   // EXPLICIT ack, never a side-effect of any fetch: only a foreground
   // fetch (?deliver=1, sent by the web app only when the tab is visible)
-  // upgrades 'sent' to 'delivered' and consumes view-once media. A plain
-  // GET (background poll, hidden tab, list refresh) is read-only — that is
-  // what used to flip double ticks for recipients whose net was off / who
-  // never received anything. The delivery ack itself lives in
-  // POST /conversations/:id/delivered (notification reached the device).
+  // upgrades 'sent' to 'delivered'. A plain GET (background poll, hidden
+  // tab, list refresh) is read-only — that is what used to flip double
+  // ticks for recipients whose net was off / who never received anything.
+  // Fetching never consumes view-once media either — only an explicit
+  // POST .../messages/:id/viewed (the receiver really opened it) does.
+  // The delivery ack itself lives in POST /conversations/:id/delivered
+  // (notification reached the device).
   router.get("/conversations/:id/messages", requireAuth, async (req, res) => {
     try {
       const me = req.user;
@@ -74119,21 +74125,19 @@ var chatV2_default = (() => {
         return true;
       });
       const shaped = await chatV2ShapeMessages(visible.slice().reverse(), me.id, memberIds);
-      // Foreground-only fetch side-effects: mark sent -> delivered, and
-      // consume view-once media on first foreground fetch. A background /
-      // hidden fetch (?deliver absent) changes nothing — the sender keeps
-      // a single tick until the recipient's device actually receives it.
+      // Foreground-only fetch side-effect: mark sent -> delivered. A
+      // background / hidden fetch (?deliver absent) changes nothing — the
+      // sender keeps a single tick until the recipient's device actually
+      // receives it. NOTE: fetching NEVER consumes view-once media any
+      // more — that used to burn the message the moment the chat was
+      // opened, before the user ever pressed play. Only an explicit
+      // POST .../messages/:id/viewed (the receiver really opened it)
+      // marks it viewed.
       const ackDeliver = req.query.deliver === "1" || req.query.deliver === "true";
       for (const m of visible) {
         try {
           if (ackDeliver && m.senderId !== me.id && m.status === "sent") {
             await db.update(chatV2MessagesTable).set({ status: "delivered" }).where(eq(chatV2MessagesTable.id, m.id));
-          }
-          if (ackDeliver && m.viewOnce && m.senderId !== me.id) {
-            const seen = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
-            if (!seen.includes(me.id)) {
-              await db.update(chatV2MessagesTable).set({ viewedOnceBy: [...seen, me.id] }).where(eq(chatV2MessagesTable.id, m.id));
-            }
           }
         } catch (err) {
           logger.warn({ err, messageId: m.id }, "Chat V2 fetch side-effect failed");
@@ -74175,6 +74179,51 @@ var chatV2_default = (() => {
       }
       logger.error({ err }, "Failed to send Chat V2 message");
       res.status(500).json({ error: "Could not send message" });
+    }
+  });
+  // POST /conversations/:id/messages/:mid/viewed — the receiver marks a
+  // view-once message as actually VIEWED (opened/played on their device).
+  // This is the ONLY thing that consumes view-once media on the server: a
+  // plain fetch never does (it used to burn the message the moment the
+  // chat was opened, before the user ever pressed play). The sender learns
+  // about it through viewedOnce on their own side of the same message.
+  // Idempotent; the sender's own tap is a no-op; non-members get 403.
+  router.post("/conversations/:id/messages/:mid/viewed", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      const mid = Number(req.params.mid);
+      if (!Number.isSafeInteger(convId) || convId <= 0 || !Number.isSafeInteger(mid) || mid <= 0) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const [msg] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.id, mid), eq(chatV2MessagesTable.conversationId, convId)));
+      if (!msg) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      if (!msg.viewOnce || msg.senderId === me.id) {
+        res.json({ ok: true, viewedOnce: false });
+        return;
+      }
+      const seen = Array.isArray(msg.viewedOnceBy) ? msg.viewedOnceBy : [];
+      if (!seen.includes(me.id)) {
+        await db.update(chatV2MessagesTable).set({ viewedOnceBy: [...seen, me.id] }).where(eq(chatV2MessagesTable.id, msg.id));
+      }
+      res.json({ ok: true, viewedOnce: true });
+    } catch (err) {
+      logger.error({ err }, "Failed to mark Chat V2 view-once message viewed");
+      res.status(500).json({ error: "Could not mark viewed" });
     }
   });
   // ---------- typing / recording indicators (poll-based, no WebSocket) ----------

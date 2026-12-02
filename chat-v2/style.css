@@ -9,7 +9,7 @@
   --text: #111b21; --muted: #667781; --accent: #00a884; --accent2: #25d366;
   --wa-green: #25d366; --wa-teal: #128c7e; --wa-dark: #075e54;
   --blue: #53bdeb; --red: #f15c6d; --green: #00a884; --gold: #c98a04;
-  --border: #e9edef; --bubble-out: #d9fdd3; --bubble-in: #ffffff;
+  --border: #e9edef; --wa-border: #e9edef; --bubble-out: #d9fdd3; --bubble-in: #ffffff;
   --chat-bg: #efeae2;
   --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
@@ -20,8 +20,9 @@ html, body { height: 100%; }
    and the Android navigation bar at the bottom melt into the app — no cut,
    no line. theme-color meta (updated per theme in applyAppearance) paints
    the status bar itself. */
-html { background: var(--bg); }
+html { background: #111b21; }
 html:has(body.dark) { background: #111b21; }
+html:has(body:not(.dark)) { background: #ffffff; }
 body {
   background: var(--bg); color: var(--text);
   font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -37,7 +38,8 @@ body {
   #main { max-width: 480px; margin: 0 auto; border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
   .sheet { max-width: 480px; left: 50% !important; transform: translateX(-50%); }
   .panel-drawer { left: calc(50% - 240px) !important; }
-  .media-viewer, .link-viewer { max-width: 480px; margin: 0 auto; }
+  .link-viewer { max-width: 480px; margin: 0 auto; }
+  .media-viewer { max-width: none; }
 }
 
 /* Header — white, green A4CHAND wordmark, sits under the status bar */
@@ -181,20 +183,26 @@ body {
 .msg .edited { font-size: 10px; color: #8696a0; }
 .msg .view-once { font-style: italic; color: var(--gold); }
 .msg .msg-sender { font-size: 13px; font-weight: 700; color: var(--wa-teal); }
-.msg .msg-media { max-width: 100%; border-radius: 8px; display: block; margin-bottom: 4px; }
+.msg .msg-media { max-width: 100%; width: 100%; max-height: 320px; object-fit: cover; border-radius: 8px; display: block; margin-bottom: 4px; }
 .msg .msg-audio { width: 100%; min-width: 200px; }
 .msg .msg-doc { color: var(--wa-teal); text-decoration: none; font-weight: 600; }
 .msg .msg-link { color: var(--wa-teal); text-decoration: underline; word-break: break-all; }
-.msg.media-msg { padding: 4px 4px 6px; max-width: 82%; }
+/* WhatsApp-sized image bubble: max 300px wide (never the whole screen),
+   image capped at 320px tall — a tall portrait photo no longer makes a
+   giant bubble. */
+.msg.media-msg { padding: 4px 4px 6px; max-width: min(300px, 82%); }
 .msg.media-msg .msg-media { margin-bottom: 0; border-radius: 8px 8px 0 0; }
 .msg.media-msg .msg-cap { padding: 6px 6px 0; display: block; }
 .msg.media-msg .msg-time { margin-right: 4px; }
-.msg-media-wrap { position: relative; cursor: pointer; }
+.msg-media-wrap { position: relative; cursor: pointer; width: 250px; max-width: 100%; }
 .msg-media-wrap img { display: block; }
-.video-thumb { position: relative; cursor: pointer; border-radius: 8px; overflow: hidden; background: #000; min-height: 120px; display: flex; align-items: center; justify-content: center; }
+.video-thumb { position: relative; cursor: pointer; border-radius: 8px; overflow: hidden; background: #000; min-height: 170px; max-height: 300px; width: 250px; max-width: 100%; display: flex; align-items: center; justify-content: center; }
 .video-thumb .play-badge { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 22px; display: flex; align-items: center; justify-content: center; }
 .video-thumb .vid-dur { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 2px 6px; border-radius: 6px; }
 .thread-typing { padding: 4px 16px; font-size: 12px; color: var(--wa-teal); background: var(--chat-bg); }
+/* Date separator pill — theme-aware (was inline white bg + grey text,
+   which stuck out as a white pill in dark mode). */
+.date-sep { align-self: center; background: #fff; border-radius: 8px; box-shadow: 0 1px 1px rgba(0,0,0,.12); color: #667781; font-size: 12px; padding: 5px 12px; margin: 8px 0; }
 /* Quote block on top of a bubble (sender name + quoted text).
    FIX (2026-12-02): the quoted text used to be single-line nowrap and got
    CUT at the right edge. It now wraps (up to 3 lines) and never clips. */
@@ -220,9 +228,11 @@ body {
 /* Composer — white pill + green round mic/send (48px), WA sizing */
 .composer { flex: 0 0 auto; width: 100%; overflow: hidden; background: var(--bg); padding: 6px 8px calc(8px + var(--safe-b)); }
 .composer-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; min-width: 0; }
-.composer-pill { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: 24px; padding: 2px 4px; min-height: 44px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.composer-pill { flex: 1 1 0; min-width: 0; display: flex; align-items: flex-end; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: 24px; padding: 2px 4px; min-height: 44px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
 .composer-pill .icon-btn { font-size: 22px; color: var(--muted); padding: 6px; }
-.composer-row input { flex: 1 1 0; width: 0; background: none; border: none; color: var(--text); padding: 10px 6px; font-size: 16px; outline: none; min-width: 0; }
+/* Multi-line auto-grow composer (2026-12-02): textarea grows as lines fill,
+   up to ~5 lines, then scrolls inside — WhatsApp-style. Enter = new line. */
+.composer-row textarea { flex: 1 1 0; width: 0; background: none; border: none; color: var(--text); padding: 10px 6px; font-size: 16px; line-height: 21px; font-family: inherit; outline: none; min-width: 0; resize: none; overflow-y: hidden; max-height: 105px; }
 .morph-btn { width: 48px; height: 48px; border-radius: 50%; border: none; background: var(--wa-green); color: #fff; font-size: 22px; cursor: pointer; flex: 0 0 48px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,.25); position: relative; }
 .morph-btn:active { background: var(--wa-teal); }
 .morph-btn .vo-badge { position: absolute; top: -2px; right: -2px; background: var(--wa-dark); color: #fff; font-size: 10px; font-weight: 800; border-radius: 8px; padding: 1px 5px; }
@@ -331,16 +341,49 @@ body {
 
 /* Media messages: size label + Download button, voice player, typing dots */
 .media-meta { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
-.media-size { font-size: 11px; color: #667781; background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 6px; }
+.media-size { font-size: 11px; color: var(--muted); background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 6px; }
 .msg-dl-btn { background: rgba(0,0,0,.12); border: 1px solid rgba(0,0,0,.15); color: var(--wa-dark); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .msg-dl-btn:disabled { opacity: .7; }
-.msg-media-ph { background: rgba(0,0,0,.08); border-radius: 8px; padding: 18px 12px; text-align: center; font-size: 14px; line-height: 1.6; }
-.voice-player { display: flex; align-items: center; gap: 8px; min-width: 220px; }
-.voice-play { width: 36px; height: 36px; flex: 0 0 auto; border-radius: 50%; border: none; background: var(--wa-teal); color: #fff; font-size: 15px; cursor: pointer; }
-.voice-track { flex: 1; height: 6px; background: rgba(0,0,0,.15); border-radius: 3px; cursor: pointer; min-width: 80px; }
-.voice-fill { height: 100%; width: 0%; background: var(--wa-teal); border-radius: 3px; }
-.voice-time { font-size: 11px; color: #667781; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.voice-player + .msg-audio { display: none; }
+/* Not-yet-downloaded photo/video: a compact WhatsApp-style tile (fixed
+   height, big download circle in the middle, tap the tile to download) —
+   NOT a tall text block + a separate Download button row. */
+.msg-media-ph { background: rgba(0,0,0,.16); border-radius: 8px; padding: 12px; text-align: center; font-size: 14px; line-height: 1.6; min-height: 180px; width: 250px; max-width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; color: var(--text); }
+.msg-media-ph .ph-dl { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.4); color: #fff; display: flex; align-items: center; justify-content: center; border: 2px solid rgba(255,255,255,.85); flex: 0 0 auto; }
+.msg-media-ph .ph-dl .ic { width: 24px; height: 24px; }
+.msg-media-ph .ph-label { font-weight: 600; font-size: 14px; }
+.msg-media-ph .hint { font-size: 12px; }
+/* View-once media placeholder tile (VO-MEDIA): tap once to view, then gone. */
+.vo-tile { background: rgba(0,0,0,.16); border-radius: 8px; padding: 12px; text-align: center; font-size: 14px; line-height: 1.6; min-height: 180px; width: 250px; max-width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; color: var(--text); border: 1px dashed rgba(127,127,127,.5); }
+.vo-tile-eye { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.4); color: #fff; display: flex; align-items: center; justify-content: center; border: 2px solid rgba(255,255,255,.85); flex: 0 0 auto; }
+.vo-tile-eye .ic { width: 24px; height: 24px; }
+.vo-tile-label { font-weight: 600; font-size: 14px; }
+.vo-tile-hint { font-size: 12px; opacity: .75; }
+body.dark .vo-tile { background: rgba(0,0,0,.35); }
+/* WhatsApp-style voice player (VOICE-BLOCK-START): speed pill + play/pause
+   + waveform bars (played bars change colour, dot rides the playhead) +
+   duration below. Outgoing = green bubble, incoming = dark bubble. */
+.voice-player { display: flex; align-items: center; gap: 8px; min-width: 240px; max-width: 100%; }
+.voice-play { width: 34px; height: 34px; flex: 0 0 auto; border: none; background: none; color: #fff; font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+.msg.in .voice-play { color: var(--wa-teal); }
+.voice-speed { flex: 0 0 auto; background: rgba(0,0,0,.22); color: #fff; border: none; border-radius: 12px; padding: 4px 8px; font-size: 12px; font-weight: 700; cursor: pointer; font-variant-numeric: tabular-nums; }
+.msg.in .voice-speed { background: rgba(0,0,0,.08); color: var(--text); }
+.voice-wave { flex: 1; height: 36px; min-width: 80px; display: flex; align-items: center; gap: 2px; cursor: pointer; position: relative; }
+.vw-bar { width: 3px; flex: 0 0 auto; border-radius: 2px; background: rgba(255,255,255,.4); }
+.vw-bar.played { background: #fff; }
+.msg.in .vw-bar { background: rgba(0,0,0,.22); }
+.msg.in .vw-bar.played { background: var(--wa-teal); }
+.voice-dot { position: absolute; top: 50%; left: 0; width: 11px; height: 11px; margin: -5px 0 0 -5px; border-radius: 50%; background: #fff; pointer-events: none; }
+.msg.in .voice-dot { background: var(--wa-teal); }
+.voice-vo-badge { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 50%; background: #fff; color: #111b21; font-size: 13px; font-weight: 800; display: flex; align-items: center; justify-content: center; }
+.voice-dp { flex: 0 0 auto; width: 34px; height: 34px; border-radius: 50%; background: #2a3942; color: #fff; font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: center; position: relative; overflow: visible; }
+.voice-dp img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.voice-dp-mic { position: absolute; right: -2px; bottom: -2px; width: 16px; height: 16px; border-radius: 50%; background: #00a884; display: flex; align-items: center; justify-content: center; }
+.voice-dp-mic .ic { width: 10px; height: 10px; color: #fff; }
+.voice-meta { margin-top: 2px; }
+.voice-time { font-size: 11px; color: rgba(255,255,255,.75); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.msg.in .voice-time { color: var(--muted); }
+.voice-player ~ .msg-audio { display: none; }
+/* WhatsApp-style voice player (VOICE-BLOCK-END) */
 .preview-sizes { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .size-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--muted); background: var(--panel); border-radius: 8px; padding: 8px 10px; }
 .size-row strong { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -351,15 +394,30 @@ body {
 .rec-dot.sm { width: 8px; height: 8px; display: inline-block; }
 .thread-typing { color: var(--wa-teal); }
 
-/* Voice recording bar (live seconds) + upload progress */
-.voice-rec-bar { display: flex; align-items: center; gap: 8px; background: #fdecea; border: 1px solid var(--red); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; font-size: 14px; }
+/* Voice recording bar (WhatsApp-style) + upload progress */
+.voice-rec-bar { background: #111b21; border-radius: 12px; padding: 10px; margin-bottom: 8px; }
+body:not(.dark) .voice-rec-bar { background: #f0f2f5; }
+.vr-row1 { display: flex; align-items: center; gap: 10px; }
+.vr-row2 { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.vr-wave { flex: 1; height: 36px; min-width: 0; }
 .rec-dot { width: 12px; height: 12px; border-radius: 50%; background: #ff3b30; flex: none; animation: rec-pulse 1s infinite; }
 @keyframes rec-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
-.rec-label { color: #b3261e; font-weight: 700; }
-.rec-time { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text); }
-.rec-status { color: var(--muted); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.voice-rec-bar .btn-ghost { padding: 6px 10px; font-size: 13px; }
-.voice-rec-bar .btn-primary { padding: 6px 12px; font-size: 13px; }
+.rec-time { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 15px; color: #fff; }
+body:not(.dark) .rec-time { color: var(--text); }
+.rec-status { color: #8696a0; font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vr-vo { width: 30px; height: 30px; flex: 0 0 auto; border-radius: 50%; border: 1.5px dashed rgba(255,255,255,.7); background: transparent; color: #fff; font-size: 14px; font-weight: 800; cursor: pointer; }
+.vr-vo.on { background: #fff; color: #111b21; border-style: solid; }
+body:not(.dark) .vr-vo { border-color: rgba(0,0,0,.5); color: var(--text); }
+body:not(.dark) .vr-vo.on { background: #111b21; color: #fff; border-style: solid; }
+.vr-trash { background: none; border: none; color: #ff5c5c; cursor: pointer; flex: 0 0 auto; padding: 4px; display: flex; align-items: center; justify-content: center; }
+.vr-trash .ic { width: 24px; height: 24px; }
+.vr-pause { flex: 1; background: #2a3942; color: #fff; border: none; border-radius: 24px; padding: 12px; font-size: 15px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; }
+body:not(.dark) .vr-pause { background: #e4e6eb; color: var(--text); }
+.vr-send { width: 48px; height: 48px; border-radius: 50%; border: none; background: var(--wa-green); color: #fff; font-size: 20px; cursor: pointer; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,.25); }
+.composer.recording .composer-row { display: none; }
+/* Small transient toast for action feedback only (never for incoming msgs) */
+.mini-toast { position: fixed; left: 50%; bottom: 96px; transform: translate(-50%, 10px); background: rgba(17,27,33,.95); color: #fff; padding: 10px 18px; border-radius: 24px; font-size: 14px; z-index: 9999; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: 86vw; text-align: center; box-shadow: 0 4px 16px rgba(0,0,0,.35); }
+.mini-toast.show { opacity: 1; transform: translate(-50%, 0); }
 .media-progress { margin: 10px 0; }
 .media-progress-track { height: 8px; background: var(--panel); border-radius: 4px; overflow: hidden; }
 .media-progress-bar { height: 100%; width: 0%; background: var(--wa-green); transition: width .2s; }
@@ -377,11 +435,16 @@ body {
 .media-viewer { position: fixed; inset: 0; z-index: 80; background: #000; display: flex; flex-direction: column; }
 .media-viewer-bar { display: flex; align-items: center; justify-content: space-between; padding: calc(10px + var(--safe-t)) 12px 8px; color: #fff; }
 .media-viewer-bar button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 10px; }
-.media-viewer-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
-.media-viewer-body img, .media-viewer-body video { max-width: 100%; max-height: 100%; object-fit: contain; }
-.media-viewer-cap { color: #ddd; text-align: center; padding: 10px 16px calc(14px + var(--safe-b)); font-size: 14px; }
+/* TRUE FULLSCREEN viewer: the media fills the whole viewport edge-to-edge.
+   The top bar + caption float OVER the image — they used to be in-flow,
+   which shrank the body and left black bars on all four sides. */
+.media-viewer-body, #status-viewer-body { position: absolute; inset: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
+.media-viewer-body img, .media-viewer-body video, #status-viewer-body img, #status-viewer-body video { width: 100%; height: 100%; object-fit: contain; }
+.media-viewer-cap { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; color: #ddd; text-align: center; padding: 10px 16px calc(14px + var(--safe-b)); font-size: 14px; background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.55)); }
+.media-viewer-cap:empty { display: none; }
 /* WhatsApp-style viewer top bar: back + sender/time + download + forward + more */
-#media-viewer .mv-top { display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); transition: opacity .2s ease-out, transform .2s ease-out; }
+#media-viewer .mv-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); transition: opacity .2s ease-out, transform .2s ease-out; }
+#status-viewer .mv-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); }
 #media-viewer .mv-top button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 8px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
 #media-viewer .mv-top button:active { background: rgba(255,255,255,.15); }
 #media-viewer .mv-top .ic { width: 24px; height: 24px; }
@@ -423,7 +486,7 @@ body {
 .profile-tabs{display:flex;gap:0;border-bottom:1px solid var(--wa-border);margin:8px 0 0}
 .profile-tabs button{flex:1;background:none;border:0;padding:10px 0;font-size:15px;color:#667781;cursor:pointer;border-bottom:2px solid transparent}
 .profile-tabs button.active{color:#111b21;font-weight:600;border-bottom-color:var(--wa-green)}
-.profile-desc{padding:10px 16px;font-size:14px;color:#111b21}
+.profile-desc{padding:10px 16px;font-size:14px;color:var(--text)}
 .profile-desc p{margin:0;white-space:pre-wrap;word-break:break-word}
 .member-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f2f5;cursor:pointer}
 .member-row .avatar{width:40px;height:40px;font-size:15px}
@@ -431,8 +494,8 @@ body {
 .sheet-list{max-height:50vh;overflow-y:auto}
 .sheet-list .chat-row{padding:8px 4px}
 .starred-row{padding:10px 4px;border-bottom:1px solid #f0f2f5;cursor:pointer}
-.starred-row .s-body{font-size:14px;color:#111b21}
-.starred-row .s-meta{font-size:12px;color:#667781}
+.starred-row .s-body{font-size:14px;color:var(--text)}
+.starred-row .s-meta{font-size:12px;color:var(--muted)}
 .dp-cam{position:relative;margin-top:-28px;margin-left:110px;background:var(--wa-green);color:#fff;border:0;border-radius:50%;width:44px;height:44px;font-size:20px;cursor:pointer}
 .avatar.ownp{width:150px;height:150px;font-size:56px;margin:0 auto}
 .profile-hero{position:relative;text-align:center}
@@ -443,7 +506,7 @@ body {
 body.dark { color-scheme: dark; background: #111b21; color: #e9edef;
   --bg: #111b21; --bg2: #0b141a; --panel: #202c33; --panel2: #2a3942;
   --text: #e9edef; --muted: #8696a0; --accent: #00a884; --accent2: #25d366;
-  --border: #222d34; --bubble-out: #005c4b; --bubble-in: #202c33; --chat-bg: #0b141a; }
+  --border: #222d34; --wa-border: #222d34; --bubble-out: #005c4b; --bubble-in: #202c33; --chat-bg: #0b141a; }
 body.dark #topbar, body.dark .thread-head, body.dark .sel-bar, body.dark .profile-head,
 body.dark #tabs, body.dark .composer { background: #1f2c34; }
 body.dark .brand-name { color: #e9edef; }
@@ -482,6 +545,29 @@ body.dark .tab.active { color: #e9edef; }
 body.dark .tab.active .tab-ico { background: #2a3942; }
 body.dark .thread-body { background-color: #0b141a; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='1' opacity='0.05'%3E%3Ccircle cx='20' cy='20' r='8'/%3E%3Cpath d='M60 10 l6 10 l10 2 -7 7 2 10 -9 -5 -9 5 2 -10 -7 -7 10 -2z'/%3E%3Ccircle cx='100' cy='60' r='5'/%3E%3Cpath d='M15 90 q10 -12 20 0'/%3E%3Ccircle cx='70' cy='100' r='7'/%3E%3C/g%3E%3C/svg%3E"); }
 body.dark .thread-typing { background: #0b141a; }
+/* ---- Dark contrast audit (2026-12-02): every one of these was a dark
+   colour on a dark surface — dark-green/teal/grey text on dark bubbles,
+   black text on dark background, or light text on a light chip. All now
+   use bright WhatsApp-dark values. ---- */
+body.dark .msg-dl-btn { color: #a8d8c8; background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.2); }
+body.dark .msg-doc, body.dark .msg-link { color: #53bdeb; }
+body.dark .msg .msg-sender { color: #00a884; }
+body.dark .reply-preview .rp-name { color: #00a884; }
+body.dark .thread-typing { color: #00a884; }
+body.dark .link-btn { color: #00a884; }
+body.dark .notify-explain .ok { color: #00a884; }
+body.dark .call-contact-chip { background: #202c33; border-color: #2a3942; }
+body.dark .rec-label { color: #ff8a80; }
+body.dark .profile-row .pr-toggle { background: #374045; }
+body.dark .msg.in .vw-bar { background: rgba(255,255,255,.3); }
+body.dark .msg.in .vw-bar.played { background: #fff; }
+body.dark .msg.in .voice-dot { background: #fff; }
+body.dark .msg.in .voice-speed { background: rgba(255,255,255,.14); color: #e9edef; }
+body.dark .msg.in .voice-play { color: #e9edef; }
+body.dark .msg .view-once { color: #ffd75e; }
+body.dark .msg-media-ph { background: rgba(0,0,0,.35); }
+body.dark .date-sep { background: #182229; color: #8696a0; box-shadow: 0 1px 1px rgba(0,0,0,.4); }
+body.dark input::placeholder, body.dark textarea::placeholder { color: #8696a0; }
 body.dark .profile-section { border-top-color: #0b141a; }
 body.dark .profile-tabs button { color: #8696a0; }
 body.dark .profile-tabs button.active { color: #e9edef; border-bottom-color: #00a884; }
@@ -495,7 +581,7 @@ body.dark .media-opts select { background: #202c33; color: #e9edef; border-color
 body.dark input, body.dark textarea, body.dark select { background: #202c33; color: #e9edef; border-color: #2a3942; }
 body.dark .sheet-x { background: #2a3942; color: #e9edef; }
 body.dark .react-bar { background: #111b21; border-color: #2a3942; }
-body.dark .voice-rec-bar { background: #2a1a1a; border-color: #7a2e2e; }
+
 body.dark .member-row { border-bottom-color: #222d34; }
 body.dark .starred-row { border-bottom-color: #222d34; }
 body.dark .channel-row { border-bottom-color: #222d34; }
@@ -558,3 +644,127 @@ body.dark .avatar .online-dot { border-color: #111b21; }
 .thread-body, .view { scroll-behavior: smooth; }
 button, .icon-btn, .chip, .tab, .chat-row, .profile-row { transition: background-color .15s ease, transform .12s ease; }
 .icon-btn:active, .tab:active { transform: scale(.94); }
+
+
+/* ===== In-app camera (WhatsApp-style) — CAMERA-BLOCK-START ===== */
+.cam-screen { position: fixed; inset: 0; z-index: 80; background: #000; color: #fff; display: flex; flex-direction: column; overflow: hidden; }
+.cam-screen.hidden { display: none; }
+#cam-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+#cam-video.mirror { transform: scaleX(-1); }
+.cam-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; align-items: center; gap: 8px; padding: calc(12px + var(--safe-t, 0px)) 14px 10px; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); }
+.cam-top-spacer { flex: 1; }
+.cam-round { width: 44px; height: 44px; min-width: 44px; border-radius: 50%; border: none; background: rgba(0,0,0,.45); color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 20px; }
+.cam-round .ic { width: 22px; height: 22px; }
+.cam-round.on { background: var(--wa-green, #25d366); }
+.cam-rec { position: absolute; top: calc(64px + var(--safe-t, 0px)); left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 8px; background: rgba(0,0,0,.55); color: #fff; border-radius: 20px; padding: 6px 12px; font-size: 14px; }
+.cam-rec.hidden { display: none; }
+.cam-rec .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #f00; animation: rec-pulse 1s infinite; }
+.cam-rec-hint { font-size: 12px; color: #ddd; }
+.cam-filter-name { position: absolute; top: calc(110px + var(--safe-t, 0px)); left: 50%; transform: translateX(-50%); z-index: 3; background: rgba(0,0,0,.55); color: #fff; border-radius: 16px; padding: 5px 12px; font-size: 13px; }
+.cam-filter-name.hidden { display: none; }
+.cam-strip { position: absolute; left: 0; right: 0; bottom: 158px; z-index: 3; display: flex; gap: 8px; padding: 0 12px; overflow-x: auto; scrollbar-width: none; }
+.cam-strip::-webkit-scrollbar { display: none; }
+.cam-strip:empty { display: none; }
+.cam-thumb { position: relative; width: 64px; height: 64px; min-width: 64px; border-radius: 10px; overflow: hidden; cursor: pointer; border: 2px solid transparent; background: #111; }
+.cam-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cam-thumb.active { border-color: var(--wa-green, #25d366); }
+.cam-thumb-play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; background: rgba(0,0,0,.35); }
+.cam-thumb-play .ic { width: 22px; height: 22px; }
+.cam-bottom { position: absolute; left: 0; right: 0; bottom: 62px; z-index: 3; display: flex; align-items: center; justify-content: space-around; padding: 0 18px; }
+.cam-shutter { width: 74px; height: 74px; border-radius: 50%; border: 4px solid #fff; background: #fff; cursor: pointer; padding: 0; box-shadow: 0 0 0 4px rgba(255,255,255,.25); }
+.cam-shutter:active { transform: scale(.94); }
+.cam-shutter.recording { background: #f00; border-color: #f00; box-shadow: 0 0 0 6px rgba(255,0,0,.3); }
+.cam-mode { position: absolute; left: 0; right: 0; bottom: calc(14px + var(--safe-b, 0px)); z-index: 3; display: flex; justify-content: center; gap: 24px; }
+.cam-mode button { background: none; border: none; color: #bbb; font-size: 15px; cursor: pointer; padding: 4px 8px; }
+.cam-mode button.active { color: #fff; background: rgba(255,255,255,.22); border-radius: 16px; font-weight: 700; }
+/* Recents grid */
+.cam-grid-head { display: flex; align-items: center; gap: 10px; padding: calc(12px + var(--safe-t, 0px)) 14px 10px; font-size: 18px; background: #111b21; }
+.cam-grid-body { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 2px; background: #000; }
+.cam-grid-tile { position: relative; aspect-ratio: 1; overflow: hidden; cursor: pointer; background: #111; }
+.cam-grid-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cam-grid-tile.sel img { opacity: .45; }
+.cam-grid-tile.sel { outline: 3px solid var(--wa-green, #25d366); outline-offset: -3px; }
+.cam-grid-num { position: absolute; top: 8px; right: 8px; width: 26px; height: 26px; border-radius: 50%; background: var(--wa-green, #25d366); color: #fff; font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.cam-grid-num.hidden { display: none; }
+.cam-grid-play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; }
+.cam-grid-play .ic { width: 28px; height: 28px; }
+.cam-grid-device { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: #ccc; font-size: 13px; background: #1f2c34; }
+.cam-grid-dev-ico .ic { width: 30px; height: 30px; }
+.cam-grid-send { position: absolute; right: 18px; bottom: calc(24px + var(--safe-b, 0px)); z-index: 4; min-width: 64px; height: 56px; border-radius: 28px; border: none; background: var(--wa-green, #25d366); color: #fff; font-size: 20px; font-weight: 700; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.45); padding: 0 18px; }
+.cam-grid-send.hidden { display: none; }
+/* Edit screen */
+.cam-edit-top { position: absolute; top: 0; left: 0; right: 0; z-index: 4; display: flex; align-items: center; gap: 6px; padding: calc(10px + var(--safe-t, 0px)) 10px 8px; background: linear-gradient(rgba(0,0,0,.6), rgba(0,0,0,0)); }
+.cam-edit-top .cam-round { background: rgba(0,0,0,.45); }
+.cam-edit-top .cam-round.active { background: var(--wa-green, #25d366); }
+.cam-edit-top .cam-round span.txt-aa { font-size: 18px; font-weight: 700; }
+.cam-edit-stage { position: absolute; inset: 0; background: #000; touch-action: none; }
+#cam-edit-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+#cam-edit-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+#cam-edit-video.hidden { display: none; }
+.cam-edit-hint { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 3; text-align: center; background: rgba(0,0,0,.6); color: #fff; border-radius: 12px; padding: 8px 10px; font-size: 12.5px; }
+.cam-edit-hint.hidden { display: none; }
+.cam-film { bottom: 118px; }
+.cam-text-row { position: absolute; left: 0; right: 0; bottom: 118px; z-index: 4; display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: rgba(0,0,0,.55); }
+.cam-text-row.hidden { display: none; }
+.cam-text-row input { flex: 1; min-width: 0; background: #1f2c34; border: 1px solid #374045; border-radius: 18px; color: #fff; padding: 9px 12px; font-size: 15px; outline: none; }
+.cam-colors { display: flex; gap: 6px; }
+.cam-colors .cdot { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+.cam-colors .cdot.on { border-color: #fff; }
+.cam-edit-bottom { position: absolute; left: 0; right: 0; bottom: calc(12px + var(--safe-b, 0px)); z-index: 4; display: flex; gap: 10px; align-items: center; padding: 0 12px; }
+.cam-edit-bottom input { flex: 1; min-width: 0; background: #1f2c34; border: 1px solid #374045; border-radius: 22px; color: #fff; padding: 11px 14px; font-size: 15px; outline: none; }
+.cam-send-btn { width: 48px; height: 48px; min-width: 48px; border-radius: 50%; border: none; background: var(--wa-green, #25d366); color: #fff; font-size: 20px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.cam-send-btn .ic { width: 22px; height: 22px; }
+/* Sticker picker */
+.cam-sticker-tabs { display: flex; gap: 8px; margin-bottom: 10px; }
+.cam-sticker-tabs button { flex: 1; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 18px; padding: 7px 4px; font-size: 13px; cursor: pointer; }
+.cam-sticker-tabs button.active { background: var(--wa-green, #25d366); border-color: var(--wa-green, #25d366); color: #fff; font-weight: 700; }
+.cam-sticker-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.cam-sticker-item { background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 12px; padding: 14px 6px; font-size: 14px; cursor: pointer; }
+.cam-sticker-item:active { transform: scale(.96); }
+/* Send-time upload animation: WhatsApp-style circular progress ring over
+   the media being uploaded (real bytes — bigger file fills slower),
+   X in the middle cancels the upload. */
+.msg.uploading .up-grid { position: relative; display: grid; grid-template-columns: 1fr 1fr; gap: 2px; border-radius: 8px; overflow: hidden; }
+.msg.uploading .up-grid.single { grid-template-columns: 1fr; }
+.up-tile { position: relative; aspect-ratio: 1; background: #111; overflow: hidden; }
+.up-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.up-tile.up-video-tile { display: flex; align-items: center; justify-content: center; color: #fff; }
+.up-tile.up-video-tile .ic { width: 30px; height: 30px; }
+.up-more { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); color: #fff; font-size: 26px; font-weight: 700; }
+.up-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); }
+.up-ring { width: 64px; height: 64px; transform: rotate(-90deg); }
+.up-ring-bg { fill: none; stroke: rgba(255,255,255,.35); stroke-width: 5; }
+.up-ring-fg { fill: none; stroke: #25d366; stroke-width: 5; stroke-linecap: round; }
+.up-cancel { position: absolute; width: 30px; height: 30px; border-radius: 50%; border: none; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+/* ===== In-app camera — CAMERA-BLOCK-END ===== */
+
+/* View-once page (VO-PAGE): full-screen, only the one-time item. Reuses
+   .media-viewer positioning; its own body/foot so the top bar never covers
+   the content. The voice player reuses the thread styles (white on black). */
+#vo-page .mv-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); }
+#vo-page .mv-top button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 8px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+#vo-page .mv-top button:active { background: rgba(255,255,255,.15); }
+#vo-page .mv-title { display: flex; flex-direction: column; line-height: 1.25; }
+#vo-page .mv-title strong { font-size: 15px; }
+#vo-page .mv-title span { font-size: 12px; opacity: .8; }
+.vo-page-body { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: calc(70px + var(--safe-t)) 16px calc(60px + var(--safe-b)); overflow: auto; }
+.vo-page-body img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; }
+.vo-page-body video { max-width: 100%; max-height: 100%; border-radius: 8px; background: #000; }
+.vo-page-text { font-size: 20px; line-height: 1.55; max-width: 560px; text-align: center; word-break: break-word; color: #fff; }
+.vo-page-text a { color: #7dd3fc; }
+.vo-page-voice { width: 100%; max-width: 420px; background: rgba(255,255,255,.08); border-radius: 14px; padding: 16px; }
+.vo-page-foot { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; color: #bbb; text-align: center; padding: 10px 16px calc(14px + var(--safe-b)); font-size: 13px; }
+.vo-page-opened { text-align: center; color: #fff; font-size: 18px; line-height: 1.6; }
+.vo-page-opened .ic { width: 44px; height: 44px; opacity: .8; }
+.vo-page-opened-sub { font-size: 13px; opacity: .7; }
+/* VO-SECURE: nothing on the view-once page can be selected, dragged or
+   called up in a long-press menu; printing the page prints nothing.
+   The APK wrapper's FLAG_SECURE is what blocks system screenshots and
+   screen recordings (see voSetSecure in app.js). */
+#vo-page, #vo-page * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#vo-page img, #vo-page video { -webkit-user-drag: none; }
+@media print { #vo-page { display: none !important; } }
+/* View-once toggle on the media edit/send screen (cam-edit): WhatsApp-style
+   "1" — off by default, teal when the send will be one-time. */
+.cam-vo-btn { flex: 0 0 auto; background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.35); border-radius: 20px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.cam-vo-btn.on { background: var(--wa-teal); border-color: var(--wa-teal); }
