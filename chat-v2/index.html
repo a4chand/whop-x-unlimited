@@ -3,11 +3,11 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-<meta name="theme-color" content="#0b141a" />
+<meta name="theme-color" content="#ffffff" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>WHOP X UNLIMITED $ Chat V2</title>
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<title>A4CHAND Chat V2</title>
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -15,7 +15,7 @@
   <!-- Login-first gate: no separate Chat V2 login, uses the panel session -->
   <div id="login-gate" class="gate hidden">
     <div class="gate-card">
-      <div class="gate-logo">WHOP X UNLIMITED $</div>
+      <div class="gate-logo">A4CHAND</div>
       <h1>Chat V2</h1>
       <p>Please login to the panel first, then open Chat V2 again.</p>
       <button id="gate-login-btn" class="btn-primary" type="button">Go to panel login</button>
@@ -29,7 +29,7 @@
       <div class="brand">
         <div class="avatar sm" id="my-avatar">?</div>
         <div class="brand-text">
-          <span class="brand-name">WHOP X UNLIMITED $ Chat V2</span>
+          <span class="brand-name">A4CHAND</span>
           <span id="my-presence" class="my-presence">offline</span>
         </div>
         <span id="net-dot" class="net-dot online" title="Connection"></span>
@@ -46,15 +46,18 @@
     <nav id="panel-drawer" class="panel-drawer hidden" aria-label="Panel navigation">
       <div class="drawer-head">
         <span class="brand-mark">A4</span>
-        <span class="drawer-title">WHOP X Panel</span>
+        <span class="drawer-title">A4CHAND Panel</span>
         <button id="drawer-close" class="icon-btn" type="button" aria-label="Close menu">✕</button>
       </div>
       <div id="panel-menu-list" class="drawer-list"></div>
     </nav>
 
-    <!-- Exact-username / email contact search -->
+    <!-- Exact-username / email contact search (WhatsApp-style search pill) -->
     <div id="contact-search" class="contact-search">
-      <input id="contact-search-input" type="text" placeholder="Find contact by exact username or email…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <div class="search-pill">
+        <span class="mag">🔍</span>
+        <input id="contact-search-input" type="text" placeholder="Ask Meta AI or Search" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      </div>
       <button id="contact-search-btn" class="btn-primary" type="button">Search</button>
     </div>
     <div id="contact-search-result" class="contact-result hidden"></div>
@@ -62,9 +65,10 @@
     <!-- Filters -->
     <div id="filters" class="filters" role="tablist" aria-label="Chat filters">
       <button class="chip active" data-filter="all" type="button">All</button>
-      <button class="chip" data-filter="unread" type="button">Unread</button>
-      <button class="chip" data-filter="favorites" type="button">Favorites</button>
+      <button class="chip" data-filter="unread" type="button">Unread <span class="cnt" id="filter-count-unread"></span></button>
+      <button class="chip" data-filter="favorites" type="button">Favorites <span class="cnt" id="filter-count-fav"></span></button>
       <button class="chip" data-filter="groups" type="button">Groups</button>
+      <button class="chip" id="filter-add-group" type="button" aria-label="New group">＋</button>
       <button id="fav-add-btn" class="chip chip-action hidden" type="button">＋ Add to favorite</button>
       <button id="group-create-btn" class="chip chip-action hidden" type="button">＋ Create Group</button>
     </div>
@@ -78,14 +82,16 @@
 
       <!-- UPDATES: Status then Channels -->
       <section id="view-updates" class="view">
-        <div class="section-title">Status <span class="section-sub">24 hours</span></div>
-        <div class="status-row">
-          <div id="my-status" class="status-item mine">
-            <div class="avatar lg">＋</div>
-            <div class="status-meta"><strong>My status</strong><span>Tap to post</span></div>
-          </div>
-          <div id="status-list" class="status-list"></div>
+        <div class="updates-head">Updates</div>
+        <div class="section-title">Status</div>
+        <div id="my-status" class="status-row-item">
+          <div class="avatar mine">＋</div>
+          <div class="status-meta"><strong>Add status</strong><span>Current mood?</span></div>
         </div>
+        <div class="section-title">Recent updates</div>
+        <div id="status-list" class="status-list-vertical"></div>
+        <div id="status-empty" class="empty hidden">No recent updates.</div>
+        <button id="status-view-more" class="status-view-more hidden" type="button">⌄&nbsp; View more</button>
         <div class="section-title">Channels <button id="channels-view-more" class="link-btn" type="button">View more</button></div>
         <div id="channel-admin-box" class="channel-admin hidden">
           <input id="channel-post-text" type="text" placeholder="Post to channel…" />
@@ -95,28 +101,53 @@
         <div id="channel-all" class="hidden"></div>
       </section>
 
-      <!-- COMMUNITY: placeholder only -->
+      <!-- COMMUNITY: the user's groups -->
       <section id="view-community" class="view">
-        <div class="empty big">Community<br /><span>Coming soon</span></div>
+        <div class="updates-head">Communities</div>
+        <div id="community-list" class="chat-list"></div>
+        <div id="community-empty" class="empty hidden">No groups yet.<br />Create a group from the Chats tab to see it here.</div>
       </section>
 
       <!-- CALLS -->
       <section id="view-calls" class="view">
+        <div class="updates-head">Calls</div>
+        <div id="call-shortcuts" class="call-shortcuts">
+          <button class="call-shortcut" id="call-sc-call" type="button"><span class="sc-ico">📞</span><span class="lbl">Call</span></button>
+          <button class="call-shortcut" id="call-sc-schedule" type="button"><span class="sc-ico">📅</span><span class="lbl">Schedule</span></button>
+          <button class="call-shortcut" id="call-sc-keypad" type="button"><span class="sc-ico">⌨️</span><span class="lbl">Keypad</span></button>
+          <span id="call-recent-contacts" class="call-shortcuts" style="padding:0"></span>
+        </div>
+        <div class="section-title">Recent</div>
         <div id="call-list" class="call-list"></div>
         <div id="call-list-empty" class="empty hidden">No calls yet.</div>
       </section>
 
       <!-- Single chat thread -->
       <section id="view-thread" class="view thread-view">
-        <div class="thread-head">
+        <!-- Selection mode bar (long-press a message): replaces the thread header -->
+        <div id="sel-bar" class="sel-bar hidden">
+          <button id="sel-back" class="icon-btn" type="button" aria-label="Cancel selection">‹</button>
+          <strong id="sel-count">1</strong>
+          <span style="flex:1"></span>
+          <button id="sel-reply" class="icon-btn" type="button" aria-label="Reply" title="Reply">↩️</button>
+          <button id="sel-star" class="icon-btn" type="button" aria-label="Star" title="Star">⭐</button>
+          <button id="sel-info" class="icon-btn" type="button" aria-label="Info" title="Info">ⓘ</button>
+          <button id="sel-delete" class="icon-btn" type="button" aria-label="Delete" title="Delete">🗑️</button>
+          <button id="sel-forward" class="icon-btn" type="button" aria-label="Forward" title="Forward">➡️</button>
+          <button id="sel-menu" class="icon-btn" type="button" aria-label="More" title="More">⋮</button>
+        </div>
+        <div class="thread-head" id="thread-head">
           <button id="thread-back" class="icon-btn" type="button" aria-label="Back to chats">‹</button>
-          <div class="avatar" id="thread-avatar">?</div>
           <div class="thread-peer" id="thread-peer">
-            <strong id="thread-name">—</strong>
-            <span id="thread-presence">—</span>
+            <div class="avatar" id="thread-avatar">?</div>
+            <div style="min-width:0">
+              <strong id="thread-name">—</strong>
+              <span id="thread-presence">—</span>
+            </div>
           </div>
-          <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
           <button id="thread-video-call" class="icon-btn" type="button" aria-label="Video call" title="Video call">🎥</button>
+          <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
+          <button id="thread-menu" class="icon-btn" type="button" aria-label="Chat menu" title="Chat menu">⋮</button>
         </div>
         <div id="thread-body" class="thread-body"></div>
         <div id="thread-typing" class="thread-typing hidden"></div>
@@ -129,26 +160,220 @@
           <span id="media-progress-text">Uploading… 0%</span>
         </div>
         <div class="composer">
+          <!-- Quoted reply preview above the composer (X cancels) -->
+          <div id="reply-preview" class="reply-preview hidden">
+            <div class="rp-body">
+              <span id="reply-preview-name" class="rp-name"></span>
+              <span id="reply-preview-text" class="rp-text"></span>
+            </div>
+            <button id="reply-preview-cancel" class="rp-cancel" type="button" aria-label="Cancel reply">✕</button>
+          </div>
           <!-- Voice recording bar: visible while recording, live seconds. -->
           <div id="voice-rec-bar" class="voice-rec-bar hidden">
             <span class="rec-dot" aria-hidden="true"></span>
             <span class="rec-label">Recording</span>
             <span id="voice-rec-time" class="rec-time">0:00</span>
             <span id="voice-rec-status" class="rec-status"></span>
+            <button id="voice-rec-lock" class="btn-ghost" type="button" title="Lock recording">🔒 Lock</button>
             <button id="voice-rec-cancel" class="btn-ghost" type="button">Cancel</button>
             <button id="voice-rec-stop" class="btn-primary" type="button">Stop &amp; send</button>
           </div>
           <div class="composer-row">
-            <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
-            <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
-            <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
-            <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
-            <button id="btn-voice" class="icon-btn mic" type="button" aria-label="Voice message">🎙️</button>
-            <button id="btn-send" class="btn-primary round hidden" type="button" aria-label="Send">➤</button>
+            <div class="composer-pill">
+              <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
+              <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
+              <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
+              <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
+            </div>
+            <button id="btn-voice" class="morph-btn" type="button" aria-label="Voice message">🎙️</button>
+            <button id="btn-send" class="morph-btn hidden" type="button" aria-label="Send">➤<span id="send-vo-badge" class="vo-badge hidden">1×</span></button>
           </div>
         </div>
+        <!-- Reaction bar (selection mode, above the composer) -->
+        <div id="react-bar" class="react-bar hidden">
+          <button type="button" data-react="👍">👍</button>
+          <button type="button" data-react="❤️">❤️</button>
+          <button type="button" data-react="😂">😂</button>
+          <button type="button" data-react="😮">😮</button>
+          <button type="button" data-react="😢">😢</button>
+          <button type="button" data-react="🙏">🙏</button>
+          <button type="button" data-react="😎">😎</button>
+          <button type="button" data-react="+" aria-label="More emoji">＋</button>
+        </div>
+      </section>
+
+      <!-- Contact profile (tap name / DP in the thread header) -->
+      <section id="view-profile" class="view profile-view">
+        <div class="profile-head">
+          <button id="profile-back" class="icon-btn" type="button" aria-label="Back to chat">‹</button>
+          <div class="avatar sm" id="profile-avatar-sm">?</div>
+          <strong id="profile-name-sm" style="font-size:16px">—</strong>
+          <span style="flex:1"></span>
+          <button id="profile-menu" class="icon-btn" type="button" aria-label="Profile menu">⋮</button>
+        </div>
+        <div class="profile-hero">
+          <div class="avatar" id="profile-avatar">?</div>
+          <h2 id="profile-name">—</h2>
+          <p id="profile-sub">—</p>
+          <p id="profile-lastseen" style="margin-top:2px">—</p>
+        </div>
+        <div class="profile-actions" id="profile-dm-actions">
+          <button id="profile-voice" type="button"><span class="pa-ico">📞</span>Voice</button>
+          <button id="profile-video" type="button"><span class="pa-ico">🎥</span>Video</button>
+          <button id="profile-search" type="button"><span class="pa-ico">🔍</span>Search</button>
+          <button id="profile-edit-name" type="button"><span class="pa-ico">✏️</span>Edit name</button>
+        </div>
+        <div class="profile-desc hidden" id="profile-desc-wrap">
+          <p id="profile-desc"></p>
+          <button id="profile-desc-more" class="link-btn" type="button">Read more</button>
+        </div>
+        <div class="profile-actions hidden" id="profile-group-actions">
+          <button id="profile-g-call" type="button"><span class="pa-ico">📞</span>Call</button>
+          <button id="profile-g-status" type="button"><span class="pa-ico">⭕</span>Status</button>
+          <button id="profile-g-share" type="button"><span class="pa-ico">🔗</span>Share</button>
+          <button id="profile-g-search" type="button"><span class="pa-ico">🔍</span>Search</button>
+        </div>
+        <div class="profile-tabs hidden" id="profile-tabs">
+          <button data-ptab="members" class="active" type="button">Members</button>
+          <button data-ptab="media" type="button">Media</button>
+          <button data-ptab="settings" type="button">Settings</button>
+        </div>
+        <div class="profile-section hidden" id="gp-members">
+          <div class="pr-sub" id="gp-members-count"></div>
+          <div id="profile-members-list"></div>
+        </div>
+        <div class="profile-section hidden" id="gp-settings">
+          <div class="profile-row" id="gp-disappear-row"><span class="pr-ico">⏱️</span><div class="pr-body"><div class="pr-title">Disappearing messages</div><div class="pr-sub" id="gp-disappear">Off</div></div></div>
+          <div class="profile-row" id="gp-chatlock-row"><span class="pr-ico">🔐</span><div class="pr-body"><div class="pr-title">Chat lock</div><div class="pr-sub">Lock and hide this chat on this device.</div></div><button class="pr-toggle" id="gp-chatlock-toggle" type="button" aria-label="Chat lock"></button></div>
+          <div class="profile-row"><span class="pr-ico">🛡️</span><div class="pr-body"><div class="pr-title">Restricted chat</div><div class="pr-sub">Off</div></div></div>
+          <div class="profile-row" id="gp-similar"><span class="pr-ico" style="color:var(--wa-green)">👥</span><div class="pr-body"><div class="pr-title">Create a similar group</div><div class="pr-sub">Start with the same members that you can add or remove.</div></div></div>
+          <div class="profile-row" id="gp-add-fav"><span class="pr-ico">🤍</span><div class="pr-body"><div class="pr-title">Add to Favorites</div></div></div>
+          <div class="profile-row" id="gp-add-list"><span class="pr-ico">📋</span><div class="pr-body"><div class="pr-title">Add to list</div></div></div>
+          <div class="profile-row" id="gp-export"><span class="pr-ico">⬆️</span><div class="pr-body"><div class="pr-title">Export chat</div></div></div>
+          <div class="profile-row danger" id="gp-clear"><span class="pr-ico">🗑️</span><div class="pr-body"><div class="pr-title">Clear chat</div></div></div>
+          <div class="profile-row danger" id="gp-leave"><span class="pr-ico">🚪</span><div class="pr-body"><div class="pr-title">Leave group</div></div></div>
+          <div class="profile-row danger" id="gp-report"><span class="pr-ico">🚩</span><div class="pr-body"><div class="pr-title">Report group</div></div></div>
+          <p class="profile-note" id="gp-created-by"></p>
+        </div>
+        <div class="profile-section" id="profile-media-section">
+          <h3>Media, links and docs <span id="profile-media-count">0</span></h3>
+          <div id="profile-media-grid" class="profile-media-grid"></div>
+        </div>
+        <div class="profile-section" id="profile-storage-section">
+          <div class="profile-row" id="profile-storage-row">
+            <span class="pr-ico">🗂️</span>
+            <div class="pr-body"><div class="pr-title">Manage storage</div><div class="pr-sub" id="profile-storage">—</div></div>
+          </div>
+          <div class="profile-row" id="profile-notif-row">
+            <span class="pr-ico">🔔</span>
+            <div class="pr-body"><div class="pr-title">Notifications</div><div class="pr-sub">Mute or unmute notifications for this chat</div></div>
+            <button class="pr-toggle on" id="profile-notif-toggle" type="button" aria-label="Notifications"></button>
+          </div>
+          <div class="profile-row" id="profile-mediavis-row">
+            <span class="pr-ico">🖼️</span>
+            <div class="pr-body"><div class="pr-title">Media visibility</div><div class="pr-sub">Show newly downloaded media in your gallery</div></div>
+            <button class="pr-toggle on" id="profile-mediavis-toggle" type="button" aria-label="Media visibility"></button>
+          </div>
+        </div>
+        <div class="profile-section" id="profile-settings-section">
+          <div class="profile-row">
+            <span class="pr-ico">🔒</span>
+            <div class="pr-body"><div class="pr-title">Encryption</div><div class="pr-sub">Messages and calls are end-to-end encrypted. Tap to verify.</div></div>
+          </div>
+          <div class="profile-row" id="profile-disappear-row">
+            <span class="pr-ico">⏱️</span>
+            <div class="pr-body"><div class="pr-title">Disappearing messages</div><div class="pr-sub" id="profile-disappear">Off</div></div>
+          </div>
+          <div class="profile-row" id="profile-chatlock-row">
+            <span class="pr-ico">🔐</span>
+            <div class="pr-body"><div class="pr-title">Chat lock</div><div class="pr-sub">Lock and hide this chat on this device.</div></div>
+            <button class="pr-toggle" id="profile-chatlock-toggle" type="button" aria-label="Chat lock"></button>
+          </div>
+          <div class="profile-row">
+            <span class="pr-ico">🛡️</span>
+            <div class="pr-body"><div class="pr-title">Restricted chat</div><div class="pr-sub">Off</div></div>
+          </div>
+        </div>
+        <div class="profile-section" id="profile-groups-section">
+          <h3 id="profile-groups-title">No groups in common</h3>
+          <div class="profile-row" id="profile-create-group">
+            <span class="pr-ico" style="color:var(--wa-green)">👥</span>
+            <div class="pr-body"><div class="pr-title" id="profile-create-group-text">Create group</div></div>
+          </div>
+          <div class="profile-row" id="profile-add-groups">
+            <span class="pr-ico" style="color:var(--wa-green)">👤➕</span>
+            <div class="pr-body"><div class="pr-title">Add to groups</div><div class="pr-sub">Add this contact to groups you're in.</div></div>
+          </div>
+        </div>
+        <div class="profile-section" id="profile-actions-section">
+          <div class="profile-row" id="profile-remove-fav">
+            <span class="pr-ico">💔</span>
+            <div class="pr-body"><div class="pr-title">Remove from Favorites</div></div>
+          </div>
+          <div class="profile-row" id="profile-add-list">
+            <span class="pr-ico">📋</span>
+            <div class="pr-body"><div class="pr-title">Add to list</div></div>
+          </div>
+          <div class="profile-row danger" id="profile-clear-chat">
+            <span class="pr-ico">🗑️</span>
+            <div class="pr-body"><div class="pr-title">Clear chat</div></div>
+          </div>
+        </div>
+        <p class="profile-note">A4CHAND Chat V2 — original A4CHAND branding. This profile is the contact's panel account (username / email), not a phone number.</p>
+      </section>
+      <!-- SETTINGS -->
+      <section id="view-settings" class="view">
+        <div class="profile-head">
+          <button id="settings-back" class="icon-btn" type="button" aria-label="Back">‹</button>
+          <strong style="font-size:18px">Settings</strong>
+        </div>
+        <div class="profile-hero" id="settings-hero" style="cursor:pointer">
+          <div class="avatar" id="own-avatar">?</div>
+          <h2 id="own-name">—</h2>
+          <p id="own-about">Tap to view your profile</p>
+        </div>
+        <div class="profile-section" id="settings-list">
+          <div class="profile-row" data-set="subscriptions"><span class="pr-ico">💎</span><div class="pr-body"><div class="pr-title">Subscriptions</div><div class="pr-sub">Explore premium benefits</div></div></div>
+          <div class="profile-row" data-set="linked"><span class="pr-ico">🔗</span><div class="pr-body"><div class="pr-title">Linked devices</div><div class="pr-sub">Use A4CHAND on other devices</div></div></div>
+          <div class="profile-row" data-set="account"><span class="pr-ico">🔑</span><div class="pr-body"><div class="pr-title">Account</div><div class="pr-sub">Security notifications, change number</div></div></div>
+          <div class="profile-row" data-set="privacy"><span class="pr-ico">🔒</span><div class="pr-body"><div class="pr-title">Privacy</div><div class="pr-sub">Blocked accounts, disappearing messages</div></div></div>
+          <div class="profile-row" data-set="lists"><span class="pr-ico">📋</span><div class="pr-body"><div class="pr-title">Lists</div><div class="pr-sub">Manage people and groups</div></div></div>
+          <div class="profile-row" data-set="chats"><span class="pr-ico">💬</span><div class="pr-body"><div class="pr-title">Chats</div><div class="pr-sub">Chat history, backup</div></div></div>
+          <div class="profile-row" data-set="appearance"><span class="pr-ico">🎨</span><div class="pr-body"><div class="pr-title">Appearance</div><div class="pr-sub">Chat theme, app icon, app theme</div></div></div>
+          <div class="profile-row" data-set="broadcasts"><span class="pr-ico">📣</span><div class="pr-body"><div class="pr-title">Broadcasts</div><div class="pr-sub">Manage lists and send broadcasts</div></div></div>
+          <div class="profile-row" data-set="notifications"><span class="pr-ico">🔔</span><div class="pr-body"><div class="pr-title">Notifications</div><div class="pr-sub">Message, group &amp; call tones</div></div></div>
+          <div class="profile-row" data-set="agents"><span class="pr-ico">🤖</span><div class="pr-body"><div class="pr-title">Agents</div><div class="pr-sub">Agents connected to this account</div></div></div>
+          <div class="profile-row" data-set="storage"><span class="pr-ico">💾</span><div class="pr-body"><div class="pr-title">Storage and data</div><div class="pr-sub">Network usage, auto-download</div></div></div>
+          <div class="profile-row" data-set="parental"><span class="pr-ico">🛡️</span><div class="pr-body"><div class="pr-title">Parental controls</div><div class="pr-sub">Settings for your family</div></div></div>
+          <div class="profile-row" data-set="accessibility"><span class="pr-ico">♿</span><div class="pr-body"><div class="pr-title">Accessibility</div><div class="pr-sub">Increase contrast, animation</div></div></div>
+          <div class="profile-row" data-set="language"><span class="pr-ico">🌐</span><div class="pr-body"><div class="pr-title">App language</div><div class="pr-sub" id="lang-current">English (device's language)</div></div></div>
+          <div class="profile-row" data-set="help"><span class="pr-ico">❓</span><div class="pr-body"><div class="pr-title">Help and feedback</div><div class="pr-sub">Help Center, contact us, privacy policy</div></div></div>
+        </div>
+      </section>
+      <!-- OWN PROFILE -->
+      <section id="view-own-profile" class="view">
+        <div class="profile-head">
+          <button id="ownp-back" class="icon-btn" type="button" aria-label="Back">‹</button>
+          <strong style="font-size:18px">Profile</strong>
+        </div>
+        <div class="profile-hero">
+          <div class="avatar ownp" id="ownp-avatar">?</div>
+          <button id="ownp-dp-btn" class="dp-cam" type="button" aria-label="Change photo">📷</button>
+          <input id="ownp-dp-file" type="file" accept="image/*" class="hidden" />
+        </div>
+        <div class="profile-section">
+          <div class="profile-row" id="ownp-name-row"><span class="pr-ico">👤</span><div class="pr-body"><div class="pr-title">Name</div><div class="pr-sub" id="ownp-name">—</div></div></div>
+          <div class="profile-row" id="ownp-about-row"><span class="pr-ico">ⓘ</span><div class="pr-body"><div class="pr-title">About</div><div class="pr-sub" id="ownp-about">Set About</div></div></div>
+          <div class="profile-row" id="ownp-username-row"><span class="pr-ico">@</span><div class="pr-body"><div class="pr-title">Username</div><div class="pr-sub" id="ownp-username">Reserve username</div></div></div>
+          <div class="profile-row"><span class="pr-ico">📞</span><div class="pr-body"><div class="pr-title">Phone</div><div class="pr-sub" id="ownp-phone">—</div></div></div>
+          <div class="profile-row" id="ownp-links-row"><span class="pr-ico">🔗</span><div class="pr-body"><div class="pr-title">Links</div><div class="pr-sub" id="ownp-links">Add links</div></div></div>
+        </div>
+        <p class="profile-note" id="ownp-note"></p>
       </section>
     </main>
+
+    <!-- New-chat FAB (home only) -->
+    <button id="fab-new-chat" class="fab" type="button" aria-label="New chat">💬＋</button>
 
     <!-- Bottom tabs (home only — hidden inside an open thread) -->
     <nav id="tabs">
@@ -163,6 +388,9 @@
 <!-- No in-app notification toast/banner in Chat V2 (removed 2026-11-29):
      a new message shows ONLY as the unread badge next to its chat in the
      list; the phone notification bar (service worker / APK) is untouched. -->
+
+<!-- Sheet backdrop: tap outside a sheet to close it -->
+<div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
 
 <!-- Attach sheet -->
 <div id="attach-sheet" class="sheet hidden">
@@ -215,9 +443,129 @@
 
 <!-- Top-right three-dot menu (V2 home header): ONLY Link Device + Edit. -->
 <div id="top-menu" class="sheet hidden">
-  <button class="menu-item" data-top-act="link-device" type="button">🔗 Link Device</button>
-  <button class="menu-item" data-top-act="edit" type="button">✏️ Edit</button>
+  <button class="menu-item" data-top-act="new-group" type="button">👥 New group</button>
+  <button class="menu-item" data-top-act="new-community" type="button">👥 New community</button>
+  <button class="menu-item" data-top-act="broadcast" type="button">📣 Broadcast lists</button>
+  <button class="menu-item" data-top-act="link-device" type="button">🔗 Linked devices</button>
+  <button class="menu-item" data-top-act="starred" type="button">⭐ Starred</button>
+  <button class="menu-item" data-top-act="read-all" type="button">✓✓ Read all</button>
+  <button class="menu-item" data-top-act="settings" type="button">⚙️ Settings</button>
   <button class="menu-item" data-top-act="close" type="button">✕ Close</button>
+</div>
+<!-- Thread three-dot menu -->
+<div id="thread-menu-sheet" class="sheet hidden">
+  <button class="menu-item" data-thread-act="profile" type="button">👤 View profile</button>
+  <button class="menu-item" data-thread-act="search" type="button">🔍 Search in chat</button>
+  <button class="menu-item" data-thread-act="clear" type="button">🗑️ Clear chat</button>
+  <button class="menu-item" data-thread-act="block" type="button">🚫 Block</button>
+  <button class="menu-item" data-thread-act="close" type="button">✕ Close</button>
+</div>
+<!-- Group profile three-dot menu -->
+<div id="group-menu-sheet" class="sheet hidden">
+  <button class="menu-item" data-group-act="add-members" type="button">👤➕ Add members</button>
+  <button class="menu-item" data-group-act="edit-name" type="button">✏️ Edit name</button>
+  <button class="menu-item" data-group-act="edit-desc" type="button">✏️ Edit description</button>
+  <button class="menu-item" data-group-act="similar" type="button">👥 Create a similar group</button>
+  <button class="menu-item" data-group-act="export" type="button">⬆️ Export chat</button>
+  <button class="menu-item" data-group-act="close" type="button">✕ Close</button>
+</div>
+<!-- Add members (no server endpoint: offers a new group with them added) -->
+<div id="add-members-sheet" class="sheet hidden">
+  <div class="sheet-title">Add members</div>
+  <div class="settings-form">
+    <label>Username (exact) <input id="add-member-input" type="text" placeholder="username" /></label>
+    <p class="hint" id="add-member-note">The server has no add-member endpoint, so members can't be added to this group directly. You can create a new group with the same members plus this person.</p>
+    <button id="add-member-create-new" class="btn-primary" type="button">Create new group with this person</button>
+    <button id="add-member-cancel" class="btn-ghost" type="button">Cancel</button>
+  </div>
+</div>
+<!-- Status viewer -->
+<div id="status-viewer" class="media-viewer hidden">
+  <div class="mv-top"><button id="status-viewer-back" class="icon-btn" type="button" aria-label="Back">‹</button><div style="flex:1"><strong id="status-viewer-name">—</strong><br /><span id="status-viewer-time" style="font-size:12px;color:#ccc"></span></div></div>
+  <div id="status-viewer-body" class="mv-body"></div>
+</div>
+<!-- Starred messages -->
+<div id="starred-sheet" class="sheet hidden">
+  <div class="sheet-title">Starred messages</div>
+  <div id="starred-list" class="sheet-list"></div>
+  <p class="hint" id="starred-empty">No starred messages yet — long-press a message and tap the star icon.</p>
+</div>
+<!-- Broadcast lists -->
+<div id="broadcast-sheet" class="sheet hidden">
+  <div class="sheet-title">Broadcast lists</div>
+  <div id="broadcast-list" class="sheet-list"></div>
+  <div class="settings-form">
+    <label>List name <input id="bc-name" type="text" placeholder="e.g. Clippers" /></label>
+    <label>Usernames (one per line) <textarea id="bc-users" rows="3" placeholder="username1&#10;username2"></textarea></label>
+    <button id="bc-create" class="btn-primary" type="button">Create list</button>
+    <label>Broadcast message <input id="bc-text" type="text" placeholder="Type a message…" /></label>
+    <button id="bc-send" class="btn-primary" type="button">Send to selected list</button>
+    <p class="hint" id="bc-note">A broadcast sends the message as a normal DM to each person on the list.</p>
+  </div>
+</div>
+<!-- Privacy: blocked accounts -->
+<div id="privacy-sheet" class="sheet hidden">
+  <div class="sheet-title">Privacy — Blocked accounts</div>
+  <div id="blocked-list" class="sheet-list"></div>
+  <p class="hint">Blocked chats are hidden from your list on this device. Long-press a chat → Block to add one.</p>
+</div>
+<!-- Lists -->
+<div id="lists-sheet" class="sheet hidden">
+  <div class="sheet-title">Lists</div>
+  <h3>Favorites</h3><div id="lists-fav" class="sheet-list"></div>
+  <h3>Groups</h3><div id="lists-groups" class="sheet-list"></div>
+</div>
+<!-- Chats settings -->
+<div id="chats-settings-sheet" class="sheet hidden">
+  <div class="sheet-title">Chats — history &amp; backup</div>
+  <div class="settings-form">
+    <p class="hint" id="cs-history">Chat history lives on the server, per account.</p>
+    <button id="cs-export" class="btn-primary" type="button">Export chat history (.txt)</button>
+    <button id="cs-close" class="btn-ghost" type="button">Close</button>
+  </div>
+</div>
+<!-- Appearance -->
+<div id="appearance-sheet" class="sheet hidden">
+  <div class="sheet-title">Appearance</div>
+  <div class="settings-form">
+    <label>App theme
+      <select id="app-theme"><option value="light">Light</option><option value="dark">Dark</option></select>
+    </label>
+    <label>Chat background tint
+      <select id="chat-tint"><option value="default">Default (doodle)</option><option value="green">Green</option><option value="blue">Blue</option><option value="purple">Purple</option></select>
+    </label>
+    <label>Message text size <input id="font-size-range" type="range" min="14" max="20" step="1" value="16" /> <span id="font-size-val">16px</span></label>
+    <p class="hint">Saved on this device.</p>
+  </div>
+</div>
+<!-- Notifications -->
+<div id="notifications-sheet" class="sheet hidden">
+  <div class="sheet-title">Notifications — tones</div>
+  <div class="settings-form">
+    <label class="mini-toggle"><input id="tone-sounds" type="checkbox" checked /> Sounds (send / receive / call)</label>
+    <label class="mini-toggle"><input id="tone-vibrate" type="checkbox" checked /> Vibration with notifications</label>
+    <label>Message tone <select id="tone-msg"><option>Default</option><option>Chime</option><option>Beep</option><option>Silent</option></select></label>
+    <label>Group tone <select id="tone-group"><option>Default</option><option>Chime</option><option>Beep</option><option>Silent</option></select></label>
+    <label>Call tone <select id="tone-call"><option>Default</option><option>Ring</option><option>Beep</option><option>Silent</option></select></label>
+    <p class="hint">Tones are saved on this device. Phone-bar notifications are always on for Chat V2.</p>
+  </div>
+</div>
+<!-- App language -->
+<div id="language-sheet" class="sheet hidden">
+  <div class="sheet-title">App language</div>
+  <div class="settings-form">
+    <button id="lang-en" class="btn-primary" type="button">English</button>
+    <button id="lang-hinglish" class="btn-ghost" type="button">Roman Urdu (Hinglish)</button>
+    <p class="hint" id="lang-note">English (device's language) is active.</p>
+  </div>
+</div>
+<!-- Help -->
+<div id="help-sheet" class="sheet hidden">
+  <div class="sheet-title">Help and feedback</div>
+  <div class="settings-form">
+    <p class="hint">A4CHAND Chat V2 — original A4CHAND branding. Chats are panel accounts (username / email), no separate login. If a call or media send fails, check the phone's mic/camera/storage permission and that the other person has Chat V2 open.</p>
+    <button id="help-close" class="btn-ghost" type="button">Close</button>
+  </div>
 </div>
 
 <!-- Emoji picker (opened by the emoji button; no emoji row in the composer) -->
@@ -228,6 +576,15 @@
 
 <!-- Message long-press menu -->
 <div id="msg-menu" class="sheet hidden">
+  <div class="react-row" id="msg-react-row">
+    <button type="button" data-react="❤️" aria-label="Love">❤️</button>
+    <button type="button" data-react="😂" aria-label="Laugh">😂</button>
+    <button type="button" data-react="😮" aria-label="Wow">😮</button>
+    <button type="button" data-react="😢" aria-label="Sad">😢</button>
+    <button type="button" data-react="🙏" aria-label="Thanks">🙏</button>
+    <button type="button" data-react="👍" aria-label="Like">👍</button>
+  </div>
+  <button class="menu-item" data-msg-act="reply" type="button">↩️ Reply</button>
   <button class="menu-item" data-msg-act="edit" type="button">✏️ Edit</button>
   <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
   <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>
@@ -250,7 +607,7 @@
   <div class="settings-form">
     <label>Group name <input id="group-name" type="text" placeholder="Group name" /></label>
     <label>Add users — one exact username per line
-      <textarea id="group-users" rows="3" placeholder="whopuser&#10;user123"></textarea>
+      <textarea id="group-users" rows="3" placeholder="saim&#10;ali123"></textarea>
     </label>
     <label>Bio <input id="group-bio" type="text" placeholder="Group bio (optional)" /></label>
     <label>Group DP (photo)
@@ -288,16 +645,13 @@
     <div class="avatar xl" id="call-avatar">?</div>
     <div class="call-name" id="call-name">—</div>
     <div class="call-state" id="call-state">Calling…</div>
-    <!-- Remote AUDIO has its own element: the old build had none — ontrack
-         only set a <video> srcObject and never called play(), so neither
-         side heard the other. Both remote tracks live in one persistent
-         MediaStream attached here and to the remote <video>. -->
     <audio id="call-remote-audio" autoplay playsinline></audio>
     <video id="call-remote-video" autoplay playsinline class="hidden"></video>
     <video id="call-local-video" autoplay playsinline muted class="hidden"></video>
     <div class="call-btns">
       <button id="call-accept" class="btn-primary hidden" type="button">Accept</button>
       <button id="call-decline" class="btn-danger hidden" type="button">Decline</button>
+      <button id="call-share" class="btn-primary hidden" type="button" title="Share screen">🖥️ Share screen</button>
       <button id="call-end" class="btn-danger" type="button">End call</button>
     </div>
   </div>
@@ -341,9 +695,7 @@
   </div>
 </div>
 
-<!-- Permission denied sheet: shown when camera/mic is blocked.
-     Gallery/file picks need NO camera/mic permission; this sheet is only
-     for mic/camera (voice, voice/video calls). -->
+<!-- Permission denied sheet -->
 <div id="perm-sheet" class="sheet hidden">
   <div class="sheet-title" id="perm-title">Camera / Microphone band hai</div>
   <div id="perm-body" class="perm-body"></div>
@@ -352,6 +704,88 @@
     <button id="perm-retry" class="btn-primary" type="button">Dobara try karein</button>
     <button id="perm-close" class="btn-ghost" type="button">Band karein</button>
   </div>
+</div>
+
+<!-- Post status sheet: photo / video / text, 24h -->
+<div id="status-sheet" class="sheet hidden">
+  <div class="sheet-title">Post status</div>
+  <div class="settings-form">
+    <label>Caption <input id="status-caption" type="text" placeholder="What's on your mind?" autocomplete="off" /></label>
+    <div id="status-preview" class="media-preview-wrap"></div>
+    <button id="status-file-btn" class="btn-ghost" type="button">📷 Add photo / video</button>
+    <p class="hint">Photo, video or text — disappears after 24 hours.</p>
+    <p class="hint" id="status-note"></p>
+    <button id="status-post-btn" class="btn-primary" type="button">Post</button>
+  </div>
+</div>
+<input id="status-file" type="file" accept="image/*,video/*" class="hidden" />
+
+<!-- Send long-press menu: Schedule message / View once -->
+<div id="send-menu" class="sheet hidden">
+  <button class="menu-item" data-send-act="schedule" type="button">🕐 Schedule message</button>
+  <button class="menu-item" data-send-act="view-once" type="button">👁️ View once<span class="sub">The next message disappears after it is opened once</span></button>
+  <button class="menu-item" data-send-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Schedule message sheet -->
+<div id="schedule-sheet" class="sheet hidden">
+  <div class="sheet-title">Schedule message</div>
+  <div class="settings-form">
+    <p class="hint" id="schedule-text-preview"></p>
+    <label>Date &amp; time <input id="schedule-datetime" type="datetime-local" /></label>
+    <p class="hint">The message sends by itself at that time while Chat V2 is open. If the app is closed, it sends as soon as you open Chat V2 again.</p>
+    <button id="schedule-confirm" class="btn-primary" type="button">Schedule</button>
+  </div>
+</div>
+
+<!-- Keypad sheet -->
+<div id="keypad-sheet" class="sheet hidden">
+  <div class="sheet-title">Keypad</div>
+  <div id="keypad-display" class="keypad-display"></div>
+  <div class="keypad-grid" id="keypad-grid">
+    <button type="button" data-key="1">1</button><button type="button" data-key="2">2</button><button type="button" data-key="3">3</button>
+    <button type="button" data-key="4">4</button><button type="button" data-key="5">5</button><button type="button" data-key="6">6</button>
+    <button type="button" data-key="7">7</button><button type="button" data-key="8">8</button><button type="button" data-key="9">9</button>
+    <button type="button" data-key="*">*</button><button type="button" data-key="0">0</button><button type="button" data-key="#">#</button>
+  </div>
+  <div style="display:flex;gap:8px;margin-top:12px">
+    <button id="keypad-clear" class="btn-ghost" type="button" style="flex:1">Clear</button>
+    <button id="keypad-search" class="btn-primary" type="button" style="flex:1">Search user</button>
+  </div>
+</div>
+
+<!-- Full-screen media viewer (tap an image/video in chat) -->
+<div id="media-viewer" class="media-viewer hidden">
+  <div class="media-viewer-bar">
+    <button id="media-viewer-close" type="button" aria-label="Close viewer">‹ Back</button>
+    <button id="media-viewer-download" type="button" aria-label="Download">⬇ Download</button>
+  </div>
+  <div id="media-viewer-body" class="media-viewer-body"></div>
+  <div id="media-viewer-cap" class="media-viewer-cap"></div>
+</div>
+
+<!-- Delete message dialog (selection mode) -->
+<div id="delete-sheet" class="sheet hidden">
+  <div class="sheet-title">Delete message?</div>
+  <button class="menu-item" data-del-act="everyone" type="button" style="color:var(--wa-teal);text-align:right;font-weight:600">Delete for everyone</button>
+  <button class="menu-item" data-del-act="me" type="button" style="color:var(--wa-teal);text-align:right;font-weight:600">Delete for me</button>
+  <button class="menu-item" data-del-act="cancel" type="button" style="color:var(--wa-teal);text-align:right;font-weight:600">Cancel</button>
+</div>
+
+<!-- Forward picker -->
+<div id="forward-sheet" class="sheet hidden">
+  <div class="sheet-title">Forward to…</div>
+  <div id="forward-list" class="chat-list"></div>
+</div>
+
+<!-- In-app link viewer ("Open" — opens inside Chat V2) -->
+<div id="link-viewer" class="link-viewer hidden">
+  <div class="link-viewer-bar">
+    <button id="link-viewer-close" type="button" aria-label="Close">‹ Back</button>
+    <span id="link-viewer-url" class="lv-url"></span>
+    <button id="link-viewer-chrome" type="button" aria-label="Open in Chrome">🌐 Chrome</button>
+  </div>
+  <iframe id="link-viewer-frame" title="Link" sandbox="allow-scripts allow-same-origin allow-popups"></iframe>
 </div>
 
 <input id="file-input" type="file" class="hidden" />

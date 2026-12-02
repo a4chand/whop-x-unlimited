@@ -1,4 +1,4 @@
-/* WHOP X UNLIMITED $ Chat V2 — standalone frontend (rewrite).
+/* A4CHAND Chat V2 — standalone frontend (rewrite).
  * Uses the panel session (Bearer a4s_token from localStorage). NO separate
  * login. NO open user list: contact only by exact username or email search.
  *
@@ -89,12 +89,40 @@
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
   function pad(n) { return (n < 10 ? "0" : "") + n; }
-  function fmtTime(v) { if (!v) return ""; var d = new Date(v); if (isNaN(d)) return String(v); return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
-  function fmtDateTime(v) { if (!v) return ""; var d = new Date(v); if (isNaN(d)) return String(v); return d.getDate() + "/" + (d.getMonth() + 1) + "/" + d.getFullYear() + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+  var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  function fmt12(d, withSecs) {
+    var h = d.getHours(), ap = h >= 12 ? "PM" : "AM";
+    var h12 = h % 12; if (h12 === 0) h12 = 12;
+    var out = h12 + ":" + pad(d.getMinutes()) + (withSecs ? ":" + pad(d.getSeconds()) : "") + " " + ap;
+    return out;
+  }
+  function fmtTime(v) { if (!v) return ""; var d = new Date(v); if (isNaN(d)) return String(v); return fmt12(d, false); }
+  function fmtDateTime(v) { if (!v) return ""; var d = new Date(v); if (isNaN(d)) return String(v); return MONTHS[d.getMonth()] + " " + d.getDate() + ", " + fmt12(d, false); }
   function fmtLastSeen(v) {
     if (!v) return "last seen unknown";
     var d = new Date(v); if (isNaN(d)) return "last seen " + String(v);
-    return "last seen " + fmtDateTime(v);
+    var now = new Date();
+    var sameDay = d.toDateString() === now.toDateString();
+    var y = new Date(now); y.setDate(now.getDate() - 1);
+    if (sameDay) return "last seen today at " + fmt12(d, false);
+    if (d.toDateString() === y.toDateString()) return "last seen yesterday at " + fmt12(d, false);
+    return "last seen " + MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear() + " at " + fmt12(d, false);
+  }
+  function fmtLastSeenFull(v) {
+    if (!v) return "last seen unknown";
+    var d = new Date(v); if (isNaN(d)) return "last seen " + String(v);
+    var now = new Date();
+    var sameDay = d.toDateString() === now.toDateString();
+    var y = new Date(now); y.setDate(now.getDate() - 1);
+    var t = fmt12(d, true);
+    if (sameDay) return "Last seen today at " + t;
+    if (d.toDateString() === y.toDateString()) return "Last seen yesterday at " + t;
+    return "Last seen " + MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear() + " at " + t;
+  }
+  function fmtSize(bytes) {
+    if (bytes == null || isNaN(bytes) || bytes < 0) return "";
+    if (bytes >= 1048576) return fmtMB(bytes);
+    return Math.max(1, Math.round(bytes / 1024)) + " kB";
   }
   function uid() { return "l" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
   function initials(name) { return (name || "?").trim().charAt(0).toUpperCase(); }
@@ -239,20 +267,299 @@
   function showGate() { var g = $("login-gate"); if (g) g.classList.remove("hidden"); var m = $("main"); if (m) m.classList.add("hidden"); }
 
   var state = { filter: "all", tab: "chats", openConv: null, conversations: [], threadMessages: [], notifs: [], presence: {}, calls: [], query: "", contacts: {}, listTyping: {} };
+  // Reply target (set by swipe / long-press Reply), view-once flag for the
+  // next send (set by the send long-press menu), and the last known tick
+  // status per conversation (the list endpoint carries no status).
+  var replyToMsg = null, viewOnceSend = false;
+  var lastStatusByConv = {};
+  var replyCache = {};
+  var voTextCache = {}, voRevealed = {};
+  function lsKey(kind) { return "a4cv2:" + (me && me.id ? me.id : "anon") + ":" + kind; }
+  function lsGet(kind) { try { return JSON.parse(localStorage.getItem(lsKey(kind)) || "{}"); } catch (e) { return {}; } }
+  function lsSet(kind, v) { try { localStorage.setItem(lsKey(kind), JSON.stringify(v)); } catch (e) {} }
+  // Reactions + starred messages: NO server endpoint exists for either, so
+  // they are stored per user on this device and shown on this device only.
+  function reactGet(convId, msgId) { var r = lsGet("reactions"); return (r[String(convId)] || {})[String(msgId)] || null; }
+  function reactSet(convId, msgId, emoji) { var r = lsGet("reactions"); r[String(convId)] = r[String(convId)] || {}; if (emoji) r[String(convId)][String(msgId)] = emoji; else delete r[String(convId)][String(msgId)]; lsSet("reactions", r); }
+  function isStarred(convId, msgId) { var st = lsGet("starred"); return !!((st[String(convId)] || []).indexOf(String(msgId)) >= 0); }
+  function toggleStarred(convId, msgId) { var st = lsGet("starred"); var arr = st[String(convId)] || []; var i = arr.indexOf(String(msgId)); if (i >= 0) arr.splice(i, 1); else arr.push(String(msgId)); st[String(convId)] = arr; lsSet("starred", st); return i < 0; }
+  function starredIds(convId) { return lsGet("starred")[String(convId)] || []; }
+  function viewedOnceText(id) { try { return !!lsGet("votext")[String(id)]; } catch (e) { return false; } }
+  function markViewedOnceText(id) { var v = lsGet("votext"); v[String(id)] = true; lsSet("votext", v); }
   var seenNotifIds = {};
   var lastConvSig = "";
   var presenceTimer = null;
 
+  // ---------- WhatsApp-style outline SVG icons (no emoji icons anywhere) ----------
+  // Original A4CHAND branding stays; only the ICON STYLE is WhatsApp-like:
+  // clean 24px outline strokes in currentColor. Reaction emojis are NOT
+  // icons and are untouched; message text is never touched by iconizeUI.
+  var IC = {
+    menu: '<line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>',
+    dots: '<circle cx="12" cy="5" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.7" fill="currentColor" stroke="none"/>',
+    back: '<polyline points="15 18 9 12 15 6"/>',
+    close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    chat: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+    users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>',
+    phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+    video: '<polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>',
+    camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
+    mic: '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
+    send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+    smile: '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/>',
+    paperclip: '<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    reply: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+    forward: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    edit: '<path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+    eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6.01" y2="10"/><line x1="10" y1="10" x2="10.01" y2="10"/><line x1="14" y1="10" x2="14.01" y2="10"/><line x1="18" y1="10" x2="18.01" y2="10"/><line x1="7" y1="14" x2="17" y2="14"/>',
+    pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
+    doc: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+    play: '<polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="none"/>',
+    pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
+    key: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
+    gem: '<path d="M6 3h12l4 6-10 12L2 9z"/><path d="M2 9h20"/><path d="M12 21L8 9l4-6 4 6-4 12"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+    help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    clipboard: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/>',
+    megaphone: '<path d="M3 11l14-5v12L3 13v-2z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
+    robot: '<rect x="4" y="8" width="16" height="12" rx="2"/><line x1="12" y1="8" x2="12" y2="4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><line x1="9" y1="17" x2="15" y2="17"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+    flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
+    exit: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    heart: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>',
+    heartBreak: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/><polyline points="12 7 10 11 13 13 11 17"/>',
+    status: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    checkDouble: '<polyline points="2 13 6 17 11 12"/><polyline points="9 13 13 17 22 8"/>',
+    block: '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+    monitor: '<rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+    chevDown: '<polyline points="6 9 12 15 18 9"/>',
+    warn: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    access: '<circle cx="12" cy="5" r="2"/><path d="M4 9h16"/><path d="M12 9v6"/><path d="M12 15l-3 6"/><path d="M12 15l3 6"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+    palette: '<circle cx="12" cy="12" r="10"/><circle cx="8.5" cy="10" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="7.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="10" r="1.3" fill="currentColor" stroke="none"/><path d="M12 22a3.5 3.5 0 0 0 3.5-3.5c0-1.8-1.5-2.6-1.5-4.5"/>'
+  };
+  function svgIcon(name) { var inner = IC[name]; if (!inner) return ""; return '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>"; }
+  // Emoji (as written in the old markup) -> outline icon. Keys are stored
+  // WITHOUT variation selectors; matching tolerates an optional U+FE0F.
+  var EMOJI_ICON = {
+    "📞": "phone", "🎥": "video", "📷": "camera", "🔍": "search", "✏": "edit",
+    "🔗": "link", "📋": "clipboard", "🗑": "trash", "⭐": "star", "★": "star",
+    "ⓘ": "info", "↩": "reply", "➡": "forward", "⋮": "dots", "‹": "back",
+    "✕": "close", "＋": "plus", "☰": "menu", "📅": "calendar", "⌨": "keyboard",
+    "📍": "pin", "👤": "user", "📄": "doc", "🎵": "music", "🖼": "image",
+    "🔔": "bell", "🔒": "lock", "🔐": "lock", "🛡": "shield", "💎": "gem",
+    "🔑": "key", "🎨": "palette", "📣": "megaphone", "🤖": "robot", "💾": "save",
+    "🌐": "globe", "❓": "help", "💔": "heartBreak", "🚪": "exit", "🚩": "flag",
+    "⬆": "upload", "🗂": "doc", "⏱": "clock", "👤➕": "userPlus", "🕐": "clock",
+    "👁": "eye", "⭕": "status", "💬": "chat", "👥": "users", "😀": "smile",
+    "📎": "paperclip", "🎙": "mic", "➤": "send", "📌": "pin", "🚫": "block",
+    "🖥": "monitor", "✓✓": "checkDouble", "✓": "check", "⚠": "warn",
+    "♿": "access", "▶": "play", "⬇": "download", "⌄": "chevDown", "🔓": "lock", "⚙": "gear", "➕": "plus", "🤍": "heart"
+  };
+  var ICONIZE_ROOTS = ["#topbar", "#tabs", ".composer", "#sel-bar", ".thread-head", ".profile-head", ".profile-actions", "#settings-list", ".call-shortcuts", ".sheet", "#view-own-profile .profile-section", ".call-overlay", ".media-viewer-bar", ".link-viewer-bar", "#profile-tabs", "#view-profile .profile-section", ".voice-rec-bar", "#status-viewer .mv-top",     "#view-updates", "#panel-drawer", "#view-own-profile .profile-hero"];
+  // Subtrees iconizeUI must NEVER touch: message text, user names, previews,
+  // reactions, the emoji picker, and hint text that may quote a message.
+  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title";
+  function iconizeTextNode(tn) {
+    var txt = tn.nodeValue; if (!txt) return;
+    // Longest keys first so multi-emoji keys (👤➕, ✓✓) win over their first char.
+    var keys = Object.keys(EMOJI_ICON).sort(function (a, b) { return b.length - a.length; }), found = null, foundIdx = -1, foundLen = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      var re = new RegExp(k + "\\uFE0F?");
+      var m = re.exec(txt);
+      if (m) { found = keys[i]; foundIdx = m.index; foundLen = m[0].length; break; }
+    }
+    if (!found) return;
+    var frag = document.createDocumentFragment();
+    var before = txt.slice(0, foundIdx), after = txt.slice(foundIdx + foundLen);
+    if (before) frag.appendChild(document.createTextNode(before));
+    var span = document.createElement("span"); span.className = "ic-wrap"; span.innerHTML = svgIcon(EMOJI_ICON[found]);
+    frag.appendChild(span);
+    if (after) frag.appendChild(document.createTextNode(after));
+    // Collect the text nodes BEFORE replaceChild: the fragment is emptied by it.
+    var kids = []; for (var j = 0; j < frag.childNodes.length; j++) kids.push(frag.childNodes[j]);
+    tn.parentNode.replaceChild(frag, tn);
+    if (after) kids.forEach(function (k) { if (k.nodeType === 3) iconizeTextNode(k); });
+  }
+  function iconizeUI(onlySelectors) {
+    var sels = onlySelectors || ICONIZE_ROOTS;
+    var roots = [];
+    sels.forEach(function (sel) { document.querySelectorAll(sel).forEach(function (el) { roots.push(el); }); });
+    if (!onlySelectors) {
+      document.querySelectorAll("#thread-body .voice-play, #thread-body .play-badge, #thread-body .msg-dl-btn, #thread-body .msg-media-ph").forEach(function (el) { roots.push(el); });
+      document.querySelectorAll("#call-list .call-back-btn, #chat-list .fav").forEach(function (el) { roots.push(el); });
+    }
+    roots.forEach(function (root) {
+      var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: function (n) {
+        var p = n.parentElement;
+        if (p && p.closest && p.closest(ICONIZE_SKIP)) return NodeFilter.FILTER_REJECT;
+        if (p && p.closest && p.closest(".ic-wrap")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      } });
+      var list = []; while (walker.nextNode()) list.push(walker.currentNode);
+      list.forEach(iconizeTextNode);
+    });
+    // FAB: exactly ONE icon (WhatsApp new-chat bubble) — never bubble+plus overlap.
+    var fab = $("fab-new-chat"); if (fab) fab.innerHTML = svgIcon("chat");
+    // Add-status "+" avatar: one clean plus icon.
+    var ms = document.querySelector("#my-status .avatar");
+    if (ms && ms.textContent.trim() === "＋") ms.innerHTML = svgIcon("plus");
+    // Reply-preview cancel X (inside #reply-preview, which iconize skips to protect quoted text).
+    var rpc = $("reply-preview-cancel"); if (rpc && rpc.textContent.trim() === "✕") rpc.innerHTML = svgIcon("close");
+  }
+
+  // ---------- Sounds (WhatsApp-style, WebAudio tones — never breaks the app) ----------
+  // No audio files: tones are tiny oscillator blips, built on first use.
+  // Every call is try/catch-guarded; if audio is unavailable the app just
+  // stays silent. Autoplay policy: the AudioContext is created/resumed
+  // inside user-gesture paths (send/tap) and on incoming events.
+  var audioCtx = null;
+  function soundCtx() { try { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx && audioCtx.state === "suspended") audioCtx.resume(); return audioCtx; } catch (e) { return null; } }
+  function soundPrefs() { var p = lsGet("notifSounds"); var t = lsGet("tones"); return { enabled: p.enabled !== false, vibrate: p.vibrate !== false, toneMsg: (p.toneMsg || t.msg || "Default"), toneGroup: (p.toneGroup || t.group || "Default"), toneCall: (p.toneCall || t.call || "Default") }; }
+  function tonePattern(kind) {
+    var p = soundPrefs();
+    var t = kind === "group" ? p.toneGroup : kind === "call" ? p.toneCall : p.toneMsg;
+    if (t === "Silent") return null;
+    if (t === "Beep") return { notes: [[880, 0.09]], gap: 0 };
+    if (t === "Chime") return { notes: [[1046, 0.12], [1318, 0.16]], gap: 0.09 };
+    return { notes: [[880, 0.1], [1174, 0.14]], gap: 0.08 };
+  }
+  function playTone(kind) {
+    try {
+      var p = soundPrefs(); if (!p.enabled) return;
+      var pat = kind === "send" ? { notes: [[660, 0.06]], gap: 0 } : kind === "ring" ? { notes: [[880, 0.18], [659, 0.18]], gap: 0.35 } : tonePattern(kind);
+      if (!pat) return;
+      var ctx = soundCtx(); if (!ctx) return;
+      var t0 = ctx.currentTime + 0.01;
+      pat.notes.forEach(function (n, i) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = "sine"; o.frequency.value = n[0];
+        var start = t0 + i * (n[1] + pat.gap);
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(0.12, start + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + n[1]);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(start); o.stop(start + n[1] + 0.05);
+      });
+    } catch (e) {}
+  }
+  function buzz(ms) { try { var p = soundPrefs(); if (p.enabled && p.vibrate && navigator.vibrate) navigator.vibrate(ms || 80); } catch (e) {} }
+  function playSendSound() { playTone("send"); }
+  var playedSoundIds = {};
+  function playReceiveSound(kind, id) {
+    if (id) { if (playedSoundIds[String(id)]) return; playedSoundIds[String(id)] = true; }
+    playTone(kind || "msg"); buzz(120);
+  }
+  var ringTimer = null;
+  function startRingtone() {
+    stopRingtone();
+    try { if (!soundPrefs().enabled || soundPrefs().toneCall === "Silent") return; } catch (e) {}
+    playTone("ring");
+    ringTimer = setInterval(function () { playTone("ring"); }, 1600);
+  }
+  function stopRingtone() { if (ringTimer) { clearInterval(ringTimer); ringTimer = null; } }
+
+
   // ---------- sheets / modal helpers ----------
+  // CLOSE RULE (2026-12-02 fix): every sheet/viewer/modal closes via X
+  // button, tapping the backdrop/outside, swiping down, or the phone back
+  // button. Overlay opens push one history state each; a programmatic
+  // close pops its own state (expectPop) so back stays balanced, and a
+  // hardware back press closes the topmost overlay one layer at a time.
+  // If the APK wrapper swallows back (closes the app instead of going
+  // back in the WebView), the in-page back handling cannot run — X /
+  // backdrop / swipe-down still close everything.
   var openSheetEl = null;
-  function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; } }
-  function hideSheets() { document.querySelectorAll(".sheet").forEach(function (s) { s.classList.add("hidden"); }); openSheetEl = null; var m = $("modal"); if (m) m.classList.add("hidden"); }
+  var overlayDepth = 0, expectPop = false;
+  function pushOverlayState() { try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {} }
+  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop = true; try { history.back(); } catch (e) { expectPop = false; } } }
+  function showSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.remove("hidden"); }
+  function hideSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.add("hidden"); }
+  function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; showSheetBackdrop(); pushOverlayState(); } }
+  function hideSheets() {
+    var had = !!openSheetEl;
+    document.querySelectorAll(".sheet").forEach(function (s) { s.classList.add("hidden"); });
+    openSheetEl = null;
+    var m = $("modal");
+    if (m && !m.classList.contains("hidden")) { had = true; m.classList.add("hidden"); }
+    hideSheetBackdrop();
+    if (had) consumeOverlayState();
+  }
+  function closeTopOverlay() {
+    if (!$("media-viewer").classList.contains("hidden")) { closeMediaViewer(); return true; }
+    if (!$("link-viewer").classList.contains("hidden")) { closeLinkViewer(); return true; }
+    if (!$("status-viewer").classList.contains("hidden")) { closeStatusViewer(); return true; }
+    if (!$("modal").classList.contains("hidden")) { $("modal").classList.add("hidden"); consumeOverlayState(); return true; }
+    if (openSheetEl) { hideSheets(); return true; }
+    return false;
+  }
+  window.addEventListener("popstate", function () {
+    if (expectPop) { expectPop = false; return; }
+    if (overlayDepth > 0) overlayDepth--;
+    closeTopOverlay();
+  });
+  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") closeTopOverlay(); });
   function showModal(title, bodyHtml, okLabel, onOk) {
     $("modal-title").textContent = title; $("modal-body").innerHTML = bodyHtml;
     $("modal-ok").textContent = okLabel || "OK";
     $("modal").classList.remove("hidden");
-    $("modal-ok").onclick = function () { $("modal").classList.add("hidden"); if (onOk) onOk(); };
-    $("modal-cancel").onclick = function () { $("modal").classList.add("hidden"); };
+    pushOverlayState();
+    $("modal-ok").onclick = function () { $("modal").classList.add("hidden"); consumeOverlayState(); if (onOk) onOk(); };
+    $("modal-cancel").onclick = function () { $("modal").classList.add("hidden"); consumeOverlayState(); };
+  }
+  // X button on every sheet (in the title row when there is one, floating
+  // top-right otherwise), backdrop tap, and swipe-down-to-close.
+  function armSheetSwipe(sh) {
+    var sy = 0, dy = 0, dragging = false;
+    sh.addEventListener("touchstart", function (ev) { var t = ev.touches[0]; if (t) { sy = t.clientY; dy = 0; dragging = false; } }, { passive: true });
+    sh.addEventListener("touchmove", function (ev) {
+      var t = ev.touches[0]; if (!t) return;
+      dy = t.clientY - sy;
+      if (dy > 10 && sh.scrollTop <= 0) { dragging = true; sh.classList.add("dragging"); sh.style.transform = "translateY(" + dy + "px)"; }
+    }, { passive: true });
+    sh.addEventListener("touchend", function () {
+      if (!dragging) return;
+      dragging = false; sh.classList.remove("dragging"); sh.style.transform = "";
+      if (dy > 90) hideSheets();
+    }, { passive: true });
+    sh.addEventListener("touchcancel", function () { dragging = false; sh.classList.remove("dragging"); sh.style.transform = ""; }, { passive: true });
+  }
+  function armSheets() {
+    document.querySelectorAll(".sheet").forEach(function (sh) {
+      if (!sh.querySelector(".sheet-x")) {
+        var title = sh.querySelector(".sheet-title");
+        var x = document.createElement("button");
+        x.type = "button"; x.className = "sheet-x"; x.setAttribute("aria-label", "Close"); x.innerHTML = svgIcon("close");
+        x.addEventListener("click", function (ev) { ev.stopPropagation(); hideSheets(); });
+        if (title) title.appendChild(x);
+        else { sh.classList.add("has-x"); sh.insertBefore(x, sh.firstChild); }
+      }
+      armSheetSwipe(sh);
+    });
+    var bd = $("sheet-backdrop");
+    if (bd) bd.addEventListener("click", function () { hideSheets(); });
+    var md = $("modal");
+    if (md) md.addEventListener("click", function (ev) { if (ev.target === md) { md.classList.add("hidden"); consumeOverlayState(); } });
   }
 
   // ---------- media permissions (ROOT CAUSE FIX, 2026-11-29) ----------
@@ -277,7 +584,7 @@
     return "<p><strong>" + esc(what) + "</strong> ke liye Camera / Microphone ki permission band hai.</p>"
       + "<p class=\"perm-note\">Phone ki Settings me permission Allow hone ke bawajood bhi agar yeh dikhe, to wajah yeh hai ke browser ne is page ko abhi tak allow nahi kiya — neeche steps se allow karein, phir Dobara try karein.</p>"
       + "<ol>"
-      + "<li><strong>WHOP X app (APK) me:</strong> App Settings kholein button dabayein, phir Permissions &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein.</li>"
+      + "<li><strong>A4CHAND app (APK) me:</strong> App Settings kholein button dabayein, phir Permissions &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein.</li>"
       + "<li><strong>Chrome browser me:</strong> address bar ke left lock icon &rarr; Site settings &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein, phir page reload karein.</li>"
       + "<li>Agar pehle <strong>Block</strong> dabaya tha, to browser dobara nahi poochhega — upar wale steps se hi Allow karna hoga.</li>"
       + "</ol>"
@@ -314,7 +621,7 @@
     // Returns a Promise<MediaStream>. On denial it shows the settings
     // sheet (with retry) and rejects with an Error whose .denied = true.
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showModal(what, "<p>Is browser/app me camera/microphone supported nahi hai. WHOP X app ka naya version install karein ya Chrome me kholein.</p>", "OK");
+      showModal(what, "<p>Is browser/app me camera/microphone supported nahi hai. A4CHAND app ka naya version install karein ya Chrome me kholein.</p>", "OK");
       var e0 = new Error("no mediaDevices"); e0.denied = true; return Promise.reject(e0);
     }
     if (permFeatureBlocked(constraints.video ? "video" : "audio")) {
@@ -390,21 +697,34 @@
     ["topbar", "contact-search", "contact-search-result", "filters"].forEach(function (id) {
       var el = $(id); if (el) el.classList.toggle("hidden", !!hidden);
     });
+    updateFab();
+  }
+  function updateFab() {
+    var fab = $("fab-new-chat"); if (!fab) return;
+    var inThread = !!state.openConv || $("view-thread").classList.contains("active") || $("view-profile").classList.contains("active");
+    fab.classList.toggle("hidden", inThread || state.tab !== "chats");
   }
   // ---------- tabs / views ----------
   function switchTab(tab) {
     state.tab = tab;
+    clearSelection();
+    $("view-profile").classList.remove("active");
     document.querySelectorAll(".tab").forEach(function (t) { t.classList.toggle("active", t.dataset.tab === tab); });
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.toggle("active", v === tab); });
     $("view-thread").classList.remove("active");
+    $("view-settings").classList.remove("active");
+    $("view-own-profile").classList.remove("active");
     state.openConv = null;
     setHomeChrome(false); // back on home: header, search, filters, camera, three-dot all return
     $("tabs").classList.remove("hidden");
     if (tab === "calls") renderCalls();
     if (tab === "updates") renderUpdates();
+    if (tab === "community") renderCommunity();
+    updateFab();
   }
   function switchView(id) {
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.remove("active"); });
+    ["view-settings", "view-own-profile", "view-profile"].forEach(function (v) { $(v).classList.remove("active"); });
     $(id).classList.add("active");
   }
 
@@ -427,7 +747,10 @@
   function renderChats() {
     var list = $("chat-list"); list.innerHTML = "";
     var q = state.query.trim().toLowerCase();
+    var blockedIds = (lsGet("blocked").list || []).map(function (b) { return String(b.id); });
     var rows = state.conversations.filter(function (c) {
+      var pid = convPeerId(c);
+      if (pid && blockedIds.indexOf(String(pid)) >= 0) return false;
       if (state.filter === "unread" && !(convUnread(c) > 0)) return false;
       if (state.filter === "favorites" && !c.isFavorite) return false;
       if (state.filter === "groups" && !isGroupConv(c)) return false;
@@ -436,8 +759,10 @@
     });
     rows.sort(function (a, b) { return (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0); });
     $("chat-list-empty").classList.toggle("hidden", rows.length > 0);
-    var totalUnread = 0;
-    state.conversations.forEach(function (c) { totalUnread += convUnread(c); });
+    var totalUnread = 0, totalFav = 0;
+    state.conversations.forEach(function (c) { totalUnread += convUnread(c); if (c.isFavorite) totalFav++; });
+    var fcU = $("filter-count-unread"); if (fcU) fcU.textContent = totalUnread > 0 ? totalUnread : "";
+    var fcF = $("filter-count-fav"); if (fcF) fcF.textContent = totalFav > 0 ? totalFav : "";
     var tb = $("tab-badge-chats"); tb.textContent = totalUnread > 99 ? "99+" : String(totalUnread); tb.classList.toggle("hidden", totalUnread === 0);
     $("fav-add-btn").classList.toggle("hidden", state.filter !== "favorites");
     $("group-create-btn").classList.toggle("hidden", state.filter !== "groups");
@@ -451,14 +776,25 @@
       // is typing/recording in this chat, the preview shows that instead of
       // the last message — even when the thread is not open.
       var lt = state.listTyping[String(c.id)];
+      // Tick for my own last message (WhatsApp list style): status comes
+      // from the last thread fetch (the list endpoint carries no status),
+      // falling back to a single grey tick = sent.
+      var lastTick = "";
+      if (last && me && String(last.senderId) === String(me.id)) {
+        var ls = lastStatusByConv[String(c.id)];
+        var st = ls ? ls.status : "sent";
+        lastTick = '<span class="prev-ticks ' + (st === "read" ? "read" : st === "delivered" ? "delivered" : "sent") + '">' + (st === "sent" ? "✓" : "✓✓") + "</span>";
+      }
+      var prevText = last ? (last.body || "") : (c.lastPreview || "");
+      if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "Photo" : last.mediaType === "video" ? "Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
       var prevHtml = lt
         ? '<span class="typing-prev">' + esc(lt.name || "Someone") + (lt.state === "recording" ? " is recording voice…" : " is typing…") + "</span>"
-        : "<span>" + esc(last ? (last.body || "") : (c.lastPreview || "")) + "</span>";
+        : "<span>" + lastTick + esc(prevText) + "</span>";
       row.innerHTML =
         '<div class="avatar">' + (dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(displayName(c)))) + (online ? '<span class="online-dot"></span>' : "") + "</div>" +
         '<div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(displayName(c)) +
         (c.isFavorite ? ' <span class="fav">★</span>' : "") + (c.isPinned ? ' <span class="fav">📌</span>' : "") +
-        '</span><span class="chat-time">' + esc(fmtTime(last && last.createdAt)) + "</span></div>" +
+        '</span><span class="chat-time' + (convUnread(c) > 0 ? " unread" : "") + '">' + esc(fmtTime(last && last.createdAt)) + "</span></div>" +
         '<div class="chat-prev">' + prevHtml +
         ((convUnread(c) > 0) ? '<span class="unread-badge">' + (convUnread(c) > 99 ? "99+" : convUnread(c)) + "</span>" : "") +
         "</div></div>";
@@ -466,6 +802,7 @@
       attachChatLongPress(row, c);
       list.appendChild(row);
     });
+    iconizeUI(["#chat-list .fav"]);
   }
   function attachChatLongPress(row, c) {
     var timer = null;
@@ -479,8 +816,8 @@
     $("chat-menu-title").textContent = displayName(c);
     var pinBtn = document.querySelector('#chat-menu [data-chat-act="pin"]');
     var favBtn = document.querySelector('#chat-menu [data-chat-act="favorite"]');
-    if (pinBtn) pinBtn.textContent = (c.isPinned ? "📌 Unpin" : "📌 Pin");
-    if (favBtn) favBtn.textContent = (c.isFavorite ? "⭐ Unfavorite" : "⭐ Favorite");
+    if (pinBtn) pinBtn.innerHTML = svgIcon("pin") + " " + (c.isPinned ? "Unpin" : "Pin");
+    if (favBtn) favBtn.innerHTML = svgIcon("star") + " " + (c.isFavorite ? "Unfavorite" : "Favorite");
     showSheet($("chat-menu"));
   }
   function handleChatAction(act) {
@@ -493,7 +830,12 @@
     } else if (act === "block") {
       var pid = convPeerId(c);
       if (!pid) { showModal("Block", "<p>Only a DM peer can be blocked.</p>", "OK"); return; }
-      apiPost("/api/chat-v2/block", { userId: pid }).then(function () { refreshConversations(); });
+      apiPost("/api/chat-v2/block", { userId: pid }).then(function () {
+        var bl = lsGet("blocked"); bl.list = bl.list || [];
+        if (!bl.list.some(function (x) { return String(x.id) === String(pid); })) bl.list.push({ id: pid, name: displayName(c) });
+        lsSet("blocked", bl);
+        refreshConversations();
+      });
     } else if (act === "pin") {
       apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/pin", { pinned: !c.isPinned }).then(function () { refreshConversations(); });
     } else if (act === "favorite") {
@@ -503,13 +845,18 @@
 
   function openChat(c) {
     state.openConv = c;
+    clearSelection();
+    $("view-profile").classList.remove("active");
     switchView("view-thread");
     setHomeChrome(true); // inside a chat: NO home header at all — thread fills the screen
     $("tabs").classList.add("hidden"); // no bottom tabs inside a thread
     $("thread-name").textContent = displayName(c);
     var dp = c.dpUrl || (peerOf(c) && peerOf(c).dpUrl);
     $("thread-avatar").innerHTML = dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(displayName(c)));
-    if (isGroupConv(c)) { $("thread-presence").textContent = c.bio || (c.members ? c.members.length + " members" : "Group"); }
+    if (isGroupConv(c)) {
+      var mnames = (c.members || []).map(function (m) { return m.name || m.username || "?"; });
+      $("thread-presence").textContent = mnames.length ? mnames.slice(0, 4).join(", ") + (mnames.length > 4 ? ", +" + (mnames.length - 4) : "") : (c.bio || "Group");
+    }
     else updatePresenceLine(c);
     fetchThread(c);
     pollTyping(c);
@@ -548,8 +895,17 @@
       if (!j) return;
       var msgs = Array.isArray(j) ? j : (j.messages || []);
       if (state.openConv && String(state.openConv.id) === String(c.id)) {
+        // New peer messages since the last fetch: pop animation + receive sound.
+        var hadPrev = (state.threadMessages || []).length > 0;
+        var prevIds = {}; (state.threadMessages || []).forEach(function (m) { prevIds[String(m.id)] = true; });
+        var freshPeer = msgs.filter(function (m) { return !prevIds[String(m.id)] && String(m.senderId) !== String(me && me.id); });
+        state.popMsgIds = {};
+        if (hadPrev) freshPeer.forEach(function (m) { state.popMsgIds[String(m.id)] = true; });
         state.threadMessages = msgs;
+        msgs.forEach(function (mm) { replyCache[String(mm.id)] = mm; });
+        if (msgs.length) { var lm = msgs[msgs.length - 1]; lastStatusByConv[String(c.id)] = { status: lm.status || "sent", senderId: lm.senderId }; }
         renderThread(c);
+        if (hadPrev) freshPeer.forEach(function (m) { playReceiveSound(isGroupConv(c) ? "group" : "msg", m.id); });
         // The other side is looking at this thread: mark their messages
         // read as soon as they arrive here, so THEIR double tick turns
         // blue within ~2s instead of only when I reopen the chat.
@@ -662,7 +1018,7 @@
       var parts = list.map(function (t) {
         var name = esc(t.name || "Someone");
         return t.state === "recording"
-          ? '🎙️ ' + name + ' is recording voice… <span class="rec-dot sm"></span>'
+          ? svgIcon("mic") + " " + name + ' is recording voice… <span class="rec-dot sm"></span>'
           : name + ' is typing<span class="tdots"><i>.</i><i>.</i><i>.</i></span>';
       });
       el.innerHTML = parts.join(" · ");
@@ -680,8 +1036,29 @@
     body.querySelectorAll("audio, video").forEach(function (el) { if (!el.paused && !el.ended) playing = true; });
     if (playing) return;
     body.innerHTML = "";
-    state.threadMessages.forEach(function (m) { body.appendChild(msgNode(c, m)); });
-    body.scrollTop = body.scrollHeight;
+    var lastDay = null;
+    state.threadMessages.forEach(function (m) {
+      var day = m.createdAt ? new Date(m.createdAt).toDateString() : "";
+      if (day && day !== lastDay) {
+        lastDay = day;
+        var sep = document.createElement("div");
+        sep.className = "date-sep";
+        sep.style.cssText = "align-self:center;background:#fff;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.12);color:#667781;font-size:12px;padding:5px 12px;margin:8px 0;";
+        var dd = new Date(m.createdAt), now = new Date();
+        var y = new Date(now); y.setDate(now.getDate() - 1);
+        sep.textContent = dd.toDateString() === now.toDateString() ? "Today" : dd.toDateString() === y.toDateString() ? "Yesterday" : MONTHS[dd.getMonth()] + " " + dd.getDate() + ", " + dd.getFullYear();
+        body.appendChild(sep);
+      }
+      var node = groupMsgRow(c, m, msgNode(c, m));
+      if ((animateSentId && String(m.id) === String(animateSentId)) || (state.popMsgIds && state.popMsgIds[String(m.id)])) node.classList.add("msg-pop");
+      body.appendChild(node);
+    });
+    animateSentId = null; state.popMsgIds = {};
+    // Instant scroll to bottom: CSS smooth-scroll would make every 2s poll re-render glide.
+    var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto"; body.scrollTop = body.scrollHeight; body.style.scrollBehavior = prevSb;
+    applySelectionClasses();
+    // Swap any emoji icons inside re-rendered thread controls (play/download).
+    iconizeUI(["#thread-body .voice-play", "#thread-body .play-badge", "#thread-body .msg-dl-btn", "#thread-body .msg-media-ph"]);
   }
   // Downloaded media blobs, keyed by message id: the thread re-renders on
   // every 2s poll, so a downloaded video/photo must survive re-renders
@@ -700,70 +1077,271 @@
   function dlButtonHtml(m, label) {
     var name = "";
     try { name = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "media"); } catch (e) { name = "media"; }
-    return '<button class="msg-dl-btn" type="button" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(name) + '">' + esc(label || "⬇ Download") + "</button>";
+    return '<button class="msg-dl-btn" type="button" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(name) + '">' + svgIcon("download") + " " + esc(label || "Download") + "</button>";
   }
+  // ---------- linkify / quotes / file cards / view-once text ----------
+  var URL_RE = /(https?:\/\/[^\s<]+)/g;
+  var PHONE_RE = /(^|[\s(])((?:\+92|0)3\d{2}[- ]?\d{7})(?![\d])/g;
+  function linkify(txt) {
+    var e = esc(txt || "");
+    e = e.replace(URL_RE, function (u) { return '<a class="msg-link" href="' + u + '" target="_blank" rel="noopener">' + u + "</a>"; });
+    e = e.replace(PHONE_RE, function (all, pre, num) { return pre + '<a class="msg-link" href="tel:' + num.replace(/[- ]/g, "") + '">' + num + "</a>"; });
+    return e;
+  }
+  function firstUrl(txt) { var m = String(txt || "").match(/https?:\/\/[^\s<]+/); return m ? m[0] : null; }
+  function msgLabel(m) {
+    var mt = m.mediaType || "text";
+    if (mt === "image" || mt === "photo") return "Photo";
+    if (mt === "video") return "Video";
+    if (mt === "audio" || mt === "voice") return "Voice message";
+    if (mt === "document") return m.body || "Document";
+    if (mt === "location") return "Location";
+    if (mt === "contact") return "Contact";
+    if (mt === "gift") return "Gift";
+    return m.body || "";
+  }
+  function replyPreviewText(m) {
+    var t = msgLabel(m);
+    return t.length > 80 ? t.slice(0, 80) + "…" : t;
+  }
+  function quoteFor(m) {
+    if (!m.replyTo) return null;
+    var t = replyCache[String(m.replyTo)] || (state.threadMessages || []).filter(function (x) { return String(x.id) === String(m.replyTo); })[0];
+    if (!t) return { name: "Message", text: "Message", id: m.replyTo };
+    var mine = me && String(t.senderId) === String(me.id);
+    return { name: mine ? "You" : (t.senderName || "Someone"), text: replyPreviewText(t), id: t.id };
+  }
+  function fileNameOf(m) {
+    if (m.body && String(m.body).indexOf(".") > 0) return m.body;
+    try { return decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "") || (m.body || "Document"); } catch (e) { return m.body || "Document"; }
+  }
+  function fileExt(name) { var parts = String(name || "").split("."); var ext = parts.length > 1 ? parts.pop() : ""; return ext.length > 0 && ext.length <= 5 ? ext.toUpperCase() : "FILE"; }
+  function fileCardHtml(m) {
+    var name = fileNameOf(m);
+    var ext = fileExt(name);
+    var size = fmtSize(m.mediaSize);
+    return '<div class="file-card" data-file-url="' + esc(m.mediaUrl || "") + '" data-file-name="' + esc(name) + '"><span class="file-ico' + (ext === "APK" ? " apk" : "") + '">' + esc(ext) + '</span><span class="file-meta"><span class="f-name">' + esc(name) + '</span><span class="f-size">' + esc(size) + (size ? " • " : "") + esc(ext) + "</span></span></div>";
+  }
+  // Text view-once: the server gates mediaUrl for view-once media, but a
+  // text body is returned in the row — so text view-once is enforced on
+  // the viewing device: tap once to reveal, then it is gone on this
+  // device (and on the next fetch it shows as already viewed).
+  function voTextHtml(m) {
+    voTextCache[String(m.id)] = m.body || "";
+    if (voRevealed[String(m.id)]) return linkify(m.body || "");
+    if (viewedOnceText(String(m.id))) return '<span class="view-once">' + svgIcon("eye") + " View once message — already viewed</span>";
+    return '<span class="view-once" data-vo-text="' + esc(String(m.id)) + '" style="cursor:pointer">' + svgIcon("eye") + " View once message — tap to view</span>";
+  }
+  // Group sender colours (one colour per member, WhatsApp-style).
+  var SENDER_COLORS = ["#128c7e", "#7b1fa2", "#c2185b", "#1565c0", "#ef6c00", "#2e7d32", "#6a1b9a", "#00838f"];
+  function senderColor(id) { var n = 0; String(id || "").split("").forEach(function (ch) { n = (n * 31 + ch.charCodeAt(0)) % 997; }); return SENDER_COLORS[n % SENDER_COLORS.length]; }
   function msgNode(c, m) {
     var mine = me && String(m.senderId) === String(me.id);
     var d = document.createElement("div");
     d.className = "msg " + (mine ? "out" : "in"); d.dataset.mid = m.id;
     var inner = "";
     var mt = m.mediaType || "text";
+    var isMedia = (mt === "image" || mt === "photo" || mt === "video");
+    if (isMedia) d.classList.add("media-msg");
+    var q = quoteFor(m);
+    // BUG 2 FIX (2026-12-02): the quote used to be built into `inner` and
+    // then DISCARDED by the plain-text branch below (`inner = linkify(...)`),
+    // so a sent reply arrived as a simple message. Build it separately and
+    // prepend it AFTER the body is computed (below, before link actions).
+    var qHtml = q ? '<div class="msg-quote" data-qtarget="' + esc(String(q.id || "")) + '"><span class="q-name">' + esc(q.name) + '</span><span class="q-text">' + esc(q.text) + "</span></div>" : "";
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
     else if (mt === "image" || mt === "photo") {
       if (m.mediaUrl) {
-        // Auto-download ON (default for photos): shown inline at once.
-        // OFF: a placeholder + Download button instead — nothing loads
-        // until the receiver taps it. A previously downloaded copy is
-        // re-shown from the blob cache (thread re-renders every 2s).
-        inner = (mediaBlobCache[m.id] || autoDlEnabled("image"))
-          ? '<img class="msg-media" src="' + esc(mediaBlobCache[m.id] || m.mediaUrl) + '" alt="" />'
-          : '<div class="msg-media-ph" data-kind="image">🖼️ Photo ' + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
-      } else inner = "🖼️ Photo";
-      inner += (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+        var src = mediaBlobCache[m.id] || m.mediaUrl;
+        if (mediaBlobCache[m.id] || autoDlEnabled("image")) {
+          inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(m.body || "") + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
+        } else {
+          inner += '<div class="msg-media-ph" data-kind="image">' + svgIcon("image") + " Photo " + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
+        }
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+      } else inner = svgIcon("image") + " Photo";
+      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "video") {
       if (m.mediaUrl) {
-        // Video NEVER plays straight off the server URL: the receiver
-        // downloads it first (progress in MB), then plays the local blob.
-        // Auto-download video is OFF by default — tap Download; ON in
-        // Settings starts the download as soon as the message renders.
-        // A previously downloaded copy plays from the blob cache.
-        inner = mediaBlobCache[m.id]
-          ? '<video class="msg-media" src="' + esc(mediaBlobCache[m.id]) + '" controls playsinline></video>'
-          : '<div class="msg-media-ph" data-kind="video">🎥 Video ' + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
-      } else inner = "🎥 Video";
-      inner += (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+        var vsrc = mediaBlobCache[m.id] || m.mediaUrl;
+        if (mediaBlobCache[m.id]) {
+          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(m.body || "") + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
+        } else {
+          inner += '<div class="msg-media-ph" data-kind="video">' + svgIcon("video") + " Video " + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
+        }
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+      } else inner = svgIcon("video") + " Video";
+      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "audio" || mt === "voice") {
-      // Legacy voice notes stored as .webm are served as video/webm by
-      // default — ?audio=1 makes the backend serve them as audio/webm.
       var audioUrl = m.mediaUrl || "";
       if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
-      // Proper voice player: play/pause button, seekable progress bar,
-      // current time + duration — not only bare <audio controls>.
       inner = m.mediaUrl
-        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">▶</button>' +
+        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
           '<div class="voice-track"><div class="voice-fill"></div></div>' +
           '<span class="voice-time">' + esc(fmtDur(0) + " / " + fmtDur(m.durationSec || 0)) + "</span></div>" +
           '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>' +
-          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Save") + "</div>"
-        : "🎙️ Voice message";
+          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Save") + "</div>"
+        : "Voice message";
       if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
     }
-    else if (mt === "document") inner = (m.mediaUrl ? '<a class="msg-doc" href="' + esc(m.mediaUrl) + '" download>📄 ' + esc(m.body || "Document") + "</a>" + mediaSizeLabel(m) : "📄 " + esc(m.body || "Document"));
-    else inner = esc(m.body || "");
-    if (!mine && m.senderName && isGroupConv(c)) inner = '<span class="msg-sender">' + esc(m.senderName) + "</span><br />" + inner;
-    d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") +
-      '<span class="msg-time">' + esc(fmtTime(m.createdAt)) + ticksHtml(Object.assign({}, m, { mine: mine })) + "</span>";
+    else if (mt === "document") {
+      inner = m.mediaUrl ? fileCardHtml(m) : svgIcon("doc") + " " + esc(m.body || "Document");
+    }
+    else if (mt === "text" && m.viewOnce) {
+      // Sender sees a view-once placeholder (WhatsApp: you cannot view your
+      // own view-once message); the receiver taps once to reveal it.
+      inner = mine ? '<span class="view-once">' + svgIcon("eye") + " View once message</span>" : voTextHtml(m);
+    }
+    else inner = linkify(m.body || "");
+    // BUG 2 FIX: prepend the quote (skipped for deleted messages).
+    if (qHtml && !(m.deletedForAll || m.body === null)) inner = qHtml + inner;
+    // Link actions under a link message (Copy link / Open in Chrome / Open).
+    var url = (mt === "text" && !m.viewOnce) ? firstUrl(m.body || "") : null;
+    if (url) inner += '<div class="link-actions"><button type="button" data-link-act="copy" data-link-url="' + esc(url) + '">Copy link</button><button type="button" data-link-act="chrome" data-link-url="' + esc(url) + '">Open in Chrome</button><button type="button" data-link-act="open" data-link-url="' + esc(url) + '">Open</button></div>';
+    if (!mine && m.senderName && isGroupConv(c)) {
+      // Group messages: sender name in that member's colour (WhatsApp-style).
+      inner = '<span class="msg-sender" style="color:' + senderColor(m.senderId) + '">' + esc(m.senderName) + "</span><br />" + inner;
+    }
+    var react = reactGet(c.id, m.id);
+    var star = isStarred(c.id, m.id);
+    d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") + (star ? '<span class="msg-star">' + svgIcon("star") + '</span>' : "") +
+      '<span class="msg-time">' + esc(fmtTime(m.createdAt)) + ticksHtml(Object.assign({}, m, { mine: mine })) + "</span>" +
+      (react ? '<span class="msg-react">' + esc(react) + "</span>" : "");
     wireMsgMedia(d, m);
     attachLongPress(d, c, m, mine);
     return d;
   }
+  // Group thread rows: incoming group messages get the sender's DP on the
+  // left of the bubble (screenshot: DP + coloured name + bubble).
+  function groupMsgRow(c, m, node) {
+    if (!isGroupConv(c)) return node;
+    var mine = me && String(m.senderId) === String(me.id);
+    if (mine) return node;
+    var sender = (c.members || []).filter(function (x) { return String(x.id) === String(m.senderId); })[0];
+    var wrap = document.createElement("div");
+    wrap.className = "group-msg-row";
+    wrap.style.cssText = "display:flex;gap:6px;align-items:flex-end;max-width:100%;";
+    var av = document.createElement("div");
+    av.className = "avatar";
+    av.style.cssText = "width:32px;height:32px;font-size:13px;flex:0 0 auto;margin-bottom:2px;";
+    av.innerHTML = sender && sender.dpUrl ? '<img src="' + esc(sender.dpUrl) + '" alt="" />' : esc(initials(m.senderName || "?"));
+    wrap.appendChild(av);
+    node.style.maxWidth = "72%";
+    wrap.appendChild(node);
+    return wrap;
+  }
+  // ---------- full-screen media viewer + in-app link viewer ----------
+  var viewerState = { src: null, kind: null, name: null };
+  function openMediaViewer(src, kind, caption, name) {
+    if (!src) return;
+    viewerState = { src: src, kind: kind, name: name || "media" };
+    var body = $("media-viewer-body"); body.innerHTML = "";
+    if (kind === "video") {
+      var v = document.createElement("video");
+      v.src = src; v.controls = true; v.playsInline = true; v.autoplay = true;
+      body.appendChild(v);
+    } else {
+      var im = document.createElement("img");
+      im.src = src; im.alt = "";
+      body.appendChild(im);
+    }
+    $("media-viewer-cap").textContent = caption || "";
+    $("media-viewer").classList.remove("hidden");
+    pushOverlayState();
+  }
+  function closeMediaViewer() {
+    if ($("media-viewer").classList.contains("hidden")) return;
+    var v = $("media-viewer-body").querySelector("video");
+    if (v) { try { v.pause(); } catch (e) {} }
+    $("media-viewer").classList.add("hidden");
+    $("media-viewer-body").innerHTML = "";
+    viewerState = { src: null, kind: null, name: null };
+    consumeOverlayState();
+  }
+  function openLinkViewer(url) {
+    if (!url) return;
+    $("link-viewer-url").textContent = url;
+    $("link-viewer-frame").src = url;
+    $("link-viewer").classList.remove("hidden");
+    pushOverlayState();
+  }
+  function closeLinkViewer() { if ($("link-viewer").classList.contains("hidden")) return; $("link-viewer").classList.add("hidden"); $("link-viewer-frame").src = "about:blank"; consumeOverlayState(); }
+  // "Open in Chrome": in a normal browser this opens a new tab; inside the
+  // A4CHAND APK WebView it hands the URL to the system browser when the
+  // wrapper allows it, otherwise it opens in the WebView. window.open is
+  // the only in-page way to ask for the external browser.
+  function openInChrome(url) {
+    try { window.open(url, "_blank", "noopener"); } catch (e) { window.location.href = url; }
+  }
+  function copyText(t) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t).catch(function () { fallbackCopy(t); });
+    fallbackCopy(t);
+    return Promise.resolve();
+  }
+  function fallbackCopy(t) {
+    var ta = document.createElement("textarea");
+    ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+  }
   // Wire download buttons + voice player + video auto-download for one
   // rendered message node.
   function wireMsgMedia(node, m) {
+    // Tap an image/video bubble -> full-screen viewer (back returns to the chat).
+    node.querySelectorAll("[data-viewer-src]").forEach(function (el) {
+      el.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openMediaViewer(el.getAttribute("data-viewer-src"), el.getAttribute("data-viewer-kind"), el.getAttribute("data-viewer-cap"), fileNameOf(m));
+      });
+    });
+    // File card (APK / document): tap downloads it (with MB progress) and
+    // the browser opens it from the download.
+    node.querySelectorAll(".file-card").forEach(function (el) {
+      el.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var url = el.getAttribute("data-file-url");
+        var name = el.getAttribute("data-file-name") || "file";
+        if (!url) return;
+        el.style.opacity = ".6";
+        downloadWithProgress(url, function () {}).then(function (blob) {
+          el.style.opacity = "";
+          if (blob) triggerBlobDownload(blob, name);
+        }).catch(function () { el.style.opacity = ""; });
+      });
+    });
+    // Link actions under a link message.
+    node.querySelectorAll("[data-link-act]").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var url = btn.getAttribute("data-link-url");
+        var act = btn.getAttribute("data-link-act");
+        if (act === "copy") { copyText(url); btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy link"; }, 1500); }
+        else if (act === "chrome") openInChrome(url);
+        else if (act === "open") openLinkViewer(url);
+      });
+    });
+    // View-once text: tap once to reveal.
+    node.querySelectorAll("[data-vo-text]").forEach(function (el) {
+      el.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var id = el.getAttribute("data-vo-text");
+        voRevealed[id] = true;
+        markViewedOnceText(id);
+        el.outerHTML = linkify(voTextCache[id] || "");
+      });
+    });
+    // Quote tap: jump to the quoted message.
+    node.querySelectorAll(".msg-quote").forEach(function (el) {
+      el.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var tid = el.getAttribute("data-qtarget");
+        var target = tid && document.querySelector('#thread-body .msg[data-mid="' + tid + '"]');
+        if (target) { target.scrollIntoView({ block: "center" }); target.style.outline = "2px solid var(--wa-teal)"; setTimeout(function () { target.style.outline = ""; }, 1200); }
+      });
+    });
     var mt = m.mediaType || "text";
     // --- voice player ---
     var audio = node.querySelector("audio.msg-audio");
@@ -780,11 +1358,11 @@
       };
       audio.addEventListener("loadedmetadata", fmtVoiceTime);
       audio.addEventListener("timeupdate", fmtVoiceTime);
-      audio.addEventListener("ended", function () { if (playBtn) playBtn.textContent = "▶"; });
+      audio.addEventListener("ended", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); });
       if (playBtn) playBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.textContent = "⏸"; }
-        else { audio.pause(); playBtn.textContent = "▶"; }
+        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+        else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
       });
       if (track) track.addEventListener("click", function (ev) {
         ev.stopPropagation();
@@ -851,12 +1429,180 @@
       if (btn) startDownload(btn);
     }
   }
-  function attachLongPress(node, c, m, mine) {
-    var timer = null;
-    node.addEventListener("contextmenu", function (ev) { ev.preventDefault(); openMsgMenu(c, m, mine); });
-    node.addEventListener("touchstart", function () { timer = setTimeout(function () { openMsgMenu(c, m, mine); }, 550); }, { passive: true });
-    ["touchend", "touchmove", "touchcancel"].forEach(function (ev) { node.addEventListener(ev, function () { clearTimeout(timer); }, { passive: true }); });
+  var swipeHintEl = null;
+  function showSwipeHint(node, dx) {
+    if (!swipeHintEl) {
+      swipeHintEl = document.createElement("div");
+      swipeHintEl.id = "swipe-hint";
+      swipeHintEl.className = "swipe-hint hidden";
+      swipeHintEl.innerHTML = svgIcon("reply");
+      $("thread-body").appendChild(swipeHintEl);
+    }
+    swipeHintEl.style.top = (node.offsetTop + node.offsetHeight / 2 - 19) + "px";
+    swipeHintEl.style.left = Math.max(8, node.offsetLeft - 46) + "px";
+    swipeHintEl.style.opacity = String(Math.min(1, dx / 50));
+    swipeHintEl.classList.remove("hidden");
   }
+  function hideSwipeHint() { if (swipeHintEl) swipeHintEl.classList.add("hidden"); }
+  function resetSwipe(node) {
+    node.style.transform = "";
+    node.classList.remove("swiping");
+    hideSwipeHint();
+  }
+  function attachLongPress(node, c, m, mine) {
+    var timer = null, sx = 0, sy = 0, swiping = false, swipeDx = 0;
+    node.addEventListener("contextmenu", function (ev) { ev.preventDefault(); enterSelectionMode(c, m); });
+    node.addEventListener("touchstart", function (ev) {
+      var t = ev.touches && ev.touches[0]; if (t) { sx = t.clientX; sy = t.clientY; }
+      swiping = false; swipeDx = 0;
+      timer = setTimeout(function () { enterSelectionMode(c, m); }, 550);
+    }, { passive: true });
+    node.addEventListener("touchmove", function (ev) {
+      clearTimeout(timer);
+      var t = ev.touches && ev.touches[0]; if (!t) return;
+      var dx = t.clientX - sx, dy = t.clientY - sy;
+      // Swipe right = reply, WITH animation: the message slides under the
+      // finger and a reply icon appears behind it; only a full swipe opens
+      // the reply composer — a short drag snaps back.
+      if (selState.ids.length === 0 && dx > 12 && Math.abs(dy) < 40) {
+        swiping = true; swipeDx = Math.min(dx, 90);
+        node.style.transform = "translateX(" + swipeDx + "px)";
+        node.classList.add("swiping");
+        showSwipeHint(node, swipeDx);
+      } else if (swiping && dx <= 12) { swiping = false; swipeDx = 0; resetSwipe(node); }
+    }, { passive: true });
+    node.addEventListener("touchend", function (ev) {
+      clearTimeout(timer);
+      var t = ev.changedTouches && ev.changedTouches[0];
+      var wasSwipe = swiping && swipeDx >= 60;
+      resetSwipe(node);
+      if (t && selState.ids.length === 0 && wasSwipe) setReply(m);
+      else if (t && selState.ids.length === 0 && (t.clientX - sx) > 60 && Math.abs(t.clientY - sy) < 30) setReply(m);
+    }, { passive: true });
+    node.addEventListener("touchcancel", function () { clearTimeout(timer); resetSwipe(node); }, { passive: true });
+    node.addEventListener("click", function () {
+      // While selection mode is on, a tap toggles the message in/out.
+      if (selState.ids.length) toggleSelection(c, m);
+    });
+  }
+  // ---------- reply (quote) ----------
+  var replyTarget = null; // {id, name, text} — the message being replied to
+  function setReply(m) {
+    var c = state.openConv; if (!c || !m) return;
+    var mine = me && String(m.senderId) === String(me.id);
+    replyTarget = { id: m.id, name: mine ? "You" : (m.senderName || "Someone"), text: replyPreviewText(m) };
+    $("reply-preview-name").textContent = replyTarget.name;
+    $("reply-preview-text").textContent = replyTarget.text;
+    $("reply-preview").classList.remove("hidden");
+    $("composer-input").focus();
+  }
+  function clearReply() { replyTarget = null; $("reply-preview").classList.add("hidden"); }
+  // ---------- scheduled messages ----------
+  // No server endpoint: stored per user (localStorage) and sent by a
+  // 15s timer while Chat V2 is open. If the app is closed at the due
+  // time, it sends as soon as Chat V2 opens again.
+  function getScheduled() { var o = lsGet("scheduled"); return Array.isArray(o.items) ? o.items : []; }
+  function saveScheduled(items) { lsSet("scheduled", { items: items || [] }); }
+  function scheduleSend(item) {
+    var items = getScheduled(); items.push(item); saveScheduled(items);
+  }
+  function checkScheduled() {
+    var now = Date.now();
+    var items = getScheduled();
+    var due = items.filter(function (it) { return it.at <= now; });
+    if (!due.length) return;
+    saveScheduled(items.filter(function (it) { return it.at > now; }));
+    due.forEach(function (it) {
+      var conv = (state.conversations || []).filter(function (c) { return String(c.id) === String(it.convId); })[0];
+      sendMessage(conv || { id: it.convId }, { body: it.body, replyTo: it.replyTo || undefined });
+    });
+  }
+  // ---------- selection mode (long-press a message) ----------
+  // No server endpoint for reactions or scheduling — reactions are
+  // stored per device (localStorage, per user) and shown on this device;
+  // a scheduled send fires while Chat V2 is open (see scheduleSend).
+  var selState = { convId: null, ids: [] };
+  function selCount() { return selState.ids.length; }
+  function enterSelectionMode(c, m) {
+    if (selState.convId !== String(c.id)) selState = { convId: String(c.id), ids: [] };
+    if (selState.ids.indexOf(String(m.id)) < 0) selState.ids.push(String(m.id));
+    showSelBar();
+    applySelectionClasses();
+  }
+  function toggleSelection(c, m) {
+    var id = String(m.id), i = selState.ids.indexOf(id);
+    if (i >= 0) selState.ids.splice(i, 1); else selState.ids.push(id);
+    if (!selState.ids.length) clearSelection(); else { showSelBar(); applySelectionClasses(); }
+  }
+  function clearSelection() {
+    selState = { convId: null, ids: [] };
+    $("sel-bar").classList.add("hidden");
+    $("react-bar").classList.add("hidden");
+    var th = $("thread-head"); if (th) th.classList.remove("hidden");
+    applySelectionClasses();
+  }
+  function showSelBar() {
+    $("sel-count").textContent = String(selCount());
+    $("sel-bar").classList.remove("hidden");
+    $("react-bar").classList.remove("hidden");
+    // WhatsApp replaces the chat header with the selection bar (no double header).
+    var th = $("thread-head"); if (th) th.classList.add("hidden");
+  }
+  function applySelectionClasses() {
+    document.querySelectorAll("#thread-body .msg").forEach(function (el) {
+      el.classList.toggle("selected", selState.ids.indexOf(String(el.dataset.mid)) >= 0);
+    });
+  }
+  function selMessages() {
+    var c = state.openConv; if (!c) return [];
+    return (state.threadMessages || []).filter(function (m) { return selState.ids.indexOf(String(m.id)) >= 0; });
+  }
+  function selFirst() { return selMessages()[0] || null; }
+  function selReact(emoji) {
+    var c = state.openConv; if (!c) return;
+    selMessages().forEach(function (m) {
+      if (reactGet(c.id, m.id) === emoji) reactSet(c.id, m.id, null);
+      else reactSet(c.id, m.id, emoji);
+    });
+    clearSelection();
+    renderThread(c);
+  }
+  function selStar() {
+    var c = state.openConv; if (!c) return;
+    selMessages().forEach(function (m) { toggleStarred(c.id, m.id); });
+    clearSelection();
+    renderThread(c);
+  }
+  function selInfo() {
+    var m = selFirst(); if (!m) return;
+    var c = state.openConv;
+    var mine = me && String(m.senderId) === String(me.id);
+    showModal("Message info", "<p><strong>From:</strong> " + esc(mine ? "You" : (m.senderName || "Someone")) + "<br /><strong>Sent:</strong> " + esc(fmtDateTime(m.createdAt)) + "<br /><strong>Status:</strong> " + esc(m.status || "sent") + (m.edited ? "<br /><strong>Edited</strong>" : "") + "<br /><strong>Type:</strong> " + esc(m.mediaType || "text") + "</p>", "OK");
+    clearSelection();
+  }
+  function selDelete() {
+    var m = selFirst(); if (!m) return;
+    showSheet($("delete-sheet"));
+  }
+  function selForward() {
+    var list = $("forward-list"); list.innerHTML = "";
+    state.conversations.forEach(function (c) {
+      var row = document.createElement("div"); row.className = "chat-row";
+      row.innerHTML = '<div class="avatar">' + esc(initials(displayName(c))) + '</div><div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(displayName(c)) + "</span></div></div>";
+      row.addEventListener("click", function () {
+        var msgs = selMessages();
+        hideSheets(); clearSelection();
+        (function next(i) {
+          if (i >= msgs.length) { openChat(c); return; }
+          var m = msgs[i];
+          sendMessage(c, { body: m.body || "", mediaType: m.mediaType || "text", mediaUrl: m.mediaUrl || undefined, mediaSize: m.mediaSize || undefined, viewOnce: false, durationSec: m.durationSec || undefined }).then(function () { next(i + 1); });
+        })(0);
+      });
+      list.appendChild(row);
+    });
+    showSheet($("forward-sheet"));
+  }
+  var nextViewOnce = false; // set by the send long-press menu
   var msgMenuTarget = null;
   function openMsgMenu(c, m, mine) {
     msgMenuTarget = { conv: c, msg: m, mine: mine };
@@ -869,10 +1615,11 @@
     if (!msgMenuTarget) return;
     var c = msgMenuTarget.conv, m = msgMenuTarget.msg;
     if (act === "close") return;
+    if (act === "reply") { clearSelection(); setReply(m); return; }
     if (act === "delete-me") {
-      apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-me" }).then(function () { fetchThread(c); });
+      apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-me" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "delete-all") {
-      apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-everyone" }).then(function () { fetchThread(c); });
+      apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-everyone" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "edit") {
       if (m.createdAt && Date.now() - new Date(m.createdAt).getTime() > 15 * 60 * 1000) { showModal("Edit message", "<p>Messages can only be edited within 15 minutes.</p>", "OK"); return; }
       showModal("Edit message", '<input id="edit-text" type="text" value="' + esc(m.body || "") + '" />', "Save", function () {
@@ -955,6 +1702,7 @@
       apiPost("/api/chat-v2/conversations/" + encodeURIComponent(it.convId) + "/messages", it.payload);
     });
   }
+  var animateSentId = null;
   function sendText() {
     var c = state.openConv; if (!c) return;
     var inp = $("composer-input"); var text = inp.value.trim(); if (!text) return;
@@ -962,9 +1710,15 @@
     updateComposerToggle();
     publishTyping("none"); // sent: the "typing..." indicator clears at once
     // Optimistic bubble (status "sent" = single grey tick) then re-fetch for the real tick.
-    state.threadMessages.push({ id: "tmp-" + uid(), conversationId: c.id, senderId: me && me.id, senderName: me && me.name, body: text, mediaType: "text", status: "sent", createdAt: new Date().toISOString() });
+    var rt = replyTarget ? replyTarget.id : null;
+    var vo = nextViewOnce; nextViewOnce = false; $("send-vo-badge").classList.add("hidden");
+    var tmpId = "tmp-" + uid();
+    animateSentId = tmpId;
+    state.threadMessages.push({ id: tmpId, conversationId: c.id, senderId: me && me.id, senderName: me && me.name, body: text, mediaType: "text", status: "sent", createdAt: new Date().toISOString(), replyTo: rt || undefined, viewOnce: vo || undefined });
     renderThread(c);
-    sendMessage(c, { body: text });
+    clearReply();
+    playSendSound();
+    sendMessage(c, { body: text, replyTo: rt || undefined, viewOnce: vo || undefined });
   }
   function updateComposerToggle() {
     var hasText = $("composer-input").value.trim().length > 0;
@@ -1052,10 +1806,12 @@
       // the sender's tick goes double. Calls need nothing here: the
       // incoming-call overlay is polled separately every 2s.
       if (n.refType === "chat_v2_conversation" && n.refId) ackDelivered(n.refId, "n" + String(n.id));
+      // Foreground, different chat: soft receive sound + vibration (deduped by notif id).
+      playReceiveSound("msg", "n" + String(n.id));
     });
   }
   function notifySystem(n) {
-    var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "WHOP X UNLIMITED $ Chat V2"), body: n.body || n.title || "New message", tag: "whopxcv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
+    var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
     try {
       if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage(payload);
     } catch (e) {}
@@ -1091,16 +1847,55 @@
     $("call-list-empty").classList.toggle("hidden", calls.length > 0);
     var missed = calls.filter(function (x) { return x.status === "missed"; }).length;
     var tb = $("tab-badge-calls"); tb.textContent = missed > 99 ? "99+" : String(missed); tb.classList.toggle("hidden", missed === 0);
+    // Recent contacts (from chats): tap to call back.
+    var rec = $("call-recent-contacts"); if (rec) {
+      rec.innerHTML = "";
+      state.conversations.slice(0, 6).forEach(function (c) {
+        var chip = document.createElement("button");
+        chip.type = "button"; chip.className = "call-contact-chip";
+        chip.innerHTML = '<span class="avatar sm">' + esc(initials(displayName(c))) + "</span>" + esc(displayName(c));
+        chip.addEventListener("click", function () { openChat(c); });
+        rec.appendChild(chip);
+      });
+    }
     calls.slice().reverse().forEach(function (cl) {
       var row = document.createElement("div"); row.className = "call-row";
-      var peer = cl.peerName || cl.peer || "?";
+      var peer = cl.peerName || cl.peer || cl.callerName || "?";
+      var isMissed = cl.status === "missed";
+      var isOut = cl.callerId && me && String(cl.callerId) === String(me.id);
       row.innerHTML = '<div class="avatar">' + esc(initials(peer)) + '</div>' +
         '<div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(peer) + '</span>' +
         '<span class="call-when">' + esc(fmtDateTime(cl.createdAt || cl.at)) + "</span></div>" +
-        '<div class="chat-prev"><span class="' + (cl.status === "missed" ? "missed" : "answered") + '">' +
-        (cl.status === "missed" ? "✕ Missed " : "✓ Answered ") + esc(cl.kind || "audio") + " call</span></div></div>";
+        '<div class="chat-prev"><span class="' + (isMissed ? "missed" : "answered") + '">' +
+        (isMissed ? "✕ Missed " : (isOut ? "↗ Outgoing " : "↙ Incoming ")) + esc(cl.kind || "audio") + " call</span></div></div>" +
+        '<button type="button" class="call-back-btn" aria-label="Call back">' + (cl.kind === "video" ? "🎥" : "📞") + "</button>";
+      // Tap a row to call back (find the conversation, else search by name).
+      row.addEventListener("click", function () {
+        var conv = (state.conversations || []).filter(function (c) { return String(c.id) === String(cl.conversationId); })[0];
+        if (conv) { openChat(conv); startCall(conv, cl.kind === "video" ? "video" : "audio"); }
+        else showModal("Call back", "<p>Open " + esc(peer) + " from your chats first, then tap the call button.</p>", "OK");
+      });
       list.appendChild(row);
     });
+  }
+  // ---------- Communities tab: the user's groups (never blank) ----------
+  function renderCommunity() {
+    var list = $("community-list"); if (!list) return;
+    list.innerHTML = "";
+    var groups = state.conversations.filter(function (c) { return isGroupConv(c); });
+    var empty = $("community-empty");
+    if (empty) empty.classList.toggle("hidden", groups.length > 0);
+    groups.forEach(function (c) {
+      var row = document.createElement("div"); row.className = "chat-row";
+      var count = (c.members && c.members.length) || "";
+      row.innerHTML = '<div class="avatar group">' + (c.dpUrl ? '<img src="' + esc(c.dpUrl) + '" alt="" />' : esc(initials(displayName(c)))) + '</div>' +
+        '<div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(displayName(c)) + '</span>' +
+        '<span class="chat-time">' + esc(c.members ? count + " members" : "") + "</span></div>" +
+        '<div class="chat-prev">' + esc(c.bio || "Group") + "</div></div>";
+      row.addEventListener("click", function () { openChat(c); });
+      list.appendChild(row);
+    });
+    iconizeUI(["#call-list .call-back-btn"]);
   }
   function fetchCalls() {
     api("/api/chat-v2/calls").then(function (j) {
@@ -1121,6 +1916,7 @@
       var st = peer.iceConnectionState;
       if (st === "connected" || st === "completed") {
         activeCall.mediaConnected = true;
+        stopRingtone();
         $("call-state").textContent = "Connected";
       } else if (st === "disconnected" || st === "failed") {
         $("call-state").textContent = "Reconnecting…";
@@ -1230,6 +2026,7 @@
       else if (incomingCall) {
         // Ring expired / was answered elsewhere: clear the ringing overlay.
         incomingCall = null; incomingShownId = null;
+        stopRingtone();
         $("call-overlay").classList.add("hidden");
       }
     });
@@ -1245,16 +2042,19 @@
     $("call-state").textContent = call.kind === "video" ? "Incoming video call…" : "Incoming voice call…";
     $("call-accept").classList.remove("hidden"); $("call-decline").classList.remove("hidden"); $("call-end").classList.add("hidden");
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
+    startRingtone();
   }
   function answerCall(call) {
     var kind = call.kind || "audio";
     var peerName = call.callerName || "Incoming call";
     incomingCall = null; incomingShownId = null;
+    stopRingtone();
     var overlay = $("call-overlay"); overlay.classList.remove("hidden");
     $("call-avatar").textContent = initials(peerName);
     $("call-name").textContent = peerName;
     $("call-state").textContent = "Connecting…";
     $("call-accept").classList.add("hidden"); $("call-decline").classList.add("hidden"); $("call-end").classList.remove("hidden");
+    setCallShareVisible(call && call.kind === "video");
     var conv = null;
     state.conversations.forEach(function (c) { if (String(c.id) === String(call.conversationId)) conv = c; });
     activeCall = { conv: conv || { id: call.conversationId }, kind: kind, started: Date.now(), id: call.id, answered: true, role: "callee" };
@@ -1298,7 +2098,9 @@
     $("call-avatar").textContent = initials(peerName);
     $("call-name").textContent = peerName;
     $("call-state").textContent = kind === "video" ? "Video calling…" : "Calling…";
+    startRingtone();
     $("call-accept").classList.add("hidden"); $("call-decline").classList.add("hidden"); $("call-end").classList.remove("hidden");
+    setCallShareVisible(kind === "video");
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
     var started = Date.now();
     activeCall = { conv: conv, kind: kind, started: started, id: null, answered: false, role: "caller" };
@@ -1331,9 +2133,52 @@
       }, 2000);
     });
   }
+  // ---------- screen share during a video call ----------
+  // getDisplayMedia swaps the outgoing camera track for the screen track
+  // on the live peer connection; stopping restores the camera. In the
+  // APK WebView getDisplayMedia is usually missing — then this says so
+  // instead of pretending to work.
+  var screenStream = null, cameraVideoTrack = null;
+  function setCallShareVisible(show) { var b = $("call-share"); if (b) b.classList.toggle("hidden", !show); }
+  function toggleScreenShare() {
+    if (!activeCall || !pc) { showModal("Screen share", "<p>Start a video call first.</p>", "OK"); return; }
+    if (screenStream) { stopScreenShare(false); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      showModal("Screen share", "<p>Screen share is not supported inside this WebView. Open Chat V2 in Chrome to share your screen.</p>", "OK");
+      return;
+    }
+    navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }).then(function (stream) {
+      var track = stream.getVideoTracks()[0];
+      if (!track) return;
+      var sender = pc.getSenders().filter(function (x) { return x.track && x.track.kind === "video"; })[0];
+      if (!sender) { stream.getTracks().forEach(function (t) { t.stop(); }); showModal("Screen share", "<p>No video track to replace — start a video call first.</p>", "OK"); return; }
+      cameraVideoTrack = sender.track;
+      sender.replaceTrack(track).then(function () {
+        screenStream = stream;
+        var lv = $("call-local-video");
+        if (lv) { lv.srcObject = stream; lv.classList.remove("hidden"); }
+        var b = $("call-share"); if (b) b.textContent = "⏹ Stop sharing";
+        track.onended = function () { stopScreenShare(false); };
+      });
+    }).catch(function () { /* user cancelled the screen picker */ });
+  }
+  function stopScreenShare(silent) {
+    if (screenStream) { screenStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); screenStream = null; }
+    if (pc && cameraVideoTrack) {
+      var sender = pc.getSenders().filter(function (x) { return x.track && x.track.kind === "video"; })[0];
+      if (sender) { try { sender.replaceTrack(cameraVideoTrack); } catch (e) {} }
+      cameraVideoTrack = null;
+    }
+    var lv = $("call-local-video");
+    if (lv && localStream) lv.srcObject = localStream;
+    var b = $("call-share"); if (b) b.innerHTML = svgIcon("monitor") + " Share screen";
+  }
   function endCall(missed) {
+    stopRingtone();
     if (callTimer) clearInterval(callTimer); callTimer = null;
     if (signalTimer) clearInterval(signalTimer); signalTimer = null;
+    if (screenStream) stopScreenShare(true);
+    setCallShareVisible(false);
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
     if (localStream) { localStream.getTracks().forEach(function (t) { t.stop(); }); localStream = null; }
     if (remoteStream) { remoteStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); remoteStream = null; }
@@ -1352,21 +2197,83 @@
   }
 
   // ---------- updates: status (24h, caption-only) + channels ----------
+  // ---------- Status / Updates: vertical list, green rings, view more ----------
+  var statusItems = [], statusShowAll = false;
   function renderUpdates() {
     api("/api/chat-v2/status").then(function (j) {
-      var list = $("status-list"); list.innerHTML = "";
       var items = Array.isArray(j) ? j : (j && j.status) || [];
       var now = Date.now();
-      items.filter(function (s) { return now - new Date(s.createdAt || s.at).getTime() < 86400000; }).forEach(function (s) {
-        var d = document.createElement("div"); d.className = "status-item";
-        d.innerHTML = '<div class="avatar">' + esc(initials(s.name || s.username)) + '</div><div class="status-meta"><strong>' + esc(s.name || s.username || "?") + '</strong><span>' + esc(fmtTime(s.createdAt || s.at)) + "</span></div>";
-        d.addEventListener("click", function () { showModal((s.name || "Status") + " — status", "<p>" + esc(s.caption || s.text || "") + "</p>", "Close"); });
-        list.appendChild(d);
-      });
+      statusItems = items.filter(function (s) { return now - new Date(s.createdAt || s.at || s.expiresAt).getTime() < 86400000; });
+      renderStatusList();
     });
     var isAdmin = (me && me.isMainAdmin) || (me && me.email && me.email.toLowerCase() === ADMIN_EMAIL);
     $("channel-admin-box").classList.toggle("hidden", !isAdmin);
     renderChannels(false);
+  }
+  function renderStatusList() {
+    var list = $("status-list"); if (!list) return;
+    list.innerHTML = "";
+    var shown = statusShowAll ? statusItems : statusItems.slice(0, 5);
+    shown.forEach(function (s) {
+      var d = document.createElement("div"); d.className = "status-item";
+      var name = s.name || s.username || "?";
+      var when = s.createdAt || s.at;
+      d.innerHTML = '<div class="avatar status-ring">' + (s.dpUrl ? '<img src="' + esc(s.dpUrl) + '" alt="" />' : esc(initials(name))) + '</div>' +
+        '<div class="status-meta"><strong>' + esc(name) + "</strong><span>" + esc(fmtTime(when)) + "</span></div>";
+      d.addEventListener("click", function () { openStatusViewer(s); });
+      list.appendChild(d);
+    });
+    var vm = $("status-view-more");
+    if (vm) {
+      vm.classList.toggle("hidden", statusItems.length <= 5);
+      vm.textContent = statusShowAll ? "Show less" : "View more (" + (statusItems.length - 5) + " more)";
+    }
+    var empty = $("status-empty");
+    if (empty) empty.classList.toggle("hidden", statusItems.length > 0);
+  }
+  function openStatusViewer(s) {
+    var body = $("status-viewer-body"); body.innerHTML = "";
+    if (s.mediaUrl) {
+      if (/\.(mp4|webm|mov)$/i.test(s.mediaUrl)) {
+        var v = document.createElement("video");
+        v.src = s.mediaUrl; v.controls = true; v.autoplay = true; v.playsInline = true;
+        body.appendChild(v);
+      } else {
+        var im = document.createElement("img");
+        im.src = s.mediaUrl; im.alt = "";
+        body.appendChild(im);
+      }
+    }
+    if (s.caption) { var p = document.createElement("p"); p.className = "status-viewer-cap"; p.textContent = s.caption; body.appendChild(p); }
+    $("status-viewer-name").textContent = s.name || s.username || "?";
+    $("status-viewer-time").textContent = fmtTime(s.createdAt || s.at);
+    $("status-viewer").classList.remove("hidden");
+    pushOverlayState();
+  }
+  function closeStatusViewer() {
+    if ($("status-viewer").classList.contains("hidden")) return;
+    var v = $("status-viewer-body").querySelector("video");
+    if (v) { try { v.pause(); } catch (e) {} }
+    $("status-viewer").classList.add("hidden");
+    $("status-viewer-body").innerHTML = "";
+    consumeOverlayState();
+  }
+  // Post a status (photo / video / text) — 24h expiry is server-side.
+  function postStatus() {
+    var file = $("status-file").files && $("status-file").files[0];
+    var caption = $("status-caption").value.trim();
+    var note = $("status-note");
+    var done = function (mediaUrl) {
+      if (!mediaUrl && !caption) { note.textContent = "Add a photo/video or write some text."; return; }
+      apiPost("/api/chat-v2/status", { caption: caption || undefined, mediaUrl: mediaUrl || undefined }).then(function (res) {
+        if (!res) { note.textContent = "Could not post — the server did not answer."; return; }
+        hideSheets();
+        $("status-caption").value = ""; $("status-file").value = "";
+        renderUpdates();
+      });
+    };
+    if (file) { note.textContent = "Uploading…"; apiUpload(file).then(function (up) { done(up ? up.url : null); }); }
+    else done(null);
   }
   function renderChannels(showAll) {
     api("/api/chat-v2/channels").then(function (j) {
@@ -1413,6 +2320,7 @@
     });
   }
   function insertEmoji(e) {
+    if (window.__reactMode) { window.__reactMode = false; hideSheets(); selReact(e); return; }
     var inp = $("composer-input"); inp.value += e; inp.focus();
     updateComposerToggle();
     if (!$("emoji-sheet").classList.contains("hidden")) hideSheets();
@@ -1524,7 +2432,8 @@
     var useSd = ($("preview-quality").value !== "hd" || !$("preview-hd").checked);
     var caption = $("media-caption").value.trim();
     var file = pm.file, kind = pm.kind;
-    var viewOnce = $("preview-view-once").checked;
+    var viewOnce = $("preview-view-once").checked || nextViewOnce;
+    nextViewOnce = false; $("send-vo-badge").classList.add("hidden");
     // SD + downscaled image ready: send the REAL smaller blob.
     var fileToSend = (useSd && pm.sdBlob)
       ? new File([pm.sdBlob], file.name.replace(/\.[^.]*$/, "") + "-sd.jpg", { type: "image/jpeg" })
@@ -1543,13 +2452,16 @@
       $("media-send-btn").disabled = false;
       var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
       if (!up) { showModal("Send media", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
+      var rt2 = replyTarget ? replyTarget.id : null;
+      clearReply();
       sendMessage(c, {
         body: caption || file.name,
         mediaType: kind,
         mediaUrl: up.url,
         mediaSize: up.size || fileToSend.size,
         viewOnce: viewOnce,
-        durationSec: trim || undefined
+        durationSec: trim || undefined,
+        replyTo: rt2 || undefined
       });
     });
   }
@@ -1570,7 +2482,7 @@
   // all — the user could not see that anything was recording. Now the
   // composer shows a red recording bar with elapsed seconds (0:00, 0:01…),
   // Stop & send, and Cancel. Upload shows its % in the same bar.
-  var voiceTimer = null, voiceStream = null, voiceCancelled = false;
+  var voiceTimer = null, voiceStream = null, voiceCancelled = false, voiceLocked = false;
   function fmtRecSecs(ms) { var s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + pad(s % 60); }
   function showVoiceBar() { $("voice-rec-bar").classList.remove("hidden"); $("voice-rec-status").textContent = ""; }
   function hideVoiceBar() { $("voice-rec-bar").classList.add("hidden"); if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null; }
@@ -1610,7 +2522,9 @@
         }).then(function (up) {
           hideVoiceBar();
           if (!up) { showModal("Voice message", "<p>Upload failed — " + esc(apiUploadLastError || "the voice message was not sent.") + "</p>", "OK"); return; }
-          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs });
+          var rt3 = replyTarget ? replyTarget.id : null;
+          clearReply();
+          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs, replyTo: rt3 || undefined });
         });
       };
       mediaRecorder.start();
@@ -1725,6 +2639,146 @@
     });
   }
 
+
+  // ---------- contact / group profile ----------
+  function profileMediaItems() {
+    return (state.threadMessages || []).filter(function (m) { return m.mediaUrl || firstUrl(m.body || ""); });
+  }
+  function renderProfileMedia() {
+    var grid = $("profile-media-grid"); if (!grid) return;
+    var items = profileMediaItems();
+    $("profile-media-count").textContent = String(items.length);
+    grid.innerHTML = "";
+    items.slice(0, 12).forEach(function (m) {
+      var cell = document.createElement("div");
+      cell.className = "pm-cell";
+      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || ""); }); }
+      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || ""); }); }
+      else { cell.innerHTML = svgIcon("link"); cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
+      grid.appendChild(cell);
+    });
+    var bytes = (state.threadMessages || []).reduce(function (a, m) { return a + (Number(m.mediaSize) || 0); }, 0);
+    $("profile-storage").textContent = fmtMB(bytes) + " used in this chat";
+  }
+  function renderProfileMembers(c) {
+    var list = $("profile-members-list"); if (!list) return;
+    list.innerHTML = "";
+    var members = c.members || [];
+    $("gp-members-count").textContent = members.length + " members";
+    var add = document.createElement("div"); add.className = "member-row";
+    add.innerHTML = '<div class="avatar" style="background:var(--wa-green);color:#fff">' + svgIcon("plus") + '</div><strong>Add members</strong>';
+    add.addEventListener("click", function () { showSheet($("add-members-sheet")); });
+    list.appendChild(add);
+    members.forEach(function (m) {
+      var row = document.createElement("div"); row.className = "member-row";
+      var isMe = me && String(m.id) === String(me.id);
+      var name = isMe ? "You" : (m.name || m.username || "?");
+      row.innerHTML = '<div class="avatar">' + (m.dpUrl ? '<img src="' + esc(m.dpUrl) + '" alt="" />' : esc(initials(name))) + '</div><div><strong>' + esc(name) + '</strong>' + (isMe ? '<br /><span class="hint" style="color:var(--wa-green)">Add member tag</span>' : "") + "</div>" + (m.role === "admin" ? '<span class="admin-badge">Group Admin</span>' : "");
+      row.addEventListener("click", function () { if (!isMe && m.username) startChatWith({ username: m.username }); });
+      list.appendChild(row);
+    });
+  }
+  function setProfileTab(tab) {
+    document.querySelectorAll("#profile-tabs [data-ptab]").forEach(function (b) { b.classList.toggle("active", b.dataset.ptab === tab); });
+    $("gp-members").classList.toggle("hidden", tab !== "members");
+    $("profile-media-section").classList.toggle("hidden", tab !== "media");
+    $("profile-storage-section").classList.toggle("hidden", tab !== "media");
+    $("gp-settings").classList.toggle("hidden", tab !== "settings");
+  }
+  function openProfile() {
+    var c = state.openConv; if (!c) return;
+    clearSelection();
+    var grp = isGroupConv(c);
+    var dp = c.dpUrl || (peerOf(c) && peerOf(c).dpUrl);
+    var avHtml = dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(displayName(c)));
+    $("profile-avatar").innerHTML = avHtml;
+    $("profile-avatar-sm").innerHTML = avHtml;
+    $("profile-name").textContent = displayName(c);
+    $("profile-name-sm").textContent = displayName(c);
+    if (grp) {
+      var count = (c.members && c.members.length) || 0;
+      $("profile-sub").textContent = "Group · " + count + " members";
+      var p = peerOf(c);
+      $("profile-lastseen").textContent = "";
+      $("profile-desc").textContent = c.bio || "";
+      $("profile-desc-wrap").classList.toggle("hidden", !c.bio);
+      $("profile-desc-more").classList.add("hidden");
+      renderProfileMembers(c);
+      $("gp-created-by").textContent = c.createdAt ? "Created " + fmtDateTime(c.createdAt) : "";
+      // Group tabs: Members / Media / Settings.
+      $("profile-tabs").classList.remove("hidden");
+      $("profile-dm-actions").classList.add("hidden");
+      $("profile-group-actions").classList.remove("hidden");
+      $("profile-groups-section").classList.add("hidden");
+      $("profile-actions-section").classList.add("hidden");
+      $("profile-settings-section").classList.add("hidden");
+      setProfileTab("members");
+    } else {
+      var peer = peerOf(c);
+      $("profile-sub").textContent = (peer && peer.username ? "@" + peer.username : "") + (peer && peer.email ? " · " + peer.email : "");
+      var pr = peer && state.presence[String(peer.id)];
+      $("profile-lastseen").textContent = pr ? (pr.isOnline ? "online" : fmtLastSeen(pr.lastSeen)) : (peer ? fmtLastSeen(peer.lastSeen) : "");
+      $("profile-desc-wrap").classList.add("hidden");
+      $("profile-tabs").classList.add("hidden");
+      $("profile-dm-actions").classList.remove("hidden");
+      $("profile-group-actions").classList.add("hidden");
+      $("profile-media-section").classList.remove("hidden");
+      $("profile-storage-section").classList.remove("hidden");
+      $("profile-settings-section").classList.remove("hidden");
+      $("profile-groups-section").classList.remove("hidden");
+      $("profile-actions-section").classList.remove("hidden");
+      $("gp-members").classList.add("hidden");
+      $("gp-settings").classList.add("hidden");
+      $("profile-groups-title").textContent = "No groups in common";
+      renderProfileMedia();
+    }
+    $("view-thread").classList.remove("active");
+    $("view-profile").classList.add("active");
+  }
+  function closeProfile() {
+    $("view-profile").classList.remove("active");
+    if (state.openConv) { switchView("view-thread"); } else switchTab("chats");
+  }
+  function exportChat() {
+    var c = state.openConv; if (!c) return;
+    var lines = (state.threadMessages || []).map(function (m) {
+      var who = (me && String(m.senderId) === String(me.id)) ? "You" : (m.senderName || "Someone");
+      return "[" + fmtDateTime(m.createdAt) + "] " + who + ": " + msgLabel(m);
+    });
+    var blob = new Blob([lines.join("\n")], { type: "text/plain" });
+    triggerBlobDownload(blob, "chat-" + (displayName(c) || "export").replace(/[^a-z0-9]+/gi, "-") + ".txt");
+  }
+  function createSimilarGroup() {
+    var c = state.openConv; if (!c || !isGroupConv(c)) return;
+    hideSheets();
+    openGroupSheet();
+    $("group-name").value = (c.title || "Group") + " (2)";
+    $("group-bio").value = c.bio || "";
+    $("group-users").value = (c.members || []).filter(function (m) { return !(me && String(m.id) === String(me.id)); }).map(function (m) { return m.username || ""; }).filter(Boolean).join("\n");
+    $("group-note").textContent = "Same members as " + displayName(c) + " — add or remove usernames.";
+  }
+  function searchInChat() {
+    showModal("Search in chat", '<input id="chat-search-q" type="text" placeholder="Search messages…" />', "Search", function () {
+      var q = ($("chat-search-q").value || "").trim().toLowerCase(); if (!q) return;
+      var hit = (state.threadMessages || []).filter(function (m) { return (m.body || "").toLowerCase().indexOf(q) >= 0; })[0];
+      if (!hit) { showModal("Search", "<p>No messages match.</p>", "OK"); return; }
+      closeProfile();
+      setTimeout(function () {
+        var el = document.querySelector('#thread-body .msg[data-mid="' + hit.id + '"]');
+        if (el) { el.scrollIntoView({ block: "center" }); el.style.outline = "2px solid var(--wa-teal)"; setTimeout(function () { el.style.outline = ""; }, 1500); }
+      }, 100);
+    });
+  }
+  function clearChatConfirm() {
+    var c = state.openConv; if (!c) return;
+    // No server "clear only" endpoint: DELETE removes the chat for me.
+    showModal("Clear chat?", "<p>This deletes the chat for you (the server has no clear-only option). The other side keeps their copy.</p>", "Delete", function () {
+      apiDelete("/api/chat-v2/conversations/" + encodeURIComponent(c.id)).then(function () {
+        state.openConv = null; closeProfile(); switchTab("chats"); refreshConversations();
+      });
+    });
+  }
+
   // ---------- settings ----------
   function openSettings() {
     hideSheets();
@@ -1816,15 +2870,252 @@
     } catch (e) {}
   }
 
-  // ---------- top-right three-dot menu: ONLY Link Device + Edit ----------
+  // ---------- home three-dot menu ----------
   function handleTopMenu(act) {
     hideSheets();
     if (act === "close") return;
-    if (act === "link-device") {
-      showModal("Link Device", "<p>Coming soon.</p>", "OK");
-      return;
-    }
-    if (act === "edit") { openSettings(); return; }
+    if (act === "link-device") { showModal("Linked devices", "<p>Coming soon.</p>", "OK"); return; }
+    if (act === "new-group") { openGroupSheet(); return; }
+    if (act === "new-community") { openGroupSheet(); $("group-note").textContent = "A community is a group here — create it the same way."; return; }
+    if (act === "broadcast") { openBroadcastSheet(); return; }
+    if (act === "starred") { openStarred(); return; }
+    if (act === "read-all") { readAllChats(); return; }
+    if (act === "settings") { openSettingsPage(); return; }
+  }
+  function readAllChats() {
+    state.conversations.forEach(function (c) {
+      if (convUnread(c) > 0) apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/read", {});
+      c.unreadCount = 0;
+    });
+    renderChats();
+  }
+  // ---------- Settings page ----------
+  function openSettingsPage() {
+    hideSheets();
+    document.querySelectorAll(".view").forEach(function (v) { v.classList.remove("active"); });
+    $("view-settings").classList.add("active");
+    $("tabs").classList.add("hidden");
+    setHomeChrome(true);
+    var av = $("own-avatar");
+    av.innerHTML = (me && me.dpUrl) ? '<img src="' + esc(me.dpUrl) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
+    $("own-name").textContent = (me && (me.name || me.username)) || "?";
+    $("own-about").textContent = (lsGet("about").text || "Tap to view your profile");
+    var lang = lsGet("lang").lang || "en";
+    $("lang-current").textContent = lang === "hinglish" ? "Roman Urdu (Hinglish)" : "English (device's language)";
+  }
+  function openSettingsRow(kind) {
+    if (kind === "subscriptions") { showModal("Subscriptions", "<p>Coming soon — no premium plans in Chat V2 yet.</p>", "OK"); return; }
+    if (kind === "linked") { showModal("Linked devices", "<p>Coming soon.</p>", "OK"); return; }
+    if (kind === "account") { showModal("Account", "<p>Your account is the panel login" + (me && me.email ? " (" + esc(me.email) + ")" : "") + ". Change it from the panel, not from Chat V2.</p>", "OK"); return; }
+    if (kind === "privacy") { openPrivacySheet(); return; }
+    if (kind === "lists") { openListsSheet(); return; }
+    if (kind === "chats") { openChatsSettings(); return; }
+    if (kind === "appearance") { openAppearanceSheet(); return; }
+    if (kind === "broadcasts") { openBroadcastSheet(); return; }
+    if (kind === "notifications") { openNotificationsSheet(); return; }
+    if (kind === "agents") { showModal("Agents", "<p>Coming soon — no agents are connected to this account.</p>", "OK"); return; }
+    if (kind === "storage") { openSettings(); return; }
+    if (kind === "parental") { showModal("Parental controls", "<p>Coming soon.</p>", "OK"); return; }
+    if (kind === "accessibility") { openAppearanceSheet(); return; }
+    if (kind === "language") { openLanguageSheet(); return; }
+    if (kind === "help") { showSheet($("help-sheet")); return; }
+  }
+  function openPrivacySheet() {
+    var list = $("blocked-list"); list.innerHTML = "";
+    var bl = lsGet("blocked").list || [];
+    bl.forEach(function (b) {
+      var row = document.createElement("div"); row.className = "member-row";
+      row.innerHTML = '<div class="avatar">' + esc(initials(b.name || "?")) + '</div><strong>' + esc(b.name || "?") + '</strong><button type="button" class="btn-ghost" style="margin-left:auto">Unblock</button>';
+      row.querySelector("button").addEventListener("click", function () {
+        var cur = lsGet("blocked"); cur.list = (cur.list || []).filter(function (x) { return String(x.id) !== String(b.id); }); lsSet("blocked", cur);
+        openPrivacySheet();
+        showModal("Unblock", "<p>Removed from this device's blocked list.</p>", "OK");
+      });
+      list.appendChild(row);
+    });
+    if (!bl.length) list.innerHTML = '<p class="hint">No blocked accounts.</p>';
+    showSheet($("privacy-sheet"));
+  }
+  function openListsSheet() {
+    var fav = $("lists-fav"); fav.innerHTML = "";
+    state.conversations.filter(function (c) { return c.isFavorite; }).forEach(function (c) {
+      var row = document.createElement("div"); row.className = "member-row";
+      row.innerHTML = '<div class="avatar">' + esc(initials(displayName(c))) + '</div><strong>' + esc(displayName(c)) + "</strong>";
+      row.addEventListener("click", function () { hideSheets(); openChat(c); });
+      fav.appendChild(row);
+    });
+    var grp = $("lists-groups"); grp.innerHTML = "";
+    state.conversations.filter(function (c) { return isGroupConv(c); }).forEach(function (c) {
+      var row = document.createElement("div"); row.className = "member-row";
+      row.innerHTML = '<div class="avatar group">' + esc(initials(displayName(c))) + '</div><strong>' + esc(displayName(c)) + "</strong>";
+      row.addEventListener("click", function () { hideSheets(); openChat(c); });
+      grp.appendChild(row);
+    });
+    showSheet($("lists-sheet"));
+  }
+  function openChatsSettings() {
+    $("cs-history").textContent = "Chat history lives on the server, per account. " + state.conversations.length + " chats on this account.";
+    showSheet($("chats-settings-sheet"));
+  }
+  function exportAllChats() {
+    var lines = state.conversations.map(function (c) {
+      return displayName(c) + " — " + ((c.lastMessage && c.lastMessage.body) || c.lastMessage || "") + " (" + fmtDateTime(c.updatedAt || c.createdAt) + ")";
+    });
+    triggerBlobDownload(new Blob([lines.join("\n")], { type: "text/plain" }), "a4chand-chat-history.txt");
+  }
+  function openAppearanceSheet() {
+    var a = lsGet("appearance") || {};
+    $("app-theme").value = a.theme || "light";
+    $("chat-tint").value = a.tint || "default";
+    $("font-size-range").value = String(a.fontSize || 16);
+    $("font-size-val").textContent = (a.fontSize || 16) + "px";
+    showSheet($("appearance-sheet"));
+  }
+  function applyAppearance() {
+    var a = lsGet("appearance") || {};
+    document.body.classList.toggle("dark", a.theme === "dark");
+    var tb = $("thread-body");
+    if (tb) { tb.classList.remove("tint-green", "tint-blue", "tint-purple"); if (a.tint && a.tint !== "default") tb.classList.add("tint-" + a.tint); }
+    document.body.style.setProperty("--msg-size", (a.fontSize || 16) + "px");
+  }
+  function saveAppearance() {
+    var a = { theme: $("app-theme").value, tint: $("chat-tint").value, fontSize: Number($("font-size-range").value || 16) };
+    lsSet("appearance", a);
+    $("font-size-val").textContent = a.fontSize + "px";
+    applyAppearance();
+  }
+  function openNotificationsSheet() {
+    var t = lsGet("tones") || {};
+    $("tone-msg").value = t.msg || "Default";
+    $("tone-group").value = t.group || "Default";
+    $("tone-call").value = t.call || "Default";
+    var ns = lsGet("notifSounds");
+    var snd = $("tone-sounds"); if (snd) snd.checked = ns.enabled !== false;
+    var vib = $("tone-vibrate"); if (vib) vib.checked = ns.vibrate !== false;
+    showSheet($("notifications-sheet"));
+  }
+  function saveTones() {
+    lsSet("tones", { msg: $("tone-msg").value, group: $("tone-group").value, call: $("tone-call").value });
+    var ns = lsGet("notifSounds");
+    var snd = $("tone-sounds"), vib = $("tone-vibrate");
+    lsSet("notifSounds", {
+      enabled: snd ? snd.checked : (ns.enabled !== false),
+      vibrate: vib ? vib.checked : (ns.vibrate !== false),
+      toneMsg: $("tone-msg").value, toneGroup: $("tone-group").value, toneCall: $("tone-call").value
+    });
+  }
+  function openLanguageSheet() {
+    var lang = lsGet("lang").lang || "en";
+    $("lang-note").textContent = lang === "hinglish" ? "Roman Urdu (Hinglish) is active." : "English (device's language) is active.";
+    showSheet($("language-sheet"));
+  }
+  function setLang(lang) {
+    lsSet("lang", { lang: lang });
+    $("lang-note").textContent = lang === "hinglish" ? "Roman Urdu (Hinglish) is active." : "English (device's language) is active.";
+    var cur = $("lang-current"); if (cur) cur.textContent = lang === "hinglish" ? "Roman Urdu (Hinglish)" : "English (device's language)";
+  }
+  // ---------- Starred ----------
+  function openStarred() {
+    var st = lsGet("starred");
+    var list = $("starred-list"); list.innerHTML = "";
+    var convIds = Object.keys(st).filter(function (id) { return (st[id] || []).length; });
+    $("starred-empty").classList.toggle("hidden", convIds.length > 0);
+    convIds.forEach(function (cid) {
+      var conv = state.conversations.filter(function (c) { return String(c.id) === String(cid); })[0];
+      api("/api/chat-v2/conversations/" + encodeURIComponent(cid) + "/messages").then(function (j) {
+        var msgs = Array.isArray(j) ? j : (j && j.messages) || [];
+        (st[cid] || []).forEach(function (mid) {
+          var m = msgs.filter(function (x) { return String(x.id) === String(mid); })[0];
+          if (!m) return;
+          var row = document.createElement("div"); row.className = "starred-row";
+          row.innerHTML = '<div class="s-meta">' + esc(conv ? displayName(conv) : "") + " · " + esc(fmtDateTime(m.createdAt)) + '</div><div class="s-body">' + esc(msgLabel(m)) + "</div>";
+          row.addEventListener("click", function () {
+            hideSheets();
+            if (!conv) return;
+            openChat(conv);
+            setTimeout(function () { var el = document.querySelector('#thread-body .msg[data-mid="' + m.id + '"]'); if (el) el.scrollIntoView({ block: "center" }); }, 500);
+          });
+          list.appendChild(row);
+        });
+      });
+    });
+    showSheet($("starred-sheet"));
+  }
+  // ---------- Broadcast lists ----------
+  function getBroadcasts() { var o = lsGet("broadcasts"); return Array.isArray(o.lists) ? o.lists : []; }
+  function openBroadcastSheet() {
+    var list = $("broadcast-list"); list.innerHTML = "";
+    getBroadcasts().forEach(function (b, i) {
+      var row = document.createElement("div"); row.className = "member-row";
+      row.innerHTML = '<div class="avatar">' + svgIcon("megaphone") + '</div><div><strong>' + esc(b.name) + "</strong><br /><span class='hint'>" + esc((b.usernames || []).join(", ")) + "</span></div>";
+      row.addEventListener("click", function () { document.querySelectorAll("#broadcast-list .member-row").forEach(function (r) { r.style.background = ""; }); row.style.background = "#e7ffdb"; row.dataset.bcIdx = String(i); });
+      list.appendChild(row);
+    });
+    if (!getBroadcasts().length) list.innerHTML = '<p class="hint">No broadcast lists yet.</p>';
+    showSheet($("broadcast-sheet"));
+  }
+  function createBroadcast() {
+    var name = $("bc-name").value.trim();
+    var users = $("bc-users").value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!name || !users.length) { $("bc-note").textContent = "Give the list a name and at least one username."; return; }
+    var lists = getBroadcasts(); lists.push({ name: name, usernames: users }); lsSet("broadcasts", { lists: lists });
+    $("bc-name").value = ""; $("bc-users").value = "";
+    $("bc-note").textContent = "List saved.";
+    openBroadcastSheet();
+  }
+  function sendBroadcast() {
+    var text = $("bc-text").value.trim(); if (!text) return;
+    var sel = document.querySelector("#broadcast-list .member-row[data-bc-idx]");
+    var lists = getBroadcasts();
+    var b = sel ? lists[Number(sel.dataset.bcIdx)] : lists[lists.length - 1];
+    if (!b) { $("bc-note").textContent = "Create a list first."; return; }
+    $("bc-note").textContent = "Sending to " + b.usernames.length + " people…";
+    var done = 0;
+    b.usernames.forEach(function (u) {
+      apiPost("/api/chat-v2/conversations", { username: u }).then(function (conv) {
+        if (conv) return sendMessage(conv, { body: text });
+      }).then(function () {
+        done++;
+        if (done >= b.usernames.length) { $("bc-text").value = ""; $("bc-note").textContent = "Broadcast sent to " + b.usernames.length + " people."; refreshConversations(); }
+      });
+    });
+  }
+  // ---------- Own profile ----------
+  function renderOwnProfile() {
+    var av = $("ownp-avatar");
+    av.innerHTML = (me && me.dpUrl) ? '<img src="' + esc(me.dpUrl) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
+    $("ownp-name").textContent = (me && me.name) || "—";
+    $("ownp-about").textContent = lsGet("about").text || "Set About";
+    $("ownp-username").textContent = (me && me.username) ? "@" + me.username : "Reserve username";
+    $("ownp-phone").textContent = (me && me.email) || "—";
+    var links = lsGet("links").items || [];
+    $("ownp-links").textContent = links.length ? links.join(", ") : "Add links";
+    $("ownp-note").textContent = "";
+  }
+  function openOwnProfile() {
+    hideSheets();
+    document.querySelectorAll(".view").forEach(function (v) { v.classList.remove("active"); });
+    $("view-own-profile").classList.add("active");
+    $("tabs").classList.add("hidden");
+    setHomeChrome(true);
+    renderOwnProfile();
+  }
+  function saveProfileFields(data, noteEl, cb) {
+    apiRaw("/api/chat-v2/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }).then(function (r) {
+      var j = (r.status >= 200 && r.status < 300) ? r.data : null;
+      if (j) {
+        me = Object.assign({}, me, j);
+        renderMyAvatar(); renderOwnProfile();
+        if (noteEl) noteEl.textContent = "Saved — shows on your panel dashboard and in chats.";
+        if (cb) cb(true);
+      } else if (r.status === 409) {
+        if (noteEl) noteEl.textContent = "That username is already taken — pick a different one.";
+        if (cb) cb(false);
+      } else {
+        if (noteEl) noteEl.textContent = "Could not save — the server did not answer. Nothing was changed.";
+        if (cb) cb(false);
+      }
+    });
   }
 
   // ---------- service worker: SYSTEM notifications when backgrounded/closed-tab ----------
@@ -1848,6 +3139,7 @@
   // ---------- init ----------
   function boot() {
     buildPanelMenu(); buildEmoji();
+    applyAppearance();
     // Tabs
     document.querySelectorAll(".tab").forEach(function (t) { t.addEventListener("click", function () { switchTab(t.dataset.tab); }); });
     // Filters
@@ -1859,6 +3151,8 @@
     });
     $("fav-add-btn").addEventListener("click", openFavPicker);
     $("group-create-btn").addEventListener("click", openGroupSheet);
+    // AUDIT FIX (2026-12-02): the + filter chip had no binding at all (dead button).
+    var fag = $("filter-add-group"); if (fag) fag.addEventListener("click", openGroupSheet);
     // Hamburger drawer (top-left, green) — tap outside or hamburger again closes.
     $("btn-hamburger").addEventListener("click", toggleDrawer);
     $("drawer-close").addEventListener("click", closeDrawer);
@@ -1872,15 +3166,73 @@
     var menuTop = $("btn-menu-top");
     if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); showSheet($("top-menu")); });
     document.querySelectorAll("#top-menu [data-top-act]").forEach(function (b) { b.addEventListener("click", function () { handleTopMenu(b.dataset.topAct); }); });
-    $("my-avatar").addEventListener("click", openSettings);
+    $("my-avatar").addEventListener("click", openSettingsPage);
     // Contact search (username OR email)
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
     $("thread-back").addEventListener("click", function () { publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
-    $("thread-peer").addEventListener("click", openRenameSheet);
-    $("thread-avatar").addEventListener("click", openRenameSheet);
-    $("btn-send").addEventListener("click", sendText);
+    $("thread-peer").addEventListener("click", openProfile);
+    $("thread-avatar").addEventListener("click", openProfile);
+    // Send button: tap = send; long-press (550ms) = Schedule / View once.
+    (function () {
+      var sb = $("btn-send"), sendTimer = null, sendLong = false;
+      sb.addEventListener("pointerdown", function () {
+        sendLong = false;
+        sendTimer = setTimeout(function () { sendLong = true; showSheet($("send-menu")); }, 550);
+      });
+      // BUG 3 FIX (2026-12-02): the latch was NEVER reset — after any
+      // long-press (or a slow tap past 550ms), every later tap was silently
+      // dropped. Reset it right after the click event fires (setTimeout 0
+      // runs after click, so the long-press click stays suppressed while
+      // later taps work again).
+      ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev) { sb.addEventListener(ev, function () { clearTimeout(sendTimer); setTimeout(function () { sendLong = false; }, 0); }); });
+      sb.addEventListener("click", function () { if (!sendLong) sendText(); });
+    })();
+    document.querySelectorAll("#send-menu [data-send-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var act = b.dataset.sendAct;
+        hideSheets();
+        // The long-press that opened this menu set the send latch; picking
+        // an option ends the gesture — release the latch so the next tap
+        // on Send works even on click-only delivery paths.
+        try { $("btn-send").dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); } catch (e) {}
+        if (act === "schedule") {
+          $("schedule-text-preview").textContent = "“" + ($("composer-input").value.trim() || "(empty message)") + "”";
+          showSheet($("schedule-sheet"));
+        } else if (act === "view-once") {
+          nextViewOnce = true;
+          $("send-vo-badge").classList.remove("hidden");
+        }
+      });
+    });
+    $("schedule-confirm").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      var body = $("composer-input").value.trim(); if (!body) { showModal("Schedule message", "<p>Type the message first.</p>", "OK"); return; }
+      var at = new Date($("schedule-datetime").value).getTime();
+      if (!at || at <= Date.now()) { showModal("Schedule message", "<p>Pick a future date and time.</p>", "OK"); return; }
+      scheduleSend({ convId: c.id, body: body, replyTo: replyTarget ? replyTarget.id : null, at: at });
+      $("composer-input").value = ""; updateComposerToggle(); clearReply(); hideSheets();
+    });
+    // Mic button: tap = record with the bar (Stop & send / Cancel);
+    // HOLD (350ms) = record while held, release sends; slide left = cancel.
+    (function () {
+      var bv = $("btn-voice"), holdTimer = null, holdFired = false, startX = 0;
+      bv.addEventListener("pointerdown", function (ev) {
+        startX = (ev.clientX || 0); holdFired = false;
+        holdTimer = setTimeout(function () { holdFired = true; if (!mediaRecorder || mediaRecorder.state !== "recording") toggleVoice(); }, 350);
+      });
+      bv.addEventListener("pointermove", function (ev) {
+        if (mediaRecorder && mediaRecorder.state === "recording" && (startX - (ev.clientX || 0)) > 70) finishVoice(true);
+      });
+      bv.addEventListener("pointerup", function () {
+        clearTimeout(holdTimer);
+        if (holdFired) { if (mediaRecorder && mediaRecorder.state === "recording" && !voiceLocked) finishVoice(false); }
+        else toggleVoice();
+      });
+      bv.addEventListener("pointercancel", function () { clearTimeout(holdTimer); });
+    })();
+    $("voice-rec-lock").addEventListener("click", function () { voiceLocked = true; $("voice-rec-status").textContent = "Locked — tap Stop & send when done."; });
     $("composer-input").addEventListener("keydown", function (e) { if (e.key === "Enter") sendText(); });
     $("composer-input").addEventListener("input", function () {
       updateComposerToggle();
@@ -1898,8 +3250,8 @@
       if (s) s.addEventListener("click", function () { try { if (window.A4PanelBridge && window.A4PanelBridge.openAppSettings) window.A4PanelBridge.openAppSettings(); } catch (e) {} });
       if (c) c.addEventListener("click", function () { hideSheets(); });
     })();
-    $("voice-rec-stop").addEventListener("click", function () { finishVoice(false); });
-    $("voice-rec-cancel").addEventListener("click", function () { finishVoice(true); });
+    $("voice-rec-stop").addEventListener("click", function () { voiceLocked = false; finishVoice(false); });
+    $("voice-rec-cancel").addEventListener("click", function () { voiceLocked = false; finishVoice(true); });
     $("media-send-btn").addEventListener("click", sendPendingMedia);
     document.querySelectorAll("#attach-sheet [data-attach]").forEach(function (b) { b.addEventListener("click", function () { handleAttach(b.dataset.attach); }); });
     document.querySelectorAll("#msg-menu [data-msg-act]").forEach(function (b) { b.addEventListener("click", function () { handleMsgAction(b.dataset.msgAct); }); });
@@ -1921,16 +3273,273 @@
       }
       endCall(true);
     });
+    // Selection mode bar + reaction bar
+    $("sel-back").addEventListener("click", clearSelection);
+    $("sel-reply").addEventListener("click", function () { var m = selFirst(); clearSelection(); if (m) setReply(m); });
+    $("sel-star").addEventListener("click", selStar);
+    $("sel-info").addEventListener("click", selInfo);
+    $("sel-delete").addEventListener("click", selDelete);
+    $("sel-forward").addEventListener("click", selForward);
+    $("sel-menu").addEventListener("click", function () {
+      var m = selFirst(); if (!m) return;
+      msgMenuTarget = { conv: state.openConv, msg: m, mine: me && String(m.senderId) === String(me.id) };
+      showSheet($("msg-menu"));
+    });
+    document.querySelectorAll("#react-bar [data-react]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        if (b.dataset.react === "+") {
+          // More emoji: pick from the emoji sheet in reaction mode.
+          window.__reactMode = true;
+          showSheet($("emoji-sheet"));
+          return;
+        }
+        selReact(b.dataset.react);
+      });
+    });
+    document.querySelectorAll("#delete-sheet [data-del-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        hideSheets();
+        var act = b.dataset.delAct;
+        if (act === "cancel") return;
+        var c = state.openConv; if (!c) return;
+        var msgs = selMessages();
+        var mode = act === "everyone" ? "for-everyone" : "for-me";
+        (function next(i) {
+          if (i >= msgs.length) { clearSelection(); fetchThread(c); return; }
+          apiPost("/api/chat-v2/messages/" + encodeURIComponent(msgs[i].id) + "/delete", { mode: mode }).then(function () { next(i + 1); });
+        })(0);
+      });
+    });
+    // Reply preview cancel
+    $("reply-preview-cancel").addEventListener("click", clearReply);
+    // Media viewer / link viewer
+    $("media-viewer-close").addEventListener("click", closeMediaViewer);
+    $("media-viewer-download").addEventListener("click", function () {
+      if (!viewerState.src) return;
+      downloadWithProgress(viewerState.src, function () {}).then(function (blob) { if (blob) triggerBlobDownload(blob, viewerState.name || "media"); });
+    });
+    $("link-viewer-close").addEventListener("click", closeLinkViewer);
+    $("link-viewer-chrome").addEventListener("click", function () { openInChrome($("link-viewer-url").textContent); });
+    // Status viewer
+    $("status-viewer-back").addEventListener("click", closeStatusViewer);
+    // Status: Add status opens the post sheet (photo/video/text)
+    $("my-status").addEventListener("click", function () { showSheet($("status-sheet")); });
+    $("status-file-btn").addEventListener("click", function () { $("status-file").click(); });
+    $("status-file").addEventListener("change", function () {
+      var f = $("status-file").files && $("status-file").files[0];
+      var pv = $("status-preview"); pv.innerHTML = "";
+      if (!f) return;
+      var url = URL.createObjectURL(f);
+      if (f.type.indexOf("video") === 0) { var v = document.createElement("video"); v.src = url; v.controls = true; pv.appendChild(v); }
+      else { var im = document.createElement("img"); im.src = url; pv.appendChild(im); }
+    });
+    $("status-post-btn").addEventListener("click", postStatus);
+    $("status-view-more").addEventListener("click", function () { statusShowAll = !statusShowAll; renderStatusList(); });
+    // Calls shortcuts + keypad
+    $("call-sc-call").addEventListener("click", function () { switchTab("chats"); setTimeout(function () { $("contact-search-input").focus(); }, 50); });
+    $("call-sc-schedule").addEventListener("click", function () { showModal("Schedule call", "<p>Scheduling a call is not supported by the server yet — Coming soon.</p>", "OK"); });
+    $("call-sc-keypad").addEventListener("click", function () { showSheet($("keypad-sheet")); });
+    document.querySelectorAll("#keypad-grid [data-key]").forEach(function (b) {
+      b.addEventListener("click", function () { $("keypad-display").textContent += b.dataset.key; });
+    });
+    $("keypad-clear").addEventListener("click", function () { $("keypad-display").textContent = ""; });
+    $("keypad-search").addEventListener("click", function () {
+      var q = $("keypad-display").textContent.trim(); hideSheets();
+      if (!q) return;
+      switchTab("chats");
+      $("contact-search-input").value = q;
+      searchUser();
+    });
+    // Thread three-dot menu
+    $("thread-menu").addEventListener("click", function () { showSheet($("thread-menu-sheet")); });
+    document.querySelectorAll("#thread-menu-sheet [data-thread-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var act = b.dataset.threadAct;
+        hideSheets();
+        if (act === "profile") openProfile();
+        else if (act === "search") searchInChat();
+        else if (act === "clear") clearChatConfirm();
+        else if (act === "block") {
+          var c = state.openConv; if (!c) return;
+          var pid = convPeerId(c);
+          if (!pid) { showModal("Block", "<p>Only a DM peer can be blocked.</p>", "OK"); return; }
+          apiPost("/api/chat-v2/block", { userId: pid }).then(function () {
+            var bl = lsGet("blocked"); bl.list = bl.list || [];
+            if (!bl.list.some(function (x) { return String(x.id) === String(pid); })) bl.list.push({ id: pid, name: displayName(c) });
+            lsSet("blocked", bl);
+            state.openConv = null; switchTab("chats"); refreshConversations();
+          });
+        }
+      });
+    });
+    // FAB: new chat
+    $("fab-new-chat").addEventListener("click", function () { switchTab("chats"); setTimeout(function () { $("contact-search-input").focus(); }, 50); });
+    // Profile page
+    $("profile-back").addEventListener("click", closeProfile);
+    $("profile-menu").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      if (isGroupConv(c)) showSheet($("group-menu-sheet"));
+      else openRenameSheet();
+    });
+    $("profile-voice").addEventListener("click", function () { if (state.openConv) startCall(state.openConv, "audio"); });
+    $("profile-video").addEventListener("click", function () { if (state.openConv) startCall(state.openConv, "video"); });
+    $("profile-search").addEventListener("click", searchInChat);
+    $("profile-edit-name").addEventListener("click", openRenameSheet);
+    $("profile-create-group").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      var pid = peerOf(c);
+      openGroupSheet();
+      if (pid && pid.username) $("group-users").value = pid.username;
+    });
+    $("profile-add-groups").addEventListener("click", function () { showModal("Add to groups", "<p>The server has no add-to-group endpoint — create a new group with this person from the group sheet instead.</p>", "OK"); });
+    $("profile-remove-fav").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/favorite", { favorite: false }).then(function () { refreshConversations(); });
+    });
+    $("profile-add-list").addEventListener("click", openListsSheet);
+    $("profile-clear-chat").addEventListener("click", clearChatConfirm);
+    [["profile-notif-toggle", "notif"], ["profile-mediavis-toggle", "mediavis"], ["profile-chatlock-toggle", "chatlock"]].forEach(function (pair) {
+      var el = $(pair[0]); if (!el) return;
+      el.addEventListener("click", function () {
+        el.classList.toggle("on");
+        var prefs = lsGet("convprefs"); prefs[state.openConv ? state.openConv.id : ""] = prefs[state.openConv ? state.openConv.id : ""] || {};
+        prefs[state.openConv ? state.openConv.id : ""][pair[1]] = el.classList.contains("on");
+        lsSet("convprefs", prefs);
+      });
+    });
+    $("profile-disappear-row").addEventListener("click", function () {
+      var el = $("profile-disappear");
+      el.textContent = el.textContent === "Off" ? "24 hours" : el.textContent === "24 hours" ? "7 days" : "Off";
+    });
+    // Group profile: tabs + actions
+    document.querySelectorAll("#profile-tabs [data-ptab]").forEach(function (b) {
+      b.addEventListener("click", function () { setProfileTab(b.dataset.ptab); });
+    });
+    $("profile-desc-more").addEventListener("click", function () { $("profile-desc").style.webkitLineClamp = "unset"; $("profile-desc-more").classList.add("hidden"); });
+    $("profile-g-call").addEventListener("click", function () { if (state.openConv) startCall(state.openConv, "video"); });
+    $("profile-g-status").addEventListener("click", function () { closeProfile(); switchTab("updates"); });
+    $("profile-g-share").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      copyText(displayName(c) + " — " + ((c.members && c.members.length) || 0) + " members on A4CHAND Chat V2");
+    });
+    $("profile-g-search").addEventListener("click", searchInChat);
+    $("gp-disappear-row").addEventListener("click", function () {
+      var el = $("gp-disappear");
+      el.textContent = el.textContent === "Off" ? "24 hours" : el.textContent === "24 hours" ? "7 days" : "Off";
+    });
+    $("gp-chatlock-toggle").addEventListener("click", function () { $("gp-chatlock-toggle").classList.toggle("on"); });
+    $("gp-similar").addEventListener("click", createSimilarGroup);
+    $("gp-add-fav").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/favorite", { favorite: true }).then(function () { refreshConversations(); });
+    });
+    $("gp-add-list").addEventListener("click", openListsSheet);
+    $("gp-export").addEventListener("click", exportChat);
+    $("gp-clear").addEventListener("click", clearChatConfirm);
+    $("gp-leave").addEventListener("click", function () {
+      var c = state.openConv; if (!c) return;
+      showModal("Leave group?", "<p>You will leave this group and stop getting its messages.</p>", "Leave", function () {
+        apiDelete("/api/chat-v2/conversations/" + encodeURIComponent(c.id)).then(function () {
+          state.openConv = null; closeProfile(); switchTab("chats"); refreshConversations();
+        });
+      });
+    });
+    $("gp-report").addEventListener("click", function () {
+      showModal("Report group", '<textarea id="report-text" rows="3" placeholder="What is wrong with this group?"></textarea><p class="hint">Saved on this device — send it to the main admin in Chat V2 if you want action.</p>', "Report", function () {
+        var reps = lsGet("reports"); reps.items = reps.items || [];
+        reps.items.push({ convId: state.openConv && state.openConv.id, text: $("report-text").value, at: Date.now() });
+        lsSet("reports", reps);
+      });
+    });
+    // Group three-dot menu
+    document.querySelectorAll("#group-menu-sheet [data-group-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var act = b.dataset.groupAct;
+        hideSheets();
+        if (act === "add-members") showSheet($("add-members-sheet"));
+        else if (act === "edit-name" || act === "edit-desc") openRenameSheet();
+        else if (act === "similar") createSimilarGroup();
+        else if (act === "export") exportChat();
+      });
+    });
+    $("add-member-create-new").addEventListener("click", function () {
+      var u = $("add-member-input").value.trim();
+      if (!u) { $("add-member-note").textContent = "Type the exact username first."; return; }
+      var c = state.openConv; if (!c) return;
+      hideSheets();
+      openGroupSheet();
+      $("group-name").value = c.title || "Group";
+      $("group-bio").value = c.bio || "";
+      $("group-users").value = (c.members || []).filter(function (m) { return !(me && String(m.id) === String(me.id)); }).map(function (m) { return m.username || ""; }).filter(Boolean).concat([u]).join("\n");
+      $("group-note").textContent = "New group with the same members plus @" + u + ".";
+    });
+    $("add-member-cancel").addEventListener("click", hideSheets);
+    // Settings page + own profile
+    $("settings-back").addEventListener("click", function () { switchTab("chats"); });
+    $("settings-hero").addEventListener("click", openOwnProfile);
+    document.querySelectorAll("#settings-list [data-set]").forEach(function (row) {
+      row.addEventListener("click", function () { openSettingsRow(row.dataset.set); });
+    });
+    $("ownp-back").addEventListener("click", openSettingsPage);
+    $("ownp-dp-btn").addEventListener("click", function () { $("ownp-dp-file").click(); });
+    $("ownp-dp-file").addEventListener("change", function () {
+      var f = $("ownp-dp-file").files && $("ownp-dp-file").files[0]; if (!f) return;
+      $("ownp-note").textContent = "Uploading…";
+      apiUpload(f).then(function (up) {
+        if (!up) { $("ownp-note").textContent = "Upload failed."; return; }
+        saveProfileFields({ dpUrl: up.url }, $("ownp-note"));
+      });
+    });
+    $("ownp-name-row").addEventListener("click", function () {
+      showModal("Name", '<input id="ownp-name-input" type="text" value="' + esc(me && me.name || "") + '" />', "Save", function () {
+        var v = $("ownp-name-input").value.trim(); if (v) saveProfileFields({ name: v }, $("ownp-note"));
+      });
+    });
+    $("ownp-about-row").addEventListener("click", function () {
+      showModal("About", '<input id="ownp-about-input" type="text" value="' + esc(lsGet("about").text || "") + '" placeholder="Set About" />', "Save", function () {
+        var v = $("ownp-about-input").value.trim();
+        var a = lsGet("about"); a.text = v; lsSet("about", a);
+        renderOwnProfile();
+      });
+    });
+    $("ownp-username-row").addEventListener("click", function () {
+      showModal("Username", '<input id="ownp-username-input" type="text" value="' + esc(me && me.username || "") + '" />', "Save", function () {
+        var v = $("ownp-username-input").value.trim(); if (v) saveProfileFields({ username: v }, $("ownp-note"));
+      });
+    });
+    $("ownp-links-row").addEventListener("click", function () {
+      showModal("Links", '<input id="ownp-link-input" type="text" placeholder="https://…" />', "Add", function () {
+        var v = $("ownp-link-input").value.trim(); if (!v) return;
+        var l = lsGet("links"); l.items = l.items || []; l.items.push(v); lsSet("links", l);
+        renderOwnProfile();
+      });
+    });
+    // Settings sheets
+    $("cs-export").addEventListener("click", exportAllChats);
+    $("cs-close").addEventListener("click", hideSheets);
+    $("app-theme").addEventListener("change", saveAppearance);
+    $("chat-tint").addEventListener("change", saveAppearance);
+    $("font-size-range").addEventListener("input", saveAppearance);
+    $("tone-msg").addEventListener("change", saveTones);
+    $("tone-group").addEventListener("change", saveTones);
+    $("tone-call").addEventListener("change", saveTones);
+    var ts = $("tone-sounds"); if (ts) ts.addEventListener("change", saveTones);
+    var tv = $("tone-vibrate"); if (tv) tv.addEventListener("change", saveTones);
+    $("lang-en").addEventListener("click", function () { setLang("en"); });
+    $("lang-hinglish").addEventListener("click", function () { setLang("hinglish"); });
+    $("help-close").addEventListener("click", hideSheets);
+    // Fix pack 2026-12-02: arm every sheet (X / backdrop / swipe-down / back)
+    // and swap all emoji UI icons for WhatsApp-style outline SVGs.
+    armSheets();
+    iconizeUI();
+    $("bc-create").addEventListener("click", createBroadcast);
+    $("bc-send").addEventListener("click", sendBroadcast);
+    // Call screen share
+    $("call-share").addEventListener("click", toggleScreenShare);
     // Groups / favorites / rename
     $("group-create-confirm").addEventListener("click", createGroup);
     $("rename-save").addEventListener("click", saveRename);
-    // Updates / channels
-    $("my-status").addEventListener("click", function () {
-      showModal("Post status", '<input id="status-text" type="text" placeholder="What\'s on your mind?" /><p class="hint">Disappears after 24 hours. Caption only.</p>', "Post", function () {
-        var v = $("status-text").value.trim(); if (!v) return;
-        apiPost("/api/chat-v2/status", { caption: v }).then(function () { renderUpdates(); });
-      });
-    });
+    // Updates / channels (my-status now opens the post sheet — wired above)
     $("channels-view-more").addEventListener("click", function () {
       var showingAll = $("channels-view-more").textContent === "Show less";
       renderChannels(!showingAll);
@@ -1993,6 +3602,9 @@
         setInterval(heartbeat, HEARTBEAT_MS);
         // Incoming calls ring within ~2s (not only on the 5s list poll).
         setInterval(pollIncomingCalls, CALL_POLL_MS);
+        // Scheduled messages fire while Chat V2 is open.
+        setInterval(checkScheduled, 15000);
+        checkScheduled();
         if (view === "channels") switchTab("updates");
         if (navigator.serviceWorker && navigator.serviceWorker.controller) {
           try { navigator.serviceWorker.controller.postMessage({ type: "get-pending" }); } catch (e) {}

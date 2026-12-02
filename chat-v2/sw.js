@@ -1,4 +1,4 @@
-/* WHOP X UNLIMITED $ Chat V2 — service worker.
+/* A4CHAND Chat V2 — service worker.
  * HARD notification rule: when the tab is backgrounded or closed (while the
  * browser/PWA is still alive) new messages / calls / channel posts must
  * still appear as SYSTEM notifications in the phone bar.
@@ -21,14 +21,14 @@
  * only the user can create those keys (Firebase console, google-services.json,
  * FCM_SERVICE_ACCOUNT_JSON in Railway). This worker does NOT invent them.
  */
-var SW_VERSION = "whopxcv2-sw-v2";
+var SW_VERSION = "a4cv2-sw-v2";
 var PENDING = []; // {id,title,body,tag,conversationId,url,at}
 
 function showNotif(item) {
-  var title = item.title || "WHOP X UNLIMITED $ Chat V2";
+  var title = item.title || "A4CHAND Chat V2";
   var opts = {
     body: item.body || "New message",
-    tag: item.tag || ("whopxcv2-" + String(item.id || Date.now())),
+    tag: item.tag || ("a4cv2-" + String(item.id || Date.now())),
     icon: "./icon.png",
     badge: "./icon.png",
     data: { url: item.url || "./index.html", conversationId: item.conversationId || null, id: item.id },
@@ -37,7 +37,8 @@ function showNotif(item) {
       { action: "reply", title: "Reply", type: "text", placeholder: "Reply…" }
     ],
     renotify: true,
-    silent: false
+    silent: false,
+    vibrate: [120, 60, 120]
   };
   return self.registration.showNotification(title, opts);
 }
@@ -65,9 +66,9 @@ self.addEventListener("push", function (e) {
   var data = {};
   try { data = e.data ? e.data.json() : {}; } catch (err) { data = { body: e.data ? e.data.text() : "" }; }
   var item = {
-    title: data.actorName || data.title || "WHOP X UNLIMITED $ Chat V2",
+    title: data.actorName || data.title || "A4CHAND Chat V2",
     body: data.body || data.text || "New message",
-    tag: "whopxcv2-" + String(data.id || Date.now()),
+    tag: "a4cv2-" + String(data.id || Date.now()),
     conversationId: data.conversationId || data.refId || null,
     url: "./index.html",
     id: data.id
@@ -86,9 +87,9 @@ self.addEventListener("periodicsync", function (e) {
         if (!j || !Array.isArray(j.pending)) return null;
         var jobs = j.pending.slice(0, 5).map(function (p) {
           var item = {
-            title: p.actorName || p.title || "WHOP X UNLIMITED $ Chat V2",
+            title: p.actorName || p.title || "A4CHAND Chat V2",
             body: p.body || "New message",
-            tag: "whopxcv2-" + String(p.id || p.refId),
+            tag: "a4cv2-" + String(p.id || p.refId),
             conversationId: p.refId || null,
             url: "./index.html",
             id: p.id
