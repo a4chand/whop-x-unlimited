@@ -57,6 +57,25 @@ public class RoutingTest {
         check("chat msg w/o section actions",
                 NotifyService.routeWithActions("", "chat_v2_message"), true);
 
+        // Reply-spinner fix (2026-12-02): the id ReplyReceiver cancels
+        // must be exactly the id NotifyService posted with, and unique
+        // per message so each notification's Reply targets its own intent.
+        check("notifyId deterministic",
+                NotifyService.notifyIdFor("SAIM", "hi", "42"),
+                NotifyService.notifyIdFor("SAIM", "hi", "42"));
+        check("notifyId differs per message",
+                NotifyService.notifyIdFor("SAIM", "hi", "42")
+                        != NotifyService.notifyIdFor("SAIM", "jiiii", "42"), true);
+        check("notifyId differs per chat",
+                NotifyService.notifyIdFor("SAIM", "hi", "42")
+                        != NotifyService.notifyIdFor("SAIM", "hi", "43"), true);
+        check("notifyId matches notify() id formula",
+                NotifyService.notifyIdFor("SAIM", "hi", "42"),
+                ("SAIM" + "hi" + "42").hashCode());
+        check("notifyId null chatId safe",
+                NotifyService.notifyIdFor("SAIM", "hi", null),
+                ("SAIM" + "hi").hashCode());
+
         // Sample panel inbox payload -> same routing the service applies.
         String payload = "{"
                 + "\"unreadCount\":3,"
@@ -94,6 +113,36 @@ public class RoutingTest {
                 PanelApp.CHANNEL_ADMIN);
         check("payload row 3 is read (skipped by service)",
                 notifs.getJSONObject(2).optBoolean("isRead", false), true);
+
+        // NOTIF-404 GUARD (2026-12-03, 1.14): purana /chat -> Chat V2.
+        check("normalize old /chat",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/chat"),
+                "https://whop-x-unlimited-production.up.railway.app/chat-v2/index.html");
+        check("normalize old /chat/ with trailing slash",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/chat/"),
+                "https://whop-x-unlimited-production.up.railway.app/chat-v2/index.html");
+        check("normalize old /chat with query",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/chat?x=1"),
+                "https://whop-x-unlimited-production.up.railway.app/chat-v2/index.html");
+        check("normalize keeps /chat-v2",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/chat-v2/index.html"),
+                "https://whop-x-unlimited-production.up.railway.app/chat-v2/index.html");
+        check("normalize keeps panel home",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/"),
+                "https://whop-x-unlimited-production.up.railway.app/");
+        check("normalize keeps /slots",
+                MainActivity.normalizeOpenUrl(
+                        "https://whop-x-unlimited-production.up.railway.app/slots"),
+                "https://whop-x-unlimited-production.up.railway.app/slots");
+        check("normalize null stays null",
+                MainActivity.normalizeOpenUrl(null), null);
+        check("normalize empty stays empty",
+                MainActivity.normalizeOpenUrl(""), "");
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");

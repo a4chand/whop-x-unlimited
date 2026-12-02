@@ -48,6 +48,18 @@ public class NotifyService extends Service {
     public static final String EXTRA_CHAT_ID = "chatId";
     public static final String EXTRA_NOTIF_ID = "notifId";
     public static final String EXTRA_CALL_ID = "callId";
+    /**
+     * The exact int id passed to NotificationManager.notify() for this
+     * notification. ReplyReceiver needs it to cancel the notification
+     * after handling an inline reply — Android keeps the reply spinner
+     * visible until the notification is cancelled/updated, so without
+     * this id the spinner sticks forever (2026-12-02 bug: two SAIM
+     * replies stuck on loading). Also used as the PendingIntent
+     * requestCode so each message's Reply action targets its own
+     * receiver intent (a per-conversation code let the newest
+     * notification overwrite the older one's extras).
+     */
+    public static final String EXTRA_NOTIFY_ID = "notifyId";
     public static final String KEY_REPLY = "key_reply";
     /**
      * Poll interval: 1 SECOND (WhatsApp-style). The service polls the
@@ -219,7 +231,7 @@ public class NotifyService extends Service {
 
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat");
+        open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat-v2/index.html");
         PendingIntent openPi = PendingIntent.getActivity(this,
                 ("open" + callId).hashCode(), open, flags);
 
@@ -296,12 +308,24 @@ public class NotifyService extends Service {
                 String.valueOf(n.optLong("id", 0)), title, body, withActions);
     }
 
+    /**
+     * The NotificationManager id for one posted notification. Pure and
+     * static so it can be unit-tested on the JVM (RoutingTest). Must
+     * stay identical to the id used in nm.notify() below — ReplyReceiver
+     * cancels exactly this id after an inline reply, which is what
+     * clears Android's reply spinner.
+     */
+    static int notifyIdFor(String title, String body, String chatId) {
+        return (title + body + (chatId == null ? "" : chatId)).hashCode();
+    }
+
     private void postNotification(String channel, String chatId, String notifId,
                                   String title, String body, boolean withActions) {
+        final int notifyId = notifyIdFor(title, body, chatId);
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (chatId != null && !chatId.isEmpty()) {
-            open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat");
+            open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat-v2/index.html");
         }
         PendingIntent openPi = PendingIntent.getActivity(this,
                 (chatId == null ? 0 : chatId.hashCode()), open,
@@ -327,8 +351,9 @@ public class NotifyService extends Service {
             replyIntent.setAction(ACTION_REPLY);
             replyIntent.putExtra(EXTRA_CHAT_ID, chatId);
             replyIntent.putExtra(EXTRA_NOTIF_ID, notifId);
+            replyIntent.putExtra(EXTRA_NOTIFY_ID, notifyId);
             PendingIntent replyPi = PendingIntent.getBroadcast(this,
-                    chatId.hashCode(), replyIntent, flags);
+                    notifyId, replyIntent, flags);
             RemoteInput remoteInput = new RemoteInput.Builder(KEY_REPLY)
                     .setLabel("Type a reply…").build();
             Notification.Action replyAction = new Notification.Action.Builder(
@@ -337,8 +362,9 @@ public class NotifyService extends Service {
             readIntent.setAction(ACTION_READ);
             readIntent.putExtra(EXTRA_CHAT_ID, chatId);
             readIntent.putExtra(EXTRA_NOTIF_ID, notifId);
+            readIntent.putExtra(EXTRA_NOTIFY_ID, notifyId);
             PendingIntent readPi = PendingIntent.getBroadcast(this,
-                    chatId.hashCode() + 1, readIntent, flags);
+                    notifyId + 1, readIntent, flags);
             Notification.Action readAction = new Notification.Action.Builder(
                     null, "Mark as read", readPi).build();
             b.addAction(replyAction).addAction(readAction);
@@ -347,8 +373,7 @@ public class NotifyService extends Service {
         NotificationManager nm =
                 (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            nm.notify((title + body + (chatId == null ? "" : chatId)).hashCode(),
-                    b.build());
+            nm.notify(notifyId, b.build());
         }
     }
 
