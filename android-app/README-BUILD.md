@@ -1,4 +1,4 @@
-# A4CHAND V2 APK — build notes (ex "WHOP X UNLIMITED $")
+# A4CHAND V2 APK — build notes
 
 Project: ~/workspace/whop-x-unlimited-apk/
 Package: com.whopx.unlimited — label "A4CHAND V2" — horror logo icon
@@ -18,4 +18,4 @@ Package name com.whopx.unlimited UNCHANGED hai (same app, update install hoga).
 
 Build: ./build-whopx.sh
 Output: ~/workspace/your_files/whop-x-unlimited.apk (apksigner verify, dex must
-contain the WHOP URL and 0x the old money-is-everything URL).
+contain the A4CHAND V2 URL and 0x the old money-is-everything URL).

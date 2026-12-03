@@ -1,5 +1,5 @@
 #!/bin/bash
-# WHOP X UNLIMITED $ panel APK — manual native build (same proven method as original)
+# A4CHAND V2 panel APK — manual native build (same proven method as original)
 # (Gradle unusable in this VM). aapt2 compile/link -> javac (Java 17) ->
 # d8 -> zipalign -> apksigner. Follows the proven chat-app-v2 build.sh.
 set -euo pipefail
