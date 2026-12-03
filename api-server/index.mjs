@@ -28142,7 +28142,7 @@ var require_pino = __commonJS({
     function pinoBundlerAbsolutePath(p) {
       try {
         const path2 = __require("path");
-        const outputDir = "/home/hatch/workspace/zip-to-app/extracted/WHOP X UNLIMITED $-Jaan-ji-SMM-Panel/artifacts/api-server/dist";
+        const outputDir = "/home/hatch/workspace/zip-to-app/extracted/A4CHAND V2-Jaan-ji-SMM-Panel/artifacts/api-server/dist";
         return path2.resolve(outputDir, p.replace(/^\.\//, ""));
       } catch (e) {
         const f = new Function("p", "return new URL(p, import.meta.url).pathname");
@@ -73165,7 +73165,7 @@ var notifications_default = (() => {
 })();
 
 // src/routes/chat-v2.ts
-// Chat V2 (fresh A-to-Z build, inside the WHOP X UNLIMITED $ panel repo) + Channels.
+// Chat V2 (fresh A-to-Z build, inside the A4CHAND V2 panel repo) + Channels.
 // BACKEND ONLY: tables, /api/chat-v2/* and /api/channels endpoints.
 // Identity is the PANEL user (req.user via requireAuth). There is no
 // separate Chat V2 username: a user's Chat V2 "username" IS their panel
@@ -73463,9 +73463,15 @@ async function ensureChatV2() {
         )`);
     const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, MAIN_ADMIN_EMAIL)).limit(1);
     const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "WHOP X Channel")).limit(1);
-    if (!existingChannel) {
-      await db.insert(chatV2ChannelsTable).values({ name: "WHOP X Channel", createdBy: admin?.id ?? null });
-      logger.info("Seeded WHOP X Channel");
+    if (existingChannel) {
+      await db.execute(sql`UPDATE "chat_v2_channels" SET "name" = 'A4CHAND V2 Channel' WHERE "name" = 'WHOP X Channel'`);
+      logger.info("Renamed WHOP X Channel to A4CHAND V2 Channel");
+    } else {
+      const [newChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "A4CHAND V2 Channel")).limit(1);
+      if (!newChannel) {
+        await db.insert(chatV2ChannelsTable).values({ name: "A4CHAND V2 Channel", createdBy: admin?.id ?? null });
+        logger.info("Seeded A4CHAND V2 Channel");
+      }
     }
   } catch (err) {
     logger.error({ err }, "Failed to ensure Chat V2 tables");
@@ -73535,7 +73541,7 @@ async function chatV2PushToUsers(targets, payload) {
         if (tokens.length === 0) continue;
         const refId = String(payload.refId ?? "");
         const data = {
-          title: String(payload.title || "WHOP X UNLIMITED $"),
+          title: String(payload.title || "A4CHAND V2"),
           body: String(payload.body || ""),
           section: String(payload.section || "chat-v2"),
           kind: String(payload.kind || ""),
@@ -75317,11 +75323,14 @@ async function seedAdmin() {
       await db.insert(usersTable).values({
         email: ADMIN_EMAIL,
         password: hashPassword(ADMIN_PASSWORD),
-        name: "WHOP X Admin",
+        name: "A4CHAND V2 Admin",
         role: "admin",
         approved: true
       });
       logger.info("Admin user created");
+    } else if (existing.name === "WHOP X Admin") {
+      await db.execute(sql`UPDATE "users" SET "name" = 'A4CHAND V2 Admin' WHERE "email" = 'aymen4chand@gmail.com' AND "name" = 'WHOP X Admin'`);
+      logger.info("Renamed WHOP X Admin to A4CHAND V2 Admin");
     }
   } catch (err) {
     logger.error({ err }, "Failed to seed admin user");

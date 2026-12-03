@@ -4122,7 +4122,7 @@ var require_pino = __commonJS({
     function pinoBundlerAbsolutePath(p) {
       try {
         const path = __require("path");
-        const outputDir = "/home/hatch/workspace/zip-to-app/extracted/WHOP X UNLIMITED $-Jaan-ji-SMM-Panel/artifacts/api-server/dist";
+        const outputDir = "/home/hatch/workspace/zip-to-app/extracted/A4CHAND V2-Jaan-ji-SMM-Panel/artifacts/api-server/dist";
         return path.resolve(outputDir, p.replace(/^\.\//, ""));
       } catch (e) {
         const f = new Function("p", "return new URL(p, import.meta.url).pathname");

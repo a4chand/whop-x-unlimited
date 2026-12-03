@@ -4,7 +4,7 @@
 # the already-built bundle (server.mjs + api-server/index.mjs + static frontend).
 services:
   - type: web
-    name: whop-x-unlimited
+    name: a4chand-v2
     env: node
     plan: free
     buildCommand: echo "prebuilt bundle, nothing to build"

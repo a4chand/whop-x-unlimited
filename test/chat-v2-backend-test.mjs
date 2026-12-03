@@ -143,7 +143,7 @@ console.log(`logged in: admin id=${admin.user.id}, user1 id=${u1.user.id}, user2
 
 // ---------- (a) /me: username IS the panel name ----------
 let r = await req("GET", "/api/chat-v2/me", admin.token);
-check("(a) GET /me: username = panel name", r.status === 200 && r.json?.username === "WHOP X Admin" && r.json?.isMainAdmin === true, `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(a) GET /me: username = panel name", r.status === 200 && r.json?.username === "A4CHAND V2 Admin" && r.json?.isMainAdmin === true, `got ${r.status} ${r.text.slice(0, 160)}`);
 r = await req("GET", "/api/chat-v2/me", null);
 check("(a) GET /me without token: 401", r.status === 401, `got ${r.status}`);
 
@@ -294,10 +294,10 @@ check("(g) reply with unknown notification id still posts (lenient)", r.status =
 
 // ---------- (h) channels: admin-only post, all-users notify ----------
 r = await req("GET", "/api/chat-v2/channels", u1.token);
-check("(h) channels list has seeded WHOP X Channel", r.status === 200 && r.json?.some((c) => c.name === "WHOP X Channel"), `got ${r.status} ${r.text.slice(0, 200)}`);
-const channelId = r.json?.find((c) => c.name === "WHOP X Channel")?.id;
+check("(h) channels list has seeded A4CHAND V2 Channel", r.status === 200 && r.json?.some((c) => c.name === "A4CHAND V2 Channel"), `got ${r.status} ${r.text.slice(0, 200)}`);
+const channelId = r.json?.find((c) => c.name === "A4CHAND V2 Channel")?.id;
 r = await req("GET", "/api/channels", u2.token);
-check("(h) GET /api/channels also lists it", r.status === 200 && r.json?.some((c) => c.name === "WHOP X Channel"), `got ${r.status}`);
+check("(h) GET /api/channels also lists it", r.status === 200 && r.json?.some((c) => c.name === "A4CHAND V2 Channel"), `got ${r.status}`);
 r = await req("POST", `/api/channels/${channelId}/messages`, u1.token, { body: "I should not post" });
 check("(h) channel post by non-admin: 403", r.status === 403, `got ${r.status}`);
 r = await req("POST", `/api/channels/${channelId}/messages`, admin.token, { body: "Channel announcement" });
@@ -489,7 +489,7 @@ r = await req("POST", "/api/chat-v2/calls", admin.token, { conversationId: dmId,
 check("(w) call invite 201 ringing (video)", r.status === 201 && r.json?.ringing === true && r.json?.kind === "video", `got ${r.status} ${r.text.slice(0, 160)}`);
 const sigCallId = r.json?.id;
 r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
-check("(w) incoming: callee sees the ringing call + caller name", r.status === 200 && r.json?.some((c) => c.id === sigCallId && c.ringing === true && c.callerName === "WHOP X Admin"), `got ${r.status} ${JSON.stringify(r.json)}`);
+check("(w) incoming: callee sees the ringing call + caller name", r.status === 200 && r.json?.some((c) => c.id === sigCallId && c.ringing === true && c.callerName === "A4CHAND V2 Admin"), `got ${r.status} ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/calls/incoming", u2.token);
 check("(w) incoming: a third user does NOT see it", r.status === 200 && !r.json?.some((c) => c.id === sigCallId), `got ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/calls/incoming", admin.token);
