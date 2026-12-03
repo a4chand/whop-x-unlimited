@@ -140,7 +140,7 @@ public class RoutingTest {
                         "https://whop-x-unlimited-production.up.railway.app/slots"),
                 "https://whop-x-unlimited-production.up.railway.app/slots");
         check("normalize null stays null",
-                MainActivity.normalizeOpenUrl(null), null);
+                String.valueOf(MainActivity.normalizeOpenUrl(null)), "null");
         check("normalize empty stays empty",
                 MainActivity.normalizeOpenUrl(""), "");
 

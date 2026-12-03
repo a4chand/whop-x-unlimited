@@ -8,15 +8,24 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.Message;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.AlphaAnimation;
+import android.view.animation.Animation;
+import android.view.animation.AnimationSet;
+import android.view.animation.ScaleAnimation;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
@@ -37,8 +46,8 @@ import java.util.ArrayList;
 import java.util.Locale;
 
 /**
- * WHOP X UNLIMITED $ — thin WebView wrapper around the live panel website
- * (https://whop-x-unlimited-production.up.railway.app). Login/API use the hosted
+ * A4CHAND V2 (ex "WHOP X UNLIMITED $") — thin WebView wrapper around the
+ * live panel website (https://whop-x-unlimited-production.up.railway.app). Login/API use the hosted
  * server; the bundled assets copy is only a fallback.
  *
  * Token bridging (critical for notifications): the panel web app stores
@@ -60,6 +69,15 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1002;
 
     private WebView webView;
+    // A4CHAND V2 SPLASH (2026-12-03): animated horror-logo splash shown
+    // on every cold launch; WebView loads behind it, splash auto-dismisses
+    // after ~3 s (tap skips it early). No in-app mute toggle — the sting
+    // only plays when the phone ringer is NORMAL, so Silent/Vibrate mutes
+    // it; media volume also controls it (STREAM_MUSIC).
+    private View splashView;
+    private MediaPlayer splashPlayer;
+    private boolean splashDismissed;
+    private final Handler splashHandler = new Handler();
     // Pending WebView permission request, held while Android runtime
     // permissions are asked (see onPermissionRequest below).
     private PermissionRequest pendingPermissionRequest;
@@ -284,7 +302,20 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         purgeStaleNotificationsOnUpgrade();
         webView = new WebView(this);
-        setContentView(webView);
+        // Splash overlay ON TOP of the WebView: the panel keeps loading
+        // behind it, so when the splash lifts the panel is already there.
+        // Plain 1.7-original wrapper otherwise untouched (no edge-to-edge
+        // or bar-colour change).
+        FrameLayout root = new FrameLayout(this);
+        root.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        splashView = buildSplashView();
+        root.addView(splashView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+        startSplash();
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -481,6 +512,119 @@ public class MainActivity extends Activity {
         } else {
             webView.loadUrl("file:///android_asset/www/index.html");
         }
+    }
+
+    /**
+     * A4CHAND V2 SPLASH: black screen, horror logo centre, green glow
+     * pulsing behind it. Logo fades in (~0.7 s) and slowly zooms
+     * (0.92x -> 1.06x over the 3 s). Tapping anywhere skips it.
+     */
+    private View buildSplashView() {
+        FrameLayout splash = new FrameLayout(this);
+        splash.setBackgroundColor(0xFF000000);
+        float density = getResources().getDisplayMetrics().density;
+        int glowSize = (int) (560 * density);
+        View glow = new View(this);
+        glow.setBackgroundResource(R.drawable.splash_glow);
+        FrameLayout.LayoutParams glowLp = new FrameLayout.LayoutParams(glowSize, glowSize);
+        glowLp.gravity = android.view.Gravity.CENTER;
+        splash.addView(glow, glowLp);
+        AlphaAnimation pulse = new AlphaAnimation(0.35f, 0.95f);
+        pulse.setDuration(1200);
+        pulse.setRepeatMode(Animation.REVERSE);
+        pulse.setRepeatCount(Animation.INFINITE);
+        glow.startAnimation(pulse);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int logoSize = (int) (300 * density);
+        FrameLayout.LayoutParams logoLp = new FrameLayout.LayoutParams(logoSize, logoSize);
+        logoLp.gravity = android.view.Gravity.CENTER;
+        splash.addView(logo, logoLp);
+        AnimationSet set = new AnimationSet(true);
+        AlphaAnimation fadeIn = new AlphaAnimation(0f, 1f);
+        fadeIn.setDuration(700);
+        ScaleAnimation zoom = new ScaleAnimation(0.92f, 1.06f, 0.92f, 1.06f,
+                Animation.RELATIVE_TO_SELF, 0.5f, Animation.RELATIVE_TO_SELF, 0.5f);
+        zoom.setDuration(3000);
+        zoom.setFillAfter(true);
+        set.addAnimation(fadeIn);
+        set.addAnimation(zoom);
+        logo.startAnimation(set);
+        splash.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { dismissSplash(); }
+        });
+        return splash;
+    }
+
+    /** Plays the 4 s synthesized horror sting (if ringer is NORMAL) and
+     * auto-dismisses the splash after 3 s. */
+    private void startSplash() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            boolean audible = am == null
+                    || am.getRingerMode() == AudioManager.RINGER_MODE_NORMAL;
+            if (audible) {
+                splashPlayer = MediaPlayer.create(this, R.raw.splash_sting);
+                if (splashPlayer != null) {
+                    splashPlayer.setOnCompletionListener(
+                            new MediaPlayer.OnCompletionListener() {
+                                @Override
+                                public void onCompletion(MediaPlayer mp) {
+                                    releaseSplashPlayer();
+                                }
+                            });
+                    splashPlayer.start();
+                }
+            }
+        } catch (Exception ignored) { }
+        splashHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() { dismissSplash(); }
+        }, 3000);
+    }
+
+    /** Fades the splash out (~0.4 s) and removes it; stops the sting. */
+    private void dismissSplash() {
+        if (splashDismissed) return;
+        splashDismissed = true;
+        releaseSplashPlayer();
+        if (splashView == null) return;
+        final View v = splashView;
+        AlphaAnimation fadeOut = new AlphaAnimation(1f, 0f);
+        fadeOut.setDuration(400);
+        fadeOut.setFillAfter(true);
+        fadeOut.setAnimationListener(new Animation.AnimationListener() {
+            @Override public void onAnimationStart(Animation a) { }
+            @Override public void onAnimationRepeat(Animation a) { }
+            @Override public void onAnimationEnd(Animation a) {
+                try {
+                    if (v.getParent() instanceof FrameLayout) {
+                        ((FrameLayout) v.getParent()).removeView(v);
+                    }
+                    v.setVisibility(View.GONE);
+                } catch (Exception ignored) { }
+            }
+        });
+        v.startAnimation(fadeOut);
+    }
+
+    private void releaseSplashPlayer() {
+        if (splashPlayer != null) {
+            try {
+                if (splashPlayer.isPlaying()) splashPlayer.stop();
+            } catch (Exception ignored) { }
+            try { splashPlayer.release(); } catch (Exception ignored) { }
+            splashPlayer = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        try { splashHandler.removeCallbacksAndMessages(null); } catch (Exception ignored) { }
+        releaseSplashPlayer();
+        super.onDestroy();
     }
 
     @Override
@@ -762,7 +906,7 @@ public class MainActivity extends Activity {
                 req.addRequestHeader("Cookie", cookie);
             }
             req.setTitle(fileName);
-            req.setDescription("WHOP X UNLIMITED $ se download ho raha hai");
+            req.setDescription("A4CHAND V2 se download ho raha hai");
             req.setNotificationVisibility(
                     DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);

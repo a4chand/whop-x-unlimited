@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Green radial glow behind the splash logo; pulsed by MainActivity. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:type="radial"
+        android:gradientRadius="340dp"
+        android:centerX="0.5"
+        android:centerY="0.5"
+        android:startColor="#8000FF00"
+        android:endColor="#00000000" />
+</shape>

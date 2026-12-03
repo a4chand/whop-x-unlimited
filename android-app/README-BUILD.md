@@ -1,16 +1,20 @@
-# WHOP X UNLIMITED $ APK — build notes
+# A4CHAND V2 APK — build notes (ex "WHOP X UNLIMITED $")
 
 Project: ~/workspace/whop-x-unlimited-apk/
-Package: com.whopx.unlimited — label "WHOP X UNLIMITED $" — aura icon (icon-512.png, $ sign) in all mipmap densities.
+Package: com.whopx.unlimited — label "A4CHAND V2" — horror logo icon
+(green glowing skull, "A4CHAND" neon) in all mipmap densities.
+Splash: app khulte hi horror logo splash (fade-in + green glow pulse +
+slow zoom, ~3 s, tap skips) + 4 s synthesized horror sting
+(res/raw/splash_sting.mp3, ffmpeg/numpy synth — no copyrighted audio).
+Sting sirf tab bajta hai jab phone ringer NORMAL ho (Silent/Vibrate =
+mute); media volume se bhi control hota hai. Koi in-app mute toggle nahi.
 Assets: bundled web copy from ~/workspace/whop-x-unlimited-clone/ (index.html, manifest, dp.jpg, icons).
 Backend: https://whop-x-unlimited-production.up.railway.app (Config.java + MainActivity.java).
 
-Current version: 1.1-whopx-allfixes (versionCode 2) — all main-panel wrapper
-fixes ported (2026-12-03): notification tap -> /chat-v2/index.html (no more
-404), NOTIF-404 guard (any stale /chat URL is rewritten to Chat V2),
-VO FLAG_SECURE screenshot/recording block, DownloadListener + blob bridge,
-link chooser (onCreateWindow / openExternal, no temp WebView), notification
-inline-reply spinner fix (always cancel + failure notice).
+Current version: 1.2-a4chand-v2 (versionCode 3) — rebrand + splash + song
+(2026-12-03). Wrapper 1.7-original plain hi hai (koi edge-to-edge /
+bar-colour change nahi); notification titles bhi "A4CHAND V2" kar diye.
+Package name com.whopx.unlimited UNCHANGED hai (same app, update install hoga).
 
 Build: ./build-whopx.sh
 Output: ~/workspace/your_files/whop-x-unlimited.apk (apksigner verify, dex must

@@ -19,7 +19,7 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Background notification service for the WHOP X UNLIMITED $ panel app.
+ * Background notification service for the A4CHAND V2 panel app.
  *
  * Runs as a foreground service (quiet persistent notification) and polls
  * GET /api/notifications (the panel inbox) every 1 second with the
@@ -108,7 +108,7 @@ public class NotifyService extends Service {
         } else {
             b = new Notification.Builder(this);
         }
-        b.setContentTitle("WHOP X UNLIMITED $")
+        b.setContentTitle("A4CHAND V2")
                 .setContentText("Listening for new messages")
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setOngoing(true);
@@ -257,8 +257,8 @@ public class NotifyService extends Service {
 
     /** System notification for a Chat V2 message, with Reply / Mark as read. */
     private void postChatNotification(JSONObject n, String convId) {
-        String from = n.optString("title", "WHOP X UNLIMITED $");
-        if (from.isEmpty()) from = n.optString("actorName", "WHOP X UNLIMITED $");
+        String from = n.optString("title", "A4CHAND V2");
+        if (from.isEmpty()) from = n.optString("actorName", "A4CHAND V2");
         String body = n.optString("body", "");
         if (body.isEmpty()) body = "New message";
         postNotification(PanelApp.CHANNEL_MSGS, convId,
@@ -301,7 +301,7 @@ public class NotifyService extends Service {
             chatId = String.valueOf(n.optLong("refId", 0));
             if ("0".equals(chatId)) chatId = "";
         }
-        String title = n.optString("title", "WHOP X UNLIMITED $");
+        String title = n.optString("title", "A4CHAND V2");
         String body = n.optString("body", "");
         if (body.isEmpty()) body = title;
         postNotification(channel, chatId,

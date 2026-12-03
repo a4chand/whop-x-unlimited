@@ -122,7 +122,7 @@ public class ReplyReceiver extends BroadcastReceiver {
             } else {
                 b = new Notification.Builder(ctx);
             }
-            b.setContentTitle("WHOP X UNLIMITED $ Chat V2")
+            b.setContentTitle("A4CHAND V2 Chat V2")
                     .setContentText("Reply could not be sent — tap to open Chat V2 and resend.")
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setContentIntent(openPi)
