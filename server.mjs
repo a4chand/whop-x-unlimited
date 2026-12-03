@@ -1,7 +1,7 @@
-// WHOP X UNLIMITED $ — local runner (no source changes).
+// A4CHAND V2 — local runner (no source changes).
 // Serves the built website from this folder and proxies /api to the API server.
 // Also proxies the CHAND Graph + Load Generator app (analytics-tracking-dashboard.vercel.app)
-// under /slots-app/ on this same origin, so it can open inside the WHOP X UNLIMITED $ panel
+// under /slots-app/ on this same origin, so it can open inside the A4CHAND V2 panel
 // (the upstream site sends X-Frame-Options: SAMEORIGIN, so a direct iframe would be blank).
 // Usage:  PORT=5000 API_PORT=5001 DATABASE_URL='postgres://USER:PASS@HOST:5432/DB' SESSION_SECRET='a-random-secret' node server.mjs
 // It starts the API server (api-server/index.mjs) itself on API_PORT.
@@ -64,7 +64,7 @@ function proxySlots(req, res, upstreamPath) {
     { host: SLOTS_HOST, port: 443, path: upstreamPath, method: req.method, headers },
     (pres) => {
       const outHeaders = { ...pres.headers };
-      // Allow this site to be framed by the WHOP X UNLIMITED $ panel (same origin).
+      // Allow this site to be framed by the A4CHAND V2 panel (same origin).
       delete outHeaders["x-frame-options"];
       delete outHeaders["content-security-policy"];
       delete outHeaders["content-security-policy-report-only"];
@@ -80,12 +80,12 @@ function proxySlots(req, res, upstreamPath) {
 
 // Upstream paths for the CHAND app: /slots-app/* maps to upstream /*,
 // and the absolute asset/auth paths its HTML references are proxied at
-// the same absolute paths (WHOP X UNLIMITED $ has no routes there).
+// the same absolute paths (A4CHAND V2 has no routes there).
 // Also proxied: /sign-up (the "Create an account" link), /_vercel/*
 // (Vercel Insights script — served as JS, so an SPA-fallback HTML reply
 // would throw "Unexpected token '<'"), and RSC prefetches / navigation
 // that originate from inside the iframe (query ?_rsc= or a Referer under
-// /slots-app/) for "/" — WHOP X UNLIMITED $'s own homepage is "/" without those.
+// /slots-app/) for "/" — A4CHAND V2's own homepage is "/" without those.
 function slotsUpstreamPath(req, pathname, search) {
   if (pathname === "/slots-app" || pathname === "/slots-app/") return "/" + search;
   if (pathname.startsWith("/slots-app/")) return pathname.slice("/slots-app".length) + search;
@@ -137,4 +137,4 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "permissions-policy": "camera=(self), microphone=(self)" });
   fs.createReadStream(p).pipe(res);
 });
-server.listen(PORT, "0.0.0.0", () => console.log(`WHOP X UNLIMITED $ running at http://localhost:${PORT}  (API on ${API_PORT})`));
+server.listen(PORT, "0.0.0.0", () => console.log(`A4CHAND V2 running at http://localhost:${PORT}  (API on ${API_PORT})`));

@@ -1,5 +1,5 @@
-// WHOP X UNLIMITED $ SMM Panel — Service Worker v2
-const CACHE_NAME = "whopx-v3";
+// A4CHAND V2 SMM Panel — Service Worker v2
+const CACHE_NAME = "a4chandv2-v1";
 const SHELL = [
   "/",
   "/index.html",
@@ -8,7 +8,7 @@ const SHELL = [
   "/icon.svg",
   "/icon-192.png",
   "/icon-512.png",
-  "/dp.jpg",
+  "/logo.svg",
 ];
 
 self.addEventListener("install", (e) => {

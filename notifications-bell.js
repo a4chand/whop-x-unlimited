@@ -1,4 +1,4 @@
-// WHOP X UNLIMITED $ panel — notifications bell (standalone, no React bundle changes).
+// A4CHAND V2 panel — notifications bell (standalone, no React bundle changes).
 // Reads the panel Bearer token from localStorage key "a4s_token" (the key the
 // built app uses), polls GET /api/notifications every 30s, and shows a fixed
 // bell (bottom-right) with an unread badge + dropdown list. Clicking an item

@@ -1,4 +1,4 @@
-# WHOP X UNLIMITED $ — Render Blueprint (free tier, no card)
+# A4CHAND V2 — Render Blueprint (free tier, no card)
 # Deploy: Render Dashboard > New > Blueprint > connect the repo/folder containing this file.
 # The app code is NOT changed by this file — it only tells Render how to run
 # the already-built bundle (server.mjs + api-server/index.mjs + static frontend).

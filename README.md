@@ -1,7 +1,7 @@
-# WHOP X UNLIMITED $ — SMM Panel (clone of the A4CHAND panel, same-to-same)
+# A4CHAND V2 — SMM Panel (clone of the A4CHAND panel, same-to-same)
 
 This is a **100% clone** of the A4CHAND Jaan ji SMM Panel, rebranded as
-**WHOP X UNLIMITED $** with its own aura DP/logo (gold `$`, WHOP / X UNLIMITED).
+**A4CHAND V2** with its own horror DP/logo (green glowing skull, A4CHAND).
 Every function is identical: Dashboard, Bot Safety, Panels, Orders, History,
 Slot Generator, Chat, Chat V2, Channels, Editors & Updates, New Slots,
 Approved Slots, Draft Orders, Help Center, login + admin panel.
@@ -13,7 +13,7 @@ It starts EMPTY: no user data was copied from the original.
 ## What is inside
 
 - `index.html`, `assets/`, `manifest.json`, `icon-*.png`, `dp.jpg`, `sw.js`
-  — the built website (frontend), rebranded WHOP X UNLIMITED $.
+  — the built website (frontend), rebranded A4CHAND V2.
 - `api-server/` — the API server (`index.mjs` + pino workers).
 - `server.mjs` — serves this website and proxies `/api` to the API server.
 - `run.sh` — starts everything on one port.

@@ -1,4 +1,4 @@
-/* A4CHAND Chat V2 — service worker.
+/* A4CHAND V2 — service worker.
  * HARD notification rule: when the tab is backgrounded or closed (while the
  * browser/PWA is still alive) new messages / calls / channel posts must
  * still appear as SYSTEM notifications in the phone bar.
@@ -34,7 +34,7 @@ var SW_VERSION = "a4cv2-sw-v4";
 var PENDING = []; // {id,title,body,tag,conversationId,url,at}
 
 function showNotif(item) {
-  var title = item.title || "A4CHAND Chat V2";
+  var title = item.title || "A4CHAND V2";
   var opts = {
     body: item.body || "New message",
     tag: item.tag || ("a4cv2-" + String(item.id || Date.now())),
@@ -75,7 +75,7 @@ self.addEventListener("push", function (e) {
   var data = {};
   try { data = e.data ? e.data.json() : {}; } catch (err) { data = { body: e.data ? e.data.text() : "" }; }
   var item = {
-    title: data.actorName || data.title || "A4CHAND Chat V2",
+    title: data.actorName || data.title || "A4CHAND V2",
     body: data.body || data.text || "New message",
     tag: "a4cv2-" + String(data.id || Date.now()),
     conversationId: data.conversationId || data.refId || null,
@@ -96,7 +96,7 @@ self.addEventListener("periodicsync", function (e) {
         if (!j || !Array.isArray(j.pending)) return null;
         var jobs = j.pending.slice(0, 5).map(function (p) {
           var item = {
-            title: p.actorName || p.title || "A4CHAND Chat V2",
+            title: p.actorName || p.title || "A4CHAND V2",
             body: p.body || "New message",
             tag: "a4cv2-" + String(p.id || p.refId),
             conversationId: p.refId || null,
@@ -141,7 +141,7 @@ self.addEventListener("notificationclick", function (e) {
         try { e.notification.close(); } catch (err) {}
       };
       var failNote = function () {
-        return self.registration.showNotification("A4CHAND Chat V2", {
+        return self.registration.showNotification("A4CHAND V2", {
           body: "Reply could not be sent — open Chat V2 and resend.",
           tag: "a4cv2-reply-failed",
           icon: "./icon.png"

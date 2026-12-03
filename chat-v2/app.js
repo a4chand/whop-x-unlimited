@@ -1,4 +1,4 @@
-/* A4CHAND Chat V2 — standalone frontend (rewrite).
+/* A4CHAND V2 — standalone frontend (rewrite).
  * Uses the panel session (Bearer a4s_token from localStorage). NO separate
  * login. NO open user list: contact only by exact username search.
  * NO email is ever displayed anywhere in Chat V2 — not your own, not a
@@ -657,7 +657,7 @@
     return "<p><strong>" + esc(what) + "</strong> ke liye Camera / Microphone ki permission band hai.</p>"
       + "<p class=\"perm-note\">Phone ki Settings me permission Allow hone ke bawajood bhi agar yeh dikhe, to wajah yeh hai ke browser ne is page ko abhi tak allow nahi kiya — neeche steps se allow karein, phir Dobara try karein.</p>"
       + "<ol>"
-      + "<li><strong>A4CHAND app (APK) me:</strong> App Settings kholein button dabayein, phir Permissions &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein.</li>"
+      + "<li><strong>A4CHAND V2 app (APK) me:</strong> App Settings kholein button dabayein, phir Permissions &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein.</li>"
       + "<li><strong>Chrome browser me:</strong> address bar ke left lock icon &rarr; Site settings &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein, phir page reload karein.</li>"
       + "<li>Agar pehle <strong>Block</strong> dabaya tha, to browser dobara nahi poochhega — upar wale steps se hi Allow karna hoga.</li>"
       + "</ol>"
@@ -694,7 +694,7 @@
     // Returns a Promise<MediaStream>. On denial it shows the settings
     // sheet (with retry) and rejects with an Error whose .denied = true.
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showModal(what, "<p>Is browser/app me camera/microphone supported nahi hai. A4CHAND app ka naya version install karein ya Chrome me kholein.</p>", "OK");
+      showModal(what, "<p>Is browser/app me camera/microphone supported nahi hai. A4CHAND V2 app ka naya version install karein ya Chrome me kholein.</p>", "OK");
       var e0 = new Error("no mediaDevices"); e0.denied = true; return Promise.reject(e0);
     }
     if (permFeatureBlocked(constraints.video ? "video" : "audio")) {
@@ -2392,7 +2392,7 @@
     });
   }
   function notifySystem(n) {
-    var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
+    var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
     try {
       if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage(payload);
     } catch (e) {}
@@ -5004,7 +5004,7 @@
     $("profile-g-status").addEventListener("click", function () { closeProfile(); switchTab("updates"); });
     $("profile-g-share").addEventListener("click", function () {
       var c = state.openConv; if (!c) return;
-      copyText(displayName(c) + " — " + ((c.members && c.members.length) || 0) + " members on A4CHAND Chat V2");
+      copyText(displayName(c) + " — " + ((c.members && c.members.length) || 0) + " members on A4CHAND V2");
     });
     $("profile-g-search").addEventListener("click", searchInChat);
     $("gp-disappear-row").addEventListener("click", function () {

@@ -224,7 +224,7 @@ check("msg long-press: Edit / Delete for me / Delete for everyone", html.include
 check("filters: All/Unread/Favorites/Groups", ["All", "Unread", "Favorites", "Groups"].every((f) => html.includes(">" + f + "<")));
 check("tabs: Chats/Updates/Community/Calls", ["Chats", "Updates", "Community", "Calls"].every((t) => html.includes(">" + t + "<")));
 check("community tab is a coming-soon placeholder", html.includes("Coming soon"));
-check("header: 'WHOP X UNLIMITED $ Chat V2' + camera (no bell)", html.includes("WHOP X UNLIMITED $ Chat V2") && html.includes('id="btn-camera"'));
+check("header: 'A4CHAND V2' + camera (no bell)", html.includes("A4CHAND V2") && html.includes('id="btn-camera"'));
 
 // (23) Bug-fix round: calls signalling, last-seen on close, media upload,
 // profile save, in-app toast notifications, online shown blue.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# WHOP X UNLIMITED $ — run the built website + API server on this machine.
+# A4CHAND V2 — run the built website + API server on this machine.
 # Needs: Node.js 24+ and a PostgreSQL database (see README.md).
 # First time: create the database and push the schema (schema SQL is in
 # the original project under lib/db — run `pnpm --filter @workspace/db run push`
