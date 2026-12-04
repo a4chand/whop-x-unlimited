@@ -262,7 +262,7 @@ public class NotifyService extends Service {
         String body = n.optString("body", "");
         if (body.isEmpty()) body = "New message";
         postNotification(PanelApp.CHANNEL_MSGS, convId,
-                String.valueOf(n.optLong("id", 0)), from, body, true);
+                String.valueOf(n.optLong("id", 0)), from, body, true, null);
     }
 
     /**
@@ -304,8 +304,13 @@ public class NotifyService extends Service {
         String title = n.optString("title", "A4CHAND V2");
         String body = n.optString("body", "");
         if (body.isEmpty()) body = title;
+        // Auto Editor campaign ready: tapping opens that campaign in Storage.
+        String openUrl = null;
+        if ("campaign-ready".equals(kind) && n.optLong("refId", 0) > 0) {
+            openUrl = Config.BACKEND_URL + "/auto-editor-storage?campaign=" + n.optLong("refId", 0);
+        }
         postNotification(channel, chatId,
-                String.valueOf(n.optLong("id", 0)), title, body, withActions);
+                String.valueOf(n.optLong("id", 0)), title, body, withActions, openUrl);
     }
 
     /**
@@ -320,11 +325,13 @@ public class NotifyService extends Service {
     }
 
     private void postNotification(String channel, String chatId, String notifId,
-                                  String title, String body, boolean withActions) {
+                                  String title, String body, boolean withActions, String openUrl) {
         final int notifyId = notifyIdFor(title, body, chatId);
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        if (chatId != null && !chatId.isEmpty()) {
+        if (openUrl != null && !openUrl.isEmpty()) {
+            open.putExtra(MainActivity.EXTRA_OPEN_URL, openUrl);
+        } else if (chatId != null && !chatId.isEmpty()) {
             open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat-v2/index.html");
         }
         PendingIntent openPi = PendingIntent.getActivity(this,

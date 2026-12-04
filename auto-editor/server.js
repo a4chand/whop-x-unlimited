@@ -1369,14 +1369,14 @@ const server = http.createServer(async (req, res) => {
           platform: fields.platform || 'Instagram', editTypeIndex: Math.max(0, parseInt(fields.editTypeIndex) || 0),
           startSecond: Math.max(0, parseFloat(fields.startSecond) || 0), contentType: fields.contentType || 'auto', searchQuery: fields.searchQuery || '',
           minDuration: Math.min(60, Math.max(5, parseFloat(fields.minDuration) || 15)), maxDuration: Math.min(90, Math.max(5, parseFloat(fields.maxDuration) || parseFloat(fields.duration) || 20)),
-          template: fields.template || '' };
+          template: fields.template || '', name: String(fields.name || fields.campaignName || '').slice(0, 120) };
         campaignJobs.set(campId, camp);
         runCampaign(camp);
         return json(res, 202, { campaignId: campId, status: camp.status, briefName: brief.name, count: camp.count });
       } catch (e) { return json(res, 400, { error: String(e.message || e) }); }
     }
     const cm = url.pathname.match(/^\/api\/campaigns\/([a-f0-9]+)$/);
-    if (cm) { const camp = campaignJobs.get(cm[1]); if (!camp) return json(res, 404, { error: 'Campaign not found' }); return json(res, 200, { id: camp.id, status: camp.status, error: camp.error, count: camp.count, sourceCount: camp.sourceCount || null, brief: { name: camp.brief.name, artist: camp.brief.artist, songTitle: camp.brief.songTitle, hashtags: camp.brief.hashtags, endDate: camp.brief.endDate }, items: camp.items }); }
+    if (cm) { const camp = campaignJobs.get(cm[1]); if (!camp) return json(res, 404, { error: 'Campaign not found' }); return json(res, 200, { id: camp.id, status: camp.status, error: camp.error, count: camp.count, name: camp.name || '', sourceCount: camp.sourceCount || null, brief: { name: camp.brief.name, artist: camp.brief.artist, songTitle: camp.brief.songTitle, hashtags: camp.brief.hashtags, endDate: camp.brief.endDate }, items: camp.items }); }
 
     const jm = url.pathname.match(/^\/api\/jobs\/([a-f0-9]+)$/);
     if (jm) { const job = jobs.get(jm[1]); if (!job) return json(res, 404, { error: 'Job not found' }); return json(res, 200, job); }

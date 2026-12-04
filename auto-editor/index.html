@@ -75,8 +75,8 @@
   .tab.active{border-color:#ff2a4d;color:#fff;background:linear-gradient(160deg,#2a1030,#171233);box-shadow:0 0 14px rgba(255,42,77,.35)}
   #fetchBtn{background:linear-gradient(90deg,#0891b2,#2563eb);color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;font-weight:800;cursor:pointer;margin-top:10px}
   #fetchBtn:disabled{opacity:.5}
-  input[type=url]{width:100%;background:#070a12;border:1px solid #33265e;color:#e8edf5;border-radius:10px;padding:11px;font-size:15px}
-  input[type=url]:focus{outline:2px solid rgba(168,85,247,.6);border-color:#a855f7}
+  input[type=url],input[type=text]{width:100%;background:#070a12;border:1px solid #33265e;color:#e8edf5;border-radius:10px;padding:11px;font-size:15px}
+  input[type=url]:focus,input[type=text]:focus{outline:2px solid rgba(168,85,247,.6);border-color:#a855f7}
   @media (max-width:560px){.tab{min-width:44%;font-size:13px}}
 
   #go{width:100%;background:linear-gradient(90deg,#7c3aed,#ff2a4d 55%,#f97316);color:#fff;border:0;border-radius:13px;padding:16px;font-size:18px;font-weight:900;letter-spacing:.03em;cursor:pointer;box-shadow:0 0 26px rgba(255,42,77,.45),0 10px 26px rgba(0,0,0,.55);text-transform:uppercase}
@@ -128,6 +128,8 @@
   <div class="card" style="border-color:#ff2a4d;box-shadow:0 0 26px rgba(255,42,77,.25),0 12px 34px rgba(0,0,0,.5)">
     <div class="step red">🎯 Campaign Mode — Brief Link + Drive Link = Videos Ready</div>
     <p class="hint" style="margin-top:0">Bilkul WhatsApp wale system jaisa: <b>brief ka link</b> do, <b>Drive folder ka link</b> do, batao <b>kitni videos</b> chahiye — app brief ki saari requirements khud parhega (hook, cut, hashtags, tags, caption, official TikTok/Instagram audio + timing) aur har video ready-to-post bana dega.</p>
+    <label>Campaign Name (is campaign ka naam — Storage mein isi naam se save hogi)</label>
+    <input type="text" id="cmpName" placeholder="e.g. Shawang — Jamie Jones x Emmanuel Jal">
     <label>Brief Link (Artist Influence / ClipCash ya koi bhi campaign brief)</label>
     <input type="url" id="cmpBriefUrl" placeholder="https://creatorbrief.artistinfluence.com/brief/...">
     <button type="button" id="cmpReadBrief" style="background:linear-gradient(90deg,#7c3aed,#ff2a4d);color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;font-weight:800;cursor:pointer;margin-top:10px">🤖 Read Brief — AI</button>
@@ -164,6 +166,8 @@
     </div>
     <div style="height:12px"></div>
     <button type="button" id="cmpGo" style="width:100%;background:linear-gradient(90deg,#0891b2,#7c3aed 55%,#ff2a4d);color:#fff;border:0;border-radius:13px;padding:16px;font-size:18px;font-weight:900;letter-spacing:.03em;cursor:pointer;text-transform:uppercase">🚀 Campaign Start Karo — Videos Banao</button>
+    <button type="button" id="cmpSave" style="display:none;width:100%;background:linear-gradient(90deg,#05df72,#00c758);color:#04120a;border:0;border-radius:13px;padding:16px;font-size:18px;font-weight:900;letter-spacing:.03em;cursor:pointer;text-transform:uppercase;margin-top:10px">💾 Save to Storage</button>
+    <div id="cmpSaveStatus" style="font-size:15px;margin:12px 0"></div>
     <div id="cmpStatus" style="font-size:15px;margin:12px 0"></div>
     <div id="cmpResults"></div>
   </div>
@@ -454,6 +458,7 @@ $('btnModeSingle').addEventListener('click', () => showMode('single'));
 
 // ---------- V4 Campaign Mode ----------
 let cmpBriefId = null;
+let cmpCurrent = null, cmpTimer = null; // running campaign being watched (for Save to Storage)
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
 function copyText(txt, btn) {
   const done = () => { const o = btn.textContent; btn.textContent = '✅ Copied!'; setTimeout(() => btn.textContent = o, 1500); };
@@ -521,6 +526,7 @@ $('cmpGo').onclick = async () => {
   const briefUrl = $('cmpBriefUrl').value.trim(), briefText = $('cmpBriefText').value.trim();
   if (!cmpBriefId && !briefUrl && !briefText) { $('cmpStatus').innerHTML = '<span class="err">Pehle brief do — link paste karke "Read Brief" dabao, ya brief text paste karo.</span>'; return; }
   const fd = new FormData();
+  fd.append('name', $('cmpName').value.trim());
   if (cmpBriefId) fd.append('briefId', cmpBriefId); else { if (briefUrl) fd.append('briefUrl', briefUrl); if (briefText) fd.append('briefText', briefText); }
   fd.append('driveUrl', $('cmpDriveUrl').value.trim());
   fd.append('sourceUrl', $('cmpSourceUrl').value.trim());
@@ -534,6 +540,8 @@ $('cmpGo').onclick = async () => {
   try {
     const r = await fetch('/api/campaign', { method: 'POST', body: fd });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Campaign failed to start');
+    cmpCurrent = { campaignId: j.campaignId, name: $('cmpName').value.trim(), briefName: j.briefName || '', count: j.count };
+    $('cmpSave').style.display = 'block'; $('cmpSave').disabled = false; $('cmpSaveStatus').textContent = '';
     $('cmpStatus').textContent = 'Campaign chal raha hai: "' + (j.briefName || '') + '" — ' + j.count + ' videos ban rahi hain, ek ek karke neeche ayengi…';
     const timer = setInterval(async () => {
       try {
@@ -541,10 +549,42 @@ $('cmpGo').onclick = async () => {
         const done = (camp.items || []).filter(x => x.status === 'done').length;
         $('cmpStatus').textContent = 'Status: ' + camp.status + ' — ' + done + '/' + camp.count + ' videos ready' + (camp.sourceCount ? ' (folder mein kul ' + camp.sourceCount + ' videos mili)' : '');
         renderCampaign(camp);
-        if (camp.status === 'done' || camp.status === 'error') { clearInterval(timer); $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
+        if (camp.status === 'done' || camp.status === 'error') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
       } catch (e) {}
     }, 3000);
+    cmpTimer = timer;
   } catch (e) { $('cmpGo').disabled = false; $('cmpStatus').innerHTML = '<span class="err">Error: ' + esc(e.message) + '</span>'; }
+};
+// Save the running campaign into A4CHAND Auto Editor Storage (panel DB, per user).
+// After saving, the form resets so the next campaign can start right away;
+// the campaign keeps rendering on the server (browser band karne se bhi chalta rahega).
+$('cmpSave').onclick = async () => {
+  if (!cmpCurrent) return;
+  const token = localStorage.getItem('a4s_token');
+  if (!token) { $('cmpSaveStatus').innerHTML = '<span class="err">Login nahi mila — panel mein login karke dobara try karo.</span>'; return; }
+  $('cmpSave').disabled = true; $('cmpSaveStatus').textContent = 'Storage mein save ho raha hai…';
+  try {
+    const payload = { editorCampaignId: cmpCurrent.campaignId, name: cmpCurrent.name || cmpCurrent.briefName || 'Campaign',
+      briefName: cmpCurrent.briefName || '', briefUrl: $('cmpBriefUrl').value.trim(),
+      settings: { count: Number($('cmpCount').value) || 3, startSecond: Number($('cmpStart').value) || 0,
+        minDuration: Number($('cmpMin').value) || 15, maxDuration: Number($('cmpMax').value) || 20,
+        platform: $('cmpPlatform').value, contentType: $('cmpContentType').value,
+        searchQuery: $('cmpSearchQuery').value.trim(), template: $('cmpTemplate').value,
+        driveUrl: $('cmpDriveUrl').value.trim(), sourceUrl: $('cmpSourceUrl').value.trim() } };
+    // NOTE: '/api' + '/auto-editor-campaigns' on purpose — the panel proxy rewrites
+    // the literal '/api/' inside this page to the editor's own API path.
+    const r = await fetch('/api' + '/auto-editor-campaigns', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: JSON.stringify(payload) });
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Save failed');
+    if (cmpTimer) { clearInterval(cmpTimer); cmpTimer = null; }
+    cmpCurrent = null; cmpBriefId = null;
+    ['cmpName', 'cmpBriefUrl', 'cmpBriefText', 'cmpDriveUrl', 'cmpSourceUrl', 'cmpSearchQuery'].forEach(id => { $(id).value = ''; });
+    $('cmpCount').value = '3'; $('cmpStart').value = '0'; $('cmpMin').value = '15'; $('cmpMax').value = '20'; $('cmpFile').value = '';
+    $('cmpBriefBox').style.display = 'none'; $('cmpBriefStatus').innerHTML = '';
+    $('cmpResults').innerHTML = ''; $('cmpStatus').textContent = '';
+    $('cmpSave').style.display = 'none'; $('cmpSave').disabled = false;
+    $('cmpGo').disabled = false;
+    $('cmpSaveStatus').innerHTML = '✅ Storage mein save ho gaya — "<b>' + esc(j.name || '') + '</b>". Nayi campaign shuru kar sakte ho.';
+  } catch (e) { $('cmpSave').disabled = false; $('cmpSaveStatus').innerHTML = '<span class="err">Save error: ' + esc(e.message) + '</span>'; }
 };
 
 </script>

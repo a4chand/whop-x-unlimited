@@ -70900,6 +70900,30 @@ var draftOrdersTable = pgTable("draft_orders", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+// ../../lib/db/src/schema/auto-editor-campaigns.ts
+// A4CHAND Auto Editor Storage: saved campaigns, per user. The editor's own
+// campaign API has no user concept — this table owns the user mapping.
+// Videos (outputs) live on the editor's disk (ephemeral on Railway);
+// this table keeps the record + video metadata so Storage always lists
+// the campaign, even after a redeploy wipes the video files.
+var autoEditorCampaignsTable = pgTable("auto_editor_campaigns", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  name: text("name").notNull(),
+  editorCampaignId: text("editor_campaign_id").notNull(),
+  status: text("status").notNull().default("rendering"),
+  briefName: text("brief_name").notNull().default(""),
+  briefUrl: text("brief_url").notNull().default(""),
+  settings: text("settings").notNull().default("{}"),
+  videos: text("videos").notNull().default("[]"),
+  doneCount: integer("done_count").notNull().default(0),
+  totalCount: integer("total_count").notNull().default(0),
+  notified: boolean("notified").notNull().default(false),
+  error: text("error").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 // ../../lib/db/src/schema/panel-notifications.ts
 // Panel notifications: fan-out inbox. One row per (event, recipient).
 // dedupe_key is unique per recipient, so a repeated fan-out for the same
@@ -73069,6 +73093,233 @@ var draftOrders_default = (() => {
   });
   return router;
 })();
+// src/routes/auto-editor-campaigns.ts
+// A4CHAND Auto Editor Storage: saved campaigns, PER USER. A user only ever
+// sees their own campaigns — not even admins see another user's rows.
+// The editor's own campaign API has no user concept, so this panel layer
+// owns the user mapping (user_id) and proxies live status per user.
+var autoEditorCampaigns_default = (() => {
+  var router = (0, import_express9.Router)();
+  function parseJsonText(v, fallback) {
+    try {
+      var p = JSON.parse(v || "");
+      return p ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function toPublicCampaign(row, live) {
+    var settings = parseJsonText(row.settings, {});
+    var videos = parseJsonText(row.videos, []);
+    return {
+      id: row.id,
+      userId: row.userId,
+      name: row.name,
+      editorCampaignId: row.editorCampaignId,
+      status: row.status,
+      briefName: row.briefName || "",
+      briefUrl: row.briefUrl || "",
+      settings,
+      videos,
+      doneCount: row.doneCount ?? 0,
+      totalCount: row.totalCount ?? 0,
+      notified: !!row.notified,
+      error: row.error || "",
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      editorLive: live ? live.editorLive : null,
+      editorGone: live ? live.editorGone : null,
+      liveStatus: live ? live.status : null
+    };
+  }
+  router.get("/", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var rows = await db.select().from(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.userId, user.id)).orderBy(desc(autoEditorCampaignsTable.createdAt));
+      res.json(rows.map((r) => toPublicCampaign(r)));
+    } catch (err) {
+      logger.error({ err }, "Failed to list auto editor campaigns");
+      res.status(500).json({ error: "Could not load campaigns" });
+    }
+  });
+  router.post("/", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var name = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 120) : "";
+      var editorCampaignId = typeof req.body?.editorCampaignId === "string" ? req.body.editorCampaignId.trim() : "";
+      if (!name) {
+        res.status(400).json({ error: "Campaign Name is required" });
+        return;
+      }
+      if (!editorCampaignId) {
+        res.status(400).json({ error: "Campaign id is required" });
+        return;
+      }
+      var [existing] = await db.select().from(autoEditorCampaignsTable).where(and(eq(autoEditorCampaignsTable.userId, user.id), eq(autoEditorCampaignsTable.editorCampaignId, editorCampaignId)));
+      if (existing) {
+        res.status(200).json(toPublicCampaign(existing));
+        return;
+      }
+      var settings = req.body?.settings && typeof req.body.settings === "object" ? req.body.settings : {};
+      var totalCount = Number(settings.count) || 0;
+      var [row] = await db.insert(autoEditorCampaignsTable).values({
+        userId: user.id,
+        name,
+        editorCampaignId,
+        status: "rendering",
+        briefName: typeof req.body?.briefName === "string" ? req.body.briefName.slice(0, 200) : "",
+        briefUrl: typeof req.body?.briefUrl === "string" ? req.body.briefUrl.slice(0, 500) : "",
+        settings: JSON.stringify(settings),
+        videos: "[]",
+        doneCount: 0,
+        totalCount,
+        notified: false,
+        error: ""
+      }).returning();
+      res.status(201).json(toPublicCampaign(row));
+    } catch (err) {
+      logger.error({ err }, "Failed to save auto editor campaign");
+      res.status(500).json({ error: "Could not save campaign" });
+    }
+  });
+  router.get("/:id", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid campaign id" });
+        return;
+      }
+      var [row] = await db.select().from(autoEditorCampaignsTable).where(and(eq(autoEditorCampaignsTable.id, id), eq(autoEditorCampaignsTable.userId, user.id)));
+      if (!row) {
+        res.status(404).json({ error: "Campaign not found" });
+        return;
+      }
+      var live = { editorLive: false, editorGone: false, status: null };
+      try {
+        var camp = await fetchEditorCampaign(row.editorCampaignId);
+        if (camp === null) live.editorGone = true;
+        else {
+          live.editorLive = true;
+          live.status = camp.status;
+        }
+      } catch {
+        live.editorLive = false;
+      }
+      res.json(toPublicCampaign(row, live));
+    } catch (err) {
+      logger.error({ err }, "Failed to load auto editor campaign");
+      res.status(500).json({ error: "Could not load campaign" });
+    }
+  });
+  router.delete("/:id", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid campaign id" });
+        return;
+      }
+      var [existing] = await db.select().from(autoEditorCampaignsTable).where(and(eq(autoEditorCampaignsTable.id, id), eq(autoEditorCampaignsTable.userId, user.id)));
+      if (!existing) {
+        res.status(404).json({ error: "Campaign not found" });
+        return;
+      }
+      await db.delete(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.id, id));
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Failed to delete auto editor campaign");
+      res.status(500).json({ error: "Could not delete campaign" });
+    }
+  });
+  return router;
+})();
+async function ensureAutoEditorCampaigns() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "auto_editor_campaigns" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "name" text NOT NULL,
+          "editor_campaign_id" text NOT NULL,
+          "status" text DEFAULT 'rendering' NOT NULL,
+          "brief_name" text DEFAULT '' NOT NULL,
+          "brief_url" text DEFAULT '' NOT NULL,
+          "settings" text DEFAULT '{}' NOT NULL,
+          "videos" text DEFAULT '[]' NOT NULL,
+          "done_count" integer DEFAULT 0 NOT NULL,
+          "total_count" integer DEFAULT 0 NOT NULL,
+          "notified" boolean DEFAULT false NOT NULL,
+          "error" text DEFAULT '' NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure auto_editor_campaigns table");
+  }
+}
+// A4CHAND Auto Editor Storage: completion watcher. Polls the vendored editor
+// (local child process, port 5002) for saved campaigns still rendering.
+// When ALL of a campaign's videos are done it inserts ONE panel_notifications
+// row for the owner only (section "auto-editors", kind "campaign-ready") —
+// the panel APK's NotifyService polls /api/notifications and posts it as a
+// PHONE notification, and chatV2PushToUsers attempts the FCM/data push
+// (no-op without FCM config). Rows are the pending queue: if the phone/app
+// was off, the notification is delivered as soon as the app polls again.
+const AUTO_EDITOR_PORT = Number(process.env.AUTO_EDITOR_PORT || 5002);
+function autoEditorVideoList(camp) {
+  return (camp.items || []).filter((x) => x && x.status === "done" && x.output).map((x) => ({
+    index: x.index ?? 0,
+    status: x.status,
+    output: String(x.output).replace(/^\/outputs\//, "/auto-editor-app/outputs/"),
+    durationSeconds: x.durationSeconds ?? null,
+    title: x.title || "",
+    captionBlock: x.captionBlock || "",
+    sourceName: x.sourceName || ""
+  }));
+}
+async function fetchEditorCampaign(editorId) {
+  const res = await fetch(`http://127.0.0.1:${AUTO_EDITOR_PORT}/api/campaigns/${encodeURIComponent(editorId)}`, { signal: AbortSignal.timeout(10000) });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Editor status ${res.status}`);
+  return res.json();
+}
+async function autoEditorTick() {
+  try {
+    const rows = await db.select().from(autoEditorCampaignsTable).where(inArray(autoEditorCampaignsTable.status, ["queued", "rendering"]));
+    for (const row of rows) {
+      try {
+        const camp = await fetchEditorCampaign(row.editorCampaignId);
+        if (camp === null) {
+          await db.update(autoEditorCampaignsTable).set({ status: "interrupted", error: "Editor restart ho gaya (redeploy) — is campaign ki videos server se khatam ho gayi. Campaign record Storage mein saved hai.", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+          continue;
+        }
+        const videos = autoEditorVideoList(camp);
+        const doneCount = videos.length;
+        if (camp.status === "done") {
+          await db.update(autoEditorCampaignsTable).set({ status: "done", videos: JSON.stringify(videos), doneCount, updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+          if (!row.notified) {
+            await notifyPanelUsers({ section: "auto-editors", kind: "campaign-ready", title: `✅ Aapki videos ready hain! "${row.name}" complete ho gaya hai — Auto Editor se aapki saari videos tayyar hain.`, body: `${doneCount}/${row.totalCount || camp.count || doneCount} videos ready — Storage mein dekho aur download karo.`, itemName: row.name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-ready:${row.id}`, recipientIds: [row.userId] });
+            await db.update(autoEditorCampaignsTable).set({ notified: true }).where(eq(autoEditorCampaignsTable.id, row.id));
+          }
+        } else if (camp.status === "error") {
+          await db.update(autoEditorCampaignsTable).set({ status: "error", videos: JSON.stringify(videos), doneCount, error: camp.error || "Campaign failed", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+        } else {
+          await db.update(autoEditorCampaignsTable).set({ videos: JSON.stringify(videos), doneCount, updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+        }
+      } catch (err) {
+        logger.warn({ err, id: row.id }, "Auto Editor watcher: status check failed");
+      }
+    }
+  } catch (err) {
+    logger.error({ err }, "Auto Editor watcher tick error");
+  }
+}
+function startAutoEditorWatcher() {
+  logger.info("Auto Editor Storage watcher started — tick every 30s");
+  autoEditorTick();
+  setInterval(autoEditorTick, 3e4);
+}
 async function ensureDraftOrders() {
   try {
     await db.execute(sql`
@@ -75263,6 +75514,7 @@ router9.use("/editors", editors_default);
 router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
 router9.use("/draft-orders", draftOrders_default);
+router9.use("/auto-editor-campaigns", autoEditorCampaigns_default);
 router9.use("/notifications", notifications_default);
 router9.use("/chat-v2", chatV2_default);
 router9.use("/channels", channels_default);
@@ -75347,9 +75599,11 @@ app_default.listen(port, async (err) => {
   await ensureSlotsItems();
   await ensureApprovedSlotsItems();
   await ensureDraftOrders();
+  await ensureAutoEditorCampaigns();
   await ensurePanelNotifications();
   await ensureChatV2();
   startExecutor();
+  startAutoEditorWatcher();
 });
 /*! Bundled license information:
 
