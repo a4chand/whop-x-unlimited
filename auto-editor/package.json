@@ -1,0 +1,15 @@
+{
+  "dependencies": {},
+  "description": "A4 Auto Editor \u2014 Campaign Mode: give a brief link + Drive folder, get N requirement-based edited videos with a ready-to-post pack (title, official audio link + timing, one copy-paste caption block). Plus single-video Ultra editing from upload / YouTube / Drive / any link.",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "a4-auto-editor",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "type": "commonjs",
+  "version": "5.0.0"
+}
