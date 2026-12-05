@@ -147,6 +147,64 @@ export function campaignFolderName(campaignName, createdAt) {
   return `${sanitizeDriveName(campaignName)} — ${date}`;
 }
 
+// Create a resumable upload SESSION (init only — no bytes). The caller PUTs
+// the file to the returned sessionUrl in chunks, DIRECTLY to Google, so the
+// bytes never pass through Railway (no 502 on large uploads). The session URL
+// is an opaque capability — no auth header needed on the PUTs.
+export async function createResumableSession(accessToken, { name, mimeType, size, parents }) {
+  const init = await fetch(`${uploadBase()}/files?uploadType=resumable`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "X-Upload-Content-Type": mimeType,
+      "X-Upload-Content-Length": String(size),
+    },
+    body: JSON.stringify({ name, mimeType, parents }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!init.ok) {
+    const t = await init.text().catch(() => "");
+    throw new Error(`Drive upload init failed (${init.status}): ${t.slice(0, 200)}`);
+  }
+  const sessionUrl = init.headers.get("location");
+  if (!sessionUrl) throw new Error("Drive upload init returned no session URL");
+  return { sessionUrl };
+}
+
+// Read one file's metadata (id / name / size / mimeType / parents). Used to
+// verify a browser-direct upload really finished on the uploader's Drive
+// before the panel records it. With the drive.file scope this only ever
+// sees files the app itself created.
+export async function getFileMeta(accessToken, fileId) {
+  const res = await fetch(`${apiBase()}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,parents`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    const err = new Error(`Drive file check failed (${res.status}): ${t.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// Best-effort delete of one Drive file (panel item deleted -> its Drive file
+// goes too, so the Drive does not fill with orphans). Never throws.
+export async function deleteDriveFile(accessToken, fileId) {
+  try {
+    const res = await fetch(`${apiBase()}/files/${encodeURIComponent(fileId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(20000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 // Resumable upload of a local file. One PUT with the full content (videos are
 // ~15–35MB, well within a single resumable chunk). Returns the file resource.
 export async function uploadLocalFile(accessToken, { name, mimeType, parents, filePath }) {
