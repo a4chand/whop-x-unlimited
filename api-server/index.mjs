@@ -74186,7 +74186,7 @@ var drive_default = (() => {
       const rawName = String(body.name || "file").replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 150) || "file";
       const mimeType = String(body.mimeType || "application/octet-stream");
       const size = Number(body.size);
-      if (!Number.isFinite(size) || size <= 0 || size > 2 * 1024 * 1024 * 1024) { res.status(400).json({ error: "File size galat hai (0 se 2 GB tak)" }); return; }
+      if (!Number.isFinite(size) || size <= 0) { res.status(400).json({ error: "File size galat hai" }); return; }
       // Mime check (browser kabhi kabhi APK ke liye khaali/octet-stream bhejta
       // hai — extension se bhi allow karo).
       const ext = (rawName.split(".").pop() || "").toLowerCase();
@@ -74203,32 +74203,93 @@ var drive_default = (() => {
       }
       const folderName = folder === "editors" ? "A4CHAND V2 Editors" : "A4CHAND V2 Slots";
       let lastErr = null;
+      // Har Drive ki failure ki wajah alag se rakho — user ko saaf batana hai
+      // ke KAUNSI Drive full hai / kis ka token fail hua (generic error nahi).
+      const driveFailures = [];
+      const fmtMB2 = (n) => (Number(n) / 1048576).toFixed(1) + " MB";
       for (const account of accounts) {
         try {
           const token = await getDriveAccessTokenForAccount(account);
-          if (!token) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); continue; }
+          if (!token) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); driveFailures.push({ email: account.drive_email || "", reason: "token refresh nahi hua" }); continue; }
           // Quota check (best-effort): jagah kam ho to agla Drive try karo.
           try {
             const q = await driveLib.fetchDriveQuota(token);
             if (q.limit) {
               const remaining = BigInt(q.limit) - BigInt(q.usage || "0");
-              if (remaining < BigInt(size)) { lastErr = new Error("Drive full hai — jagah nahi hai"); continue; }
+              if (remaining < BigInt(Math.floor(size))) { lastErr = new Error("Drive full hai — jagah nahi hai"); driveFailures.push({ email: account.drive_email || "", reason: "full", remainingMB: fmtMB2(remaining) }); continue; }
             }
           } catch { /* quota na mile to bhi try karo */ }
           const folderId = await driveLib.findOrCreateFolder(token, folderName, null);
-          const sess = await driveLib.createResumableSession(token, { name: rawName, mimeType, size, parents: [folderId] });
+          // Session banao — 401 aaye to token stale race hai: ek dafa force
+          // refresh karke dobara try karo, phir hi haar mano.
+          let sess = null;
+          try {
+            sess = await driveLib.createResumableSession(token, { name: rawName, mimeType, size, parents: [folderId] });
+          } catch (sessErr) {
+            if (/\(401\)/.test(String(sessErr.message || ""))) {
+              logger.warn({ account: account.drive_email }, "Drive upload-session 401 — force token refresh, retry once");
+              const t2 = await driveLib.refreshAccessToken({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, refreshToken: account.refresh_token });
+              await db.execute(sql`UPDATE "drive_accounts" SET "access_token" = ${t2.accessToken}, "access_token_expires_at" = ${new Date(Date.now() + (t2.expiresIn || 3600) * 1000).toISOString()}, "refresh_token" = ${t2.refreshToken || account.refresh_token}, "updated_at" = now() WHERE "id" = ${account.id}`);
+              sess = await driveLib.createResumableSession(t2.accessToken, { name: rawName, mimeType, size, parents: [folderId] });
+            } else { throw sessErr; }
+          }
           res.json({ sessionUrl: sess.sessionUrl, driveAccountId: account.id, driveAccountEmail: account.drive_email || "", folderId, folderName });
           return;
         } catch (err) {
           lastErr = err;
+          if (!driveFailures.some((f) => f.email === (account.drive_email || ""))) driveFailures.push({ email: account.drive_email || "", reason: String(err.message || err).slice(0, 120) });
           logger.warn({ err, account: account.drive_email }, "Drive upload-session failed on one account, trying next");
         }
       }
-      res.status(502).json({ error: "Google Drive upload session nahi ban saki — " + (lastErr ? String(lastErr.message || lastErr).slice(0, 200) : "saaray Drives full ya unavailable hain.") });
+      const fullOnes = driveFailures.filter((f) => f.reason === "full");
+      if (fullOnes.length && fullOnes.length === driveFailures.length) {
+        res.status(507).json({ error: "Drive full hai — " + fullOnes.map((f) => `${f.email || "aapki Drive"} mein sirf ${f.remainingMB || "?"} bacha hai, file ${fmtMB2(size)} ki hai`).join("; ") + " — koi aur Drive connect karo ya jagah khaali karo.", code: "drive_full", drives: driveFailures });
+        return;
+      }
+      res.status(502).json({ error: "Google Drive upload session nahi ban saki — " + (driveFailures.length ? driveFailures.map((f) => `${f.email || "Drive"}: ${f.reason}`).join("; ") : (lastErr ? String(lastErr.message || lastErr).slice(0, 200) : "saaray Drives full ya unavailable hain.")), code: "drive_session_failed", drives: driveFailures });
     } catch (err) {
       logger.error({ err }, "Drive upload-session failed");
       res.status(500).json({ error: "Drive upload session nahi ban saki" });
     }
+  });
+  // Relay chunk (2026-12-05): browser se Google seedha na khule (carrier /
+  // network path issue) to chunk panel server se hokar Google jata hai —
+  // aakhri sahara, sirf tab jab direct PUT ki saari koshishen fail hon.
+  // Bytes stream hote hain (buffer nahi) aur chunk 8MB se zyada nahi hota.
+  // Session URL allowlist hai — sirf Google ke resumable upload endpoint
+  // (ya test mein configured mock base) par PUT hota hai, kahin aur nahi.
+  router.post("/relay-chunk", requireAuth, async (req, res) => {
+    try {
+      const sessionUrl = String(req.query.session || "");
+      const start = Number(req.query.start), end = Number(req.query.end), total = Number(req.query.total);
+      const mime = String(req.query.mime || "application/octet-stream");
+      if (!driveLib.isAllowedUploadSessionUrl(sessionUrl)) { res.status(400).json({ error: "Session URL galat hai" }); return; }
+      if (![start, end, total].every(Number.isFinite) || start < 0 || end <= start || end > total || total <= 0 || end - start > 8 * 1024 * 1024) { res.status(400).json({ error: "Chunk range galat hai" }); return; }
+      const len = Number(req.headers["content-length"] || 0);
+      if (len !== end - start) { res.status(400).json({ error: "Chunk size mismatch hai" }); return; }
+      const put = await fetch(sessionUrl, {
+        method: "PUT",
+        headers: { "Content-Type": mime, "Content-Range": `bytes ${start}-${end - 1}/${total}`, "X-A4CHAND-Relay": "1" },
+        body: req,
+        duplex: "half",
+        signal: AbortSignal.timeout(180000),
+      });
+      const text = await put.text();
+      logger.info({ userId: req.user.id, start, end, total, googleStatus: put.status }, "Drive relay-chunk");
+      res.json({ status: put.status, range: put.headers.get("range") || "", body: text.slice(0, 2048) });
+    } catch (err) {
+      logger.warn({ err, userId: req.user ? req.user.id : null }, "Drive relay-chunk failed");
+      res.status(502).json({ error: "Relay fail ho gaya: " + String(err.message || err).slice(0, 200) });
+    }
+  });
+  // Browser upload diagnostics — frontend har failure ka asal step/status
+  // yahan bhejta hai taake Railway logs mein asal wajah nazar aaye.
+  router.post("/upload-diag", requireAuth, async (req, res) => {
+    try {
+      const b = req.body || {};
+      logger.warn({ userId: req.user.id, file: String(b.file || "").slice(0, 120), size: Number(b.size) || 0, diag: Array.isArray(b.diag) ? b.diag.slice(0, 20) : [] }, "Drive upload diag (browser)");
+    } catch { /* diag kabhi upload nahi rokta */ }
+    res.json({ ok: true });
   });
   router.get("/auth", requireAuth, async (req, res) => {
     try {

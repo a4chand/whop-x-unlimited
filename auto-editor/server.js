@@ -412,7 +412,7 @@ function parseMultipart(req) {
     if (!bm) return reject(new Error('Not multipart'));
     const boundary = Buffer.from('--' + (bm[1] || bm[2]));
     const chunks = []; let size = 0;
-    req.on('data', c => { size += c.length; if (size > MAX_UPLOAD) { reject(new Error('File too large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', c => { size += c.length; if (size > MAX_UPLOAD) { reject(new Error('File bahut badi hai (2 GB se zyada) — itni badi file seedha upload nahi hoti; file ko Google Drive ya Dropbox par rakho aur uska link do, ya chhoti file upload karo')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
       try {
         const body = Buffer.concat(chunks); const fields = {}; let file = null;
@@ -701,7 +701,7 @@ async function fetchSource(urlStr) {
     }
   }
   const st = fs.statSync(filePath);
-  if (st.size > MAX_FETCH) { fs.unlinkSync(filePath); throw new Error('File too large (max 2GB)'); }
+  if (st.size > MAX_FETCH) { fs.unlinkSync(filePath); throw new Error('File bahut badi hai (2 GB se zyada) — Drive/Dropbox link se do, seedha upload 2 GB tak hai'); }
   if (st.size < 1024) { fs.unlinkSync(filePath); throw new Error('Downloaded file is empty or not a video'); }
   const meta = await probe(filePath);
   if (!meta.width) { try { fs.unlinkSync(filePath); } catch {} throw new Error('Downloaded file is not a real video (ffprobe found no video stream)'); }

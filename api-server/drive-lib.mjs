@@ -184,6 +184,16 @@ export async function createResumableSession(accessToken, { name, mimeType, size
   return { sessionUrl };
 }
 
+// Session URL allowlist (relay-chunk ke liye): sirf Google ke resumable
+// upload endpoint (ya test mein configured mock base) par PUT ho — SSRF nahi.
+export function isAllowedUploadSessionUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    const base = new URL(uploadBase());
+    return u.origin === base.origin && u.pathname === base.pathname + "/files" && u.searchParams.get("uploadType") === "resumable" && !!u.searchParams.get("upload_id");
+  } catch { return false; }
+}
+
 // Read one file's metadata (id / name / size / mimeType / parents). Used to
 // verify a browser-direct upload really finished on the uploader's Drive
 // before the panel records it. With the drive.file scope this only ever
