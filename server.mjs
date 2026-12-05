@@ -20,7 +20,7 @@ const PORT = Number(process.env.PORT || 5000);
 const API_PORT = Number(process.env.API_PORT || 5001);
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".txt": "text/plain", ".webmanifest": "application/manifest+json", ".apk": "application/vnd.android.package-archive", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".webp": "image/webp" };
 
-if (!process.env.DATABASE_URL) { console.error("ERROR: DATABASE_URL must be set, e.g. postgres://whopx:PASSWORD@localhost:5432/whopx"); process.exit(1); }
+if (!process.env.DATABASE_URL) { console.error("ERROR: DATABASE_URL must be set, e.g. postgres://a4chand:PASSWORD@localhost:5432/a4chand"); process.exit(1); }
 if (!process.env.SESSION_SECRET) { console.error("ERROR: SESSION_SECRET must be set to a long random string"); process.exit(1); }
 
 const api = spawn("node", ["--enable-source-maps", path.join(DIR, "api-server", "index.mjs")], {
@@ -33,10 +33,32 @@ api.on("exit", (c) => { console.error("API server exited with code", c); process
 // (same pattern as the /api proxy above). The editor is additive: if it
 // exits, the panel keeps running and /auto-editor-app/* answers 502.
 const EDITOR_PORT = Number(process.env.AUTO_EDITOR_PORT || 5002);
-const editor = spawn("node", [path.join(DIR, "auto-editor", "server.js")], {
-  env: { ...process.env, PORT: String(EDITOR_PORT) }, stdio: "inherit",
-});
-editor.on("exit", (c) => { console.error("Auto Editor server exited with code", c); });
+// Editor crash par auto-recover: editor band ho to usay dobara start karo
+// (backoff ke saath, zyada se zyada 10 baar) — taake ek crash ke baad
+// /auto-editor-app/* hamesha ke liye 502 na ho jaye. NOTE: in-progress
+// campaigns sirf editor ki memory mein hoti hain — wo wapas nahi aati;
+// respawn sirf service ko zinda karta hai taake nayi campaigns foran start
+// ho saken, poora panel redeploy kiye baghair. (Railway redeploy/restart par
+// bhi yehi hota hai: beech wali campaign dobara start karni padti hai.)
+let editorRestarts = 0;
+let editorUpTimer = null;
+function startEditor() {
+  const editor = spawn("node", [path.join(DIR, "auto-editor", "server.js")], {
+    env: { ...process.env, PORT: String(EDITOR_PORT) }, stdio: "inherit",
+  });
+  // 60 second theek chale to crash counter reset — purani crashes na gin hon.
+  editorUpTimer = setTimeout(() => { editorRestarts = 0; }, 60000);
+  editor.on("exit", (c) => {
+    clearTimeout(editorUpTimer);
+    console.error("Auto Editor server exited with code", c);
+    editorRestarts++;
+    if (editorRestarts > 10) { console.error("Auto Editor crashed too many times — not restarting again"); return; }
+    const delay = Math.min(30000, 2000 * editorRestarts);
+    console.error(`Auto Editor restarting in ${delay}ms (attempt ${editorRestarts})`);
+    setTimeout(startEditor, delay);
+  });
+}
+startEditor();
 
 // --- CHAND app proxy (same origin, so the iframe is allowed) ---
 const SLOTS_HOST = "analytics-tracking-dashboard.vercel.app";
@@ -182,6 +204,29 @@ function rewriteAutoEditorSetCookie(values) {
   });
 }
 
+// Google Drive fallback for finished videos: the editor 404s a video when its
+// local file is gone (Railway restart/redeploy wiped it). If that video was
+// uploaded to Drive, stream it from there instead — the same
+// /auto-editor-app/outputs/<file> URL keeps working for playback + downloads
+// in Storage and the editor page, with Range support for seeking.
+// Asks the API server (localhost, shared-secret header) for the bytes; the
+// API server only ever serves files recorded in its drive_files table.
+function driveOutputFallback(req, res, upstreamPath) {
+  const name = decodeURIComponent(upstreamPath.slice("/outputs/".length).split("?")[0].split("/").pop() || "");
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) { res.writeHead(404); res.end(); return; }
+  const headers = { "x-drive-internal": process.env.SESSION_SECRET || "" };
+  if (req.headers.range) headers.range = req.headers.range;
+  const ireq = http.request(
+    { host: "127.0.0.1", port: API_PORT, path: "/api/drive/by-output?name=" + encodeURIComponent(name), method: "GET", headers },
+    (ires) => {
+      res.writeHead(ires.statusCode, ires.headers);
+      ires.pipe(res);
+    }
+  );
+  ireq.on("error", () => { if (!res.headersSent) { res.writeHead(404); } res.end(); });
+  ireq.end();
+}
+
 // Rewrite one proxied text response. `isHtml` adds the panel-theme recolour
 // and the section title; both kinds get the /api/ + /outputs/ path rewrites
 // so the editor page talks to the proxy instead of the panel's own API.
@@ -205,12 +250,18 @@ function proxyAutoEditor(req, res, upstreamPath) {
     { host: "127.0.0.1", port: EDITOR_PORT, path: upstreamPath, method: req.method, headers },
     (pres) => {
       const outHeaders = { ...pres.headers };
-      // Allow this site to be framed by the A4CHAND panel (same origin).
+      // Allow this site to be framed by the A4CHAND V2 panel (same origin).
       delete outHeaders["x-frame-options"];
       delete outHeaders["content-security-policy"];
       delete outHeaders["content-security-policy-report-only"];
       if (outHeaders.location) outHeaders.location = rewriteAutoEditorLocation(outHeaders.location);
       if (outHeaders["set-cookie"]) outHeaders["set-cookie"] = rewriteAutoEditorSetCookie(outHeaders["set-cookie"]);
+      // Finished video whose local file is gone (restart/redeploy)? Try Drive.
+      if (upstreamPath.startsWith("/outputs/") && pres.statusCode === 404) {
+        pres.resume(); // discard the editor's 404 body; the fallback writes the response
+        driveOutputFallback(req, res, upstreamPath);
+        return;
+      }
       const type = String(outHeaders["content-type"] || "");
       const transform = type.includes("text/html") || type.includes("application/json");
       if (!transform) {
@@ -270,6 +321,16 @@ const server = http.createServer((req, res) => {
   let p = path.join(ROOT, url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname));
   if (!p.startsWith(ROOT)) { res.writeHead(403); res.end(); return; }
   if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(ROOT, "index.html"); // SPA fallback
+  // Cache policy (2026-12-04 fix): the app shell must NEVER be served stale —
+  // browsers kept an old bundle for days and Storage looked broken after a
+  // deploy. index.html / sw.js / manifest.json are always revalidated;
+  // content-hashed /assets/* files are immutable for a year.
+  const cacheControlFor = (file) => {
+    if (file.endsWith("/index.html") || file.endsWith("/sw.js") || file.endsWith("/manifest.json")) return "no-cache, no-store, must-revalidate";
+    if (file.includes("/assets/")) return "public, max-age=31536000, immutable";
+    return "no-cache";
+  };
+  const cc = cacheControlFor(p);
   // Static files (incl. /uploads/* for Editors & Updates files).
   // Range requests are honoured so tutorial videos can stream/seek.
   const size = fs.statSync(p).size;
@@ -279,11 +340,11 @@ const server = http.createServer((req, res) => {
     const start = startS ? Number(startS) : 0;
     const end = endS ? Math.min(Number(endS), size - 1) : size - 1;
     if (start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
-    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1, "permissions-policy": "camera=(self), microphone=(self)" });
+    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1, "cache-control": cc, "permissions-policy": "camera=(self), microphone=(self)" });
     fs.createReadStream(p, { start, end }).pipe(res);
     return;
   }
-  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "permissions-policy": "camera=(self), microphone=(self)" });
+  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "cache-control": cc, "permissions-policy": "camera=(self), microphone=(self)" });
   fs.createReadStream(p).pipe(res);
 });
 server.listen(PORT, "0.0.0.0", () => console.log(`A4CHAND V2 running at http://localhost:${PORT}  (API on ${API_PORT})`));

@@ -73129,7 +73129,8 @@ var autoEditorCampaigns_default = (() => {
       updatedAt: row.updatedAt,
       editorLive: live ? live.editorLive : null,
       editorGone: live ? live.editorGone : null,
-      liveStatus: live ? live.status : null
+      liveStatus: live ? live.status : null,
+      liveDetail: live ? live.detail || null : null
     };
   }
   router.get("/", requireAuth, async (req, res) => {
@@ -73176,7 +73177,18 @@ var autoEditorCampaigns_default = (() => {
         notified: false,
         error: ""
       }).returning();
+      // Respond FIRST, then fan the save notification out in the background.
+      // The notification used to be awaited before responding — any slowdown
+      // there (cold DB, push fan-out) delayed the save itself, and on Railway
+      // a slow save hits the proxy timeout ("Application failed to respond").
+      // The row is already committed, so the client gets 201 immediately.
       res.status(201).json(toPublicCampaign(row));
+      // Notify the owner on SAVE too (user asked: notification on save as well
+      // as on completion). No actorUser here — notifyPanelUsers excludes the
+      // actor, and the owner IS the recipient. Never breaks the save.
+      notifyPanelUsers({ section: "auto-editors", kind: "campaign-saved", title: `💾 "${name}" Storage mein save ho gayi — videos ready hote hi batayenge.`, body: `Campaign "${name}" save ho gayi — Storage mein dekho.`, itemName: name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-saved:${row.id}`, recipientIds: [user.id] }).catch((notifyErr) => {
+        logger.warn({ err: notifyErr }, "Auto Editor save notification failed (save itself succeeded)");
+      });
     } catch (err) {
       logger.error({ err }, "Failed to save auto editor campaign");
       res.status(500).json({ error: "Could not save campaign" });
@@ -73195,13 +73207,33 @@ var autoEditorCampaigns_default = (() => {
         res.status(404).json({ error: "Campaign not found" });
         return;
       }
-      var live = { editorLive: false, editorGone: false, status: null };
+      var live = { editorLive: false, editorGone: false, status: null, detail: null };
       try {
         var camp = await fetchEditorCampaign(row.editorCampaignId);
         if (camp === null) live.editorGone = true;
         else {
           live.editorLive = true;
           live.status = camp.status;
+          live.detail = {
+            audios: camp.audios || (camp.brief && camp.brief.audios) || [],
+            driveUrl: camp.driveUrl || "",
+            sourceUrl: camp.sourceUrl || "",
+            startSecond: camp.startSecond ?? 0,
+            minDuration: camp.minDuration,
+            maxDuration: camp.maxDuration,
+            platform: camp.platform || "",
+            contentType: camp.contentType || "",
+            searchQuery: camp.searchQuery || "",
+            template: camp.template || "",
+            editTypeIndex: camp.editTypeIndex ?? 0,
+            editType: ((camp.editTypes || [])[camp.editTypeIndex || 0]) || "",
+            artist: camp.artist || (camp.brief && camp.brief.artist) || "",
+            songTitle: camp.songTitle || (camp.brief && camp.brief.songTitle) || "",
+            hashtags: (camp.brief && camp.brief.hashtags) || [],
+            tags: (camp.brief && camp.brief.tags) || [],
+            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, outputSize: it.outputSize ?? null, music: it.music || null, sourceName: it.sourceName || "", durationSeconds: it.durationSeconds ?? null, audioApplied: !!it.audioApplied, audioNote: it.audioNote || "", error: it.error || "", mixedFrom: it.mixedFrom || [] }))
+          };
+          live.detail.items = await withDriveInfo(row.editorCampaignId, live.detail.items);
         }
       } catch {
         live.editorLive = false;
@@ -73226,6 +73258,8 @@ var autoEditorCampaigns_default = (() => {
         return;
       }
       await db.delete(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.id, id));
+      // Best-effort: delete the editor's campaign + its video files too.
+      try { await deleteEditorCampaign(existing.editorCampaignId); } catch (delErr) { logger.warn({ err: delErr, id }, "Auto Editor delete: editor campaign cleanup failed (row deleted)"); }
       res.json({ ok: true });
     } catch (err) {
       logger.error({ err }, "Failed to delete auto editor campaign");
@@ -73272,10 +73306,16 @@ function autoEditorVideoList(camp) {
     index: x.index ?? 0,
     status: x.status,
     output: String(x.output).replace(/^\/outputs\//, "/auto-editor-app/outputs/"),
+    outputSize: x.outputSize ?? null,
     durationSeconds: x.durationSeconds ?? null,
     title: x.title || "",
     captionBlock: x.captionBlock || "",
-    sourceName: x.sourceName || ""
+    sourceName: x.sourceName || "",
+    music: x.music || null,
+    audioApplied: !!x.audioApplied,
+    audioNote: x.audioNote || "",
+    error: x.error || "",
+    mixedFrom: x.mixedFrom || []
   }));
 }
 async function fetchEditorCampaign(editorId) {
@@ -73283,6 +73323,10 @@ async function fetchEditorCampaign(editorId) {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Editor status ${res.status}`);
   return res.json();
+}
+async function deleteEditorCampaign(editorId) {
+  const res = await fetch(`http://127.0.0.1:${AUTO_EDITOR_PORT}/api/campaigns/${encodeURIComponent(editorId)}`, { method: "DELETE", signal: AbortSignal.timeout(10000) });
+  if (!res.ok && res.status !== 404) throw new Error(`Editor delete status ${res.status}`);
 }
 async function autoEditorTick() {
   try {
@@ -73294,7 +73338,7 @@ async function autoEditorTick() {
           await db.update(autoEditorCampaignsTable).set({ status: "interrupted", error: "Editor restart ho gaya (redeploy) — is campaign ki videos server se khatam ho gayi. Campaign record Storage mein saved hai.", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
           continue;
         }
-        const videos = autoEditorVideoList(camp);
+        const videos = await withDriveInfo(row.editorCampaignId, autoEditorVideoList(camp));
         const doneCount = videos.length;
         if (camp.status === "done") {
           await db.update(autoEditorCampaignsTable).set({ status: "done", videos: JSON.stringify(videos), doneCount, updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
@@ -73302,6 +73346,8 @@ async function autoEditorTick() {
             await notifyPanelUsers({ section: "auto-editors", kind: "campaign-ready", title: `✅ Aapki videos ready hain! "${row.name}" complete ho gaya hai — Auto Editor se aapki saari videos tayyar hain.`, body: `${doneCount}/${row.totalCount || camp.count || doneCount} videos ready — Storage mein dekho aur download karo.`, itemName: row.name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-ready:${row.id}`, recipientIds: [row.userId] });
             await db.update(autoEditorCampaignsTable).set({ notified: true }).where(eq(autoEditorCampaignsTable.id, row.id));
           }
+        } else if (camp.status === "partial") {
+          await db.update(autoEditorCampaignsTable).set({ status: "error", videos: JSON.stringify(videos), doneCount, error: camp.error || (doneCount + "/" + (row.totalCount || camp.count || doneCount) + " videos ready — baaki fail ho gayin"), updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
         } else if (camp.status === "error") {
           await db.update(autoEditorCampaignsTable).set({ status: "error", videos: JSON.stringify(videos), doneCount, error: camp.error || "Campaign failed", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
         } else {
@@ -73320,6 +73366,534 @@ function startAutoEditorWatcher() {
   autoEditorTick();
   setInterval(autoEditorTick, 3e4);
 }
+// ---------------------------------------------------------------------------
+// Google Drive backup for Auto Editor finished videos (main panel only).
+// Finished videos auto-upload to the user's own Google Drive the moment they
+// are ready: folder "A4CHAND Auto Editor" -> "Campaign Name — date" ->
+// "Video 1.mp4", "Video 2.mp4", ... + a "Video N.txt" title/caption sheet.
+// The Drive API client lives in ./drive-lib.mjs (plain Node, zero npm deps);
+// this section only wires it to Neon (tokens + file map), the OAuth web
+// flow, the upload watcher, and the post-restart download fallback.
+// Files stay PRIVATE (drive.file scope — the app only ever sees files it
+// created itself; no "Anyone with the link" needed). Ready videos survive a
+// Railway restart because they live on Drive; in-progress rendering is still
+// lost on restart (in-memory editor state) — that limit is unchanged.
+// One-time connect (done by the user himself): Google Cloud OAuth client
+// (GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET as Railway vars,
+// redirect https://<panel>/api/drive/callback, consent screen in Production
+// so the refresh token does not expire after 7 days) -> panel Auto Editors
+// page -> "Connect Google Drive" -> sign in as aymen4chand@gmail.com -> Allow.
+// ---------------------------------------------------------------------------
+import * as driveLib from "./drive-lib.mjs";
+const DRIVE_ROOT_FOLDER = "A4CHAND Auto Editor";
+const driveOAuthStates = new Map();
+const driveRefreshInflight = new Map();
+const driveUploading = new Set();
+let driveTickRunning = false;
+function driveRedirectUri() {
+  if (process.env.GOOGLE_DRIVE_REDIRECT_URI) return process.env.GOOGLE_DRIVE_REDIRECT_URI;
+  const host = process.env.RAILWAY_PUBLIC_DOMAIN || "a4chand-v2-production.up.railway.app";
+  return `https://${host}/api/drive/callback`;
+}
+function driveClientConfig() {
+  const clientId = process.env.GOOGLE_DRIVE_CLIENT_ID || "";
+  const clientSecret = process.env.GOOGLE_DRIVE_CLIENT_SECRET || "";
+  return { configured: !!(clientId && clientSecret), clientId, clientSecret, redirectUri: driveRedirectUri() };
+}
+async function ensureDriveTables() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "drive_tokens" (
+          "user_id" integer PRIMARY KEY NOT NULL,
+          "refresh_token" text NOT NULL,
+          "access_token" text DEFAULT '' NOT NULL,
+          "access_token_expires_at" timestamp with time zone,
+          "drive_email" text DEFAULT '' NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    // Multi-Drive: har user jitne marzi Google Drive accounts connect kar sakta
+    // hai (ek FULL ho jaye to doosra). drive_tokens legacy table hai — uski rows
+    // yahan ek dafa migrate hoti hain (neeche), purani single-account wali
+    // connect barkarar rehti hai.
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "drive_accounts" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "drive_email" text DEFAULT '' NOT NULL,
+          "refresh_token" text NOT NULL,
+          "access_token" text DEFAULT '' NOT NULL,
+          "access_token_expires_at" timestamp with time zone,
+          "label" text DEFAULT '' NOT NULL,
+          "is_default" boolean DEFAULT false NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+          CONSTRAINT "drive_accounts_user_email_unique" UNIQUE ("user_id", "drive_email")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "drive_files" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "editor_campaign_id" text NOT NULL,
+          "campaign_name" text DEFAULT '' NOT NULL,
+          "video_index" integer DEFAULT 0 NOT NULL,
+          "video_title" text DEFAULT '' NOT NULL,
+          "output_name" text DEFAULT '' NOT NULL,
+          "drive_file_id" text DEFAULT '' NOT NULL,
+          "drive_link" text DEFAULT '' NOT NULL,
+          "drive_folder_id" text DEFAULT '' NOT NULL,
+          "size_bytes" bigint,
+          "status" text DEFAULT 'pending' NOT NULL,
+          "error" text DEFAULT '' NOT NULL,
+          "attempts" integer DEFAULT 0 NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+          CONSTRAINT "drive_files_campaign_video_unique" UNIQUE ("editor_campaign_id", "video_index")
+        )`);
+    // drive_files CREATE ke BAAD hi column add karo — fresh DB par pehle
+    // ALTER chala to poora ensureDriveTables fail ho jata hai.
+    await db.execute(sql`ALTER TABLE "drive_files" ADD COLUMN IF NOT EXISTS "drive_account_email" text DEFAULT '' NOT NULL`);
+    // One-time migration: legacy drive_tokens -> drive_accounts (idempotent).
+    try {
+      await db.execute(sql`INSERT INTO "drive_accounts" ("user_id", "drive_email", "refresh_token", "access_token", "access_token_expires_at", "created_at", "updated_at") SELECT "user_id", "drive_email", "refresh_token", "access_token", "access_token_expires_at", "created_at", "updated_at" FROM "drive_tokens" ON CONFLICT ("user_id", "drive_email") DO NOTHING`);
+      const users = await db.execute(sql`SELECT DISTINCT "user_id" FROM "drive_accounts"`);
+      for (const u of (users.rows || [])) {
+        const d = await db.execute(sql`SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${u.user_id} AND "is_default" = true LIMIT 1`);
+        if (!d.rows || !d.rows.length) {
+          await db.execute(sql`UPDATE "drive_accounts" SET "is_default" = true WHERE "id" = (SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${u.user_id} ORDER BY "id" ASC LIMIT 1)`);
+        }
+      }
+    } catch (migErr) {
+      logger.warn({ err: migErr }, "Drive accounts migration skipped");
+    }
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure Google Drive tables");
+  }
+}
+async function getDriveTokenRow(userId) {
+  const r = await db.execute(sql`SELECT * FROM "drive_tokens" WHERE "user_id" = ${userId} LIMIT 1`);
+  return (r.rows && r.rows[0]) || null;
+}
+async function saveDriveTokens(userId, { refreshToken, accessToken, expiresIn, email }) {
+  const expiresAt = new Date(Date.now() + Math.max(60, Number(expiresIn) || 3600) * 1000);
+  await db.execute(sql`INSERT INTO "drive_tokens" ("user_id", "refresh_token", "access_token", "access_token_expires_at", "drive_email", "created_at", "updated_at") VALUES (${userId}, ${refreshToken}, ${accessToken}, ${expiresAt.toISOString()}, ${email || ""}, now(), now()) ON CONFLICT ("user_id") DO UPDATE SET "refresh_token" = EXCLUDED."refresh_token", "access_token" = EXCLUDED."access_token", "access_token_expires_at" = EXCLUDED."access_token_expires_at", "drive_email" = EXCLUDED."drive_email", "updated_at" = now()`);
+}
+// ---- Multi-Drive accounts (har user: jitne marzi Drive accounts) ----
+// Default account pehle, phir baaki puranay se naye ki tartib mein.
+async function getDriveAccounts(userId) {
+  const r = await db.execute(sql`SELECT * FROM "drive_accounts" WHERE "user_id" = ${userId} ORDER BY "is_default" DESC, "id" ASC`);
+  return (r.rows || []);
+}
+async function getDriveAccountRow(accountId, userId) {
+  const r = await db.execute(sql`SELECT * FROM "drive_accounts" WHERE "id" = ${accountId} AND "user_id" = ${userId} LIMIT 1`);
+  return (r.rows && r.rows[0]) || null;
+}
+async function getDefaultDriveAccount(userId) {
+  const accounts = await getDriveAccounts(userId);
+  return accounts[0] || null;
+}
+// Naya Drive connect karo ya pehle se connected email ka token update karo.
+// Pehla account khud-ba-khud default banta hai; baad walay default nahi.
+async function saveDriveAccount(userId, { refreshToken, accessToken, expiresIn, email }) {
+  const expiresAt = new Date(Date.now() + Math.max(60, Number(expiresIn) || 3600) * 1000);
+  const keyEmail = (email || "").trim() || ("drive-" + randomBytes(4).toString("hex") + "@unknown");
+  const existing = await db.execute(sql`SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${userId} AND "drive_email" = ${keyEmail} LIMIT 1`);
+  if (existing.rows && existing.rows[0]) {
+    await db.execute(sql`UPDATE "drive_accounts" SET "refresh_token" = ${refreshToken}, "access_token" = ${accessToken}, "access_token_expires_at" = ${expiresAt.toISOString()}, "label" = ${email || ""}, "updated_at" = now() WHERE "id" = ${existing.rows[0].id}`);
+    return Number(existing.rows[0].id);
+  }
+  const others = await db.execute(sql`SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${userId} LIMIT 1`);
+  const isDefault = !others.rows || !others.rows.length;
+  const ins = await db.execute(sql`INSERT INTO "drive_accounts" ("user_id", "drive_email", "refresh_token", "access_token", "access_token_expires_at", "label", "is_default", "created_at", "updated_at") VALUES (${userId}, ${keyEmail}, ${refreshToken}, ${accessToken}, ${expiresAt.toISOString()}, ${email || ""}, ${isDefault}, now(), now()) RETURNING "id"`);
+  return ins.rows && ins.rows[0] ? Number(ins.rows[0].id) : null;
+}
+// Fresh access token for ONE Drive account (refreshes + persists when
+// expired). Null when not configured or not connected. Single-flight per account.
+async function getDriveAccessTokenForAccount(account) {
+  const cfg = driveClientConfig();
+  if (!cfg.configured || !account || !account.refresh_token) return null;
+  if (account.access_token && account.access_token_expires_at && new Date(account.access_token_expires_at).getTime() > Date.now() + 60000) {
+    return account.access_token;
+  }
+  const flightKey = "account:" + account.id;
+  let p = driveRefreshInflight.get(flightKey);
+  if (!p) {
+    p = (async () => {
+      try {
+        const t = await driveLib.refreshAccessToken({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, refreshToken: account.refresh_token });
+        await db.execute(sql`UPDATE "drive_accounts" SET "access_token" = ${t.accessToken}, "access_token_expires_at" = ${new Date(Date.now() + (t.expiresIn || 3600) * 1000).toISOString()}, "refresh_token" = ${t.refreshToken || account.refresh_token}, "updated_at" = now() WHERE "id" = ${account.id}`);
+        return t.accessToken;
+      } catch (err) {
+        logger.warn({ err, accountId: account.id }, "Google Drive token refresh failed");
+        return null;
+      } finally {
+        driveRefreshInflight.delete(flightKey);
+      }
+    })();
+    driveRefreshInflight.set(flightKey, p);
+  }
+  return p;
+}
+// Fresh access token for a user (refreshes + persists when expired). Null when
+// Drive is not configured or not connected. Refresh is single-flight per user.
+async function getDriveAccessToken(userId) {
+  const account = await getDefaultDriveAccount(userId);
+  if (account) return getDriveAccessTokenForAccount(account);
+  // Legacy fallback: drive_tokens row (pre-multi-Drive connect).
+  const cfg = driveClientConfig();
+  if (!cfg.configured) return null;
+  const row = await getDriveTokenRow(userId);
+  if (!row || !row.refresh_token) return null;
+  if (row.access_token && row.access_token_expires_at && new Date(row.access_token_expires_at).getTime() > Date.now() + 60000) {
+    return row.access_token;
+  }
+  let p = driveRefreshInflight.get(userId);
+  if (!p) {
+    p = (async () => {
+      try {
+        const t = await driveLib.refreshAccessToken({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, refreshToken: row.refresh_token });
+        await db.execute(sql`UPDATE "drive_tokens" SET "access_token" = ${t.accessToken}, "access_token_expires_at" = ${new Date(Date.now() + (t.expiresIn || 3600) * 1000).toISOString()}, "refresh_token" = ${t.refreshToken || row.refresh_token}, "updated_at" = now() WHERE "user_id" = ${userId}`);
+        return t.accessToken;
+      } catch (err) {
+        logger.warn({ err, userId }, "Google Drive token refresh failed");
+        return null;
+      } finally {
+        driveRefreshInflight.delete(userId);
+      }
+    })();
+    driveRefreshInflight.set(userId, p);
+  }
+  return p;
+}
+// Merge Drive info (file id / link / status) into a videos array by index.
+async function withDriveInfo(editorCampaignId, videos) {
+  try {
+    const r = await db.execute(sql`SELECT "video_index", "drive_file_id", "drive_link", "status", "error", "updated_at" FROM "drive_files" WHERE "editor_campaign_id" = ${editorCampaignId}`);
+    const byIndex = new Map((r.rows || []).map((x) => [Number(x.video_index), x]));
+    return (videos || []).map((v) => {
+      const d = byIndex.get(Number(v.index ?? 0));
+      if (!d) return v;
+      const out = { ...v, driveStatus: d.status || undefined, driveError: d.error || undefined };
+      if (d.drive_file_id) { out.driveFileId = d.drive_file_id; out.driveLink = d.drive_link || undefined; }
+      if (d.updated_at) out.driveUploadedAt = new Date(d.updated_at).toISOString();
+      return out;
+    });
+  } catch (err) {
+    logger.warn({ err }, "Drive info merge failed");
+    return videos;
+  }
+}
+async function markDriveFile(row, video, patch) {
+  const outName = String(video.output || "").split("/").pop();
+  const idx = video.index ?? 0;
+  try {
+    const r = await db.execute(sql`SELECT * FROM "drive_files" WHERE "editor_campaign_id" = ${row.editorCampaignId} AND "video_index" = ${idx} LIMIT 1`);
+    const existing = r.rows && r.rows[0];
+    if (existing) {
+      await db.execute(sql`UPDATE "drive_files" SET "status" = ${patch.status}, "drive_file_id" = ${patch.driveFileId || existing.drive_file_id || ""}, "drive_link" = ${patch.driveLink || existing.drive_link || ""}, "drive_folder_id" = ${patch.driveFolderId || existing.drive_folder_id || ""}, "drive_account_email" = ${patch.driveAccountEmail || existing.drive_account_email || ""}, "size_bytes" = ${patch.size != null ? patch.size : existing.size_bytes}, "error" = ${patch.error || ""}, "attempts" = ${Number(existing.attempts || 0) + 1}, "updated_at" = now() WHERE "id" = ${existing.id}`);
+    } else {
+      await db.execute(sql`INSERT INTO "drive_files" ("user_id", "editor_campaign_id", "campaign_name", "video_index", "video_title", "output_name", "drive_file_id", "drive_link", "drive_folder_id", "drive_account_email", "size_bytes", "status", "error", "attempts", "created_at", "updated_at") VALUES (${row.userId}, ${row.editorCampaignId}, ${row.name}, ${idx}, ${video.title || ""}, ${outName}, ${patch.driveFileId || ""}, ${patch.driveLink || ""}, ${patch.driveFolderId || ""}, ${patch.driveAccountEmail || ""}, ${patch.size != null ? patch.size : null}, ${patch.status}, ${patch.error || ""}, 1, now(), now())`);
+    }
+  } catch (err) {
+    logger.warn({ err }, "Drive: drive_files upsert failed");
+    return;
+  }
+  // Patch the stored Storage record so the video carries its Drive link.
+  try {
+    const freshRows = await db.select().from(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.id, row.id));
+    const fresh = freshRows && freshRows[0];
+    if (fresh) {
+      let videos = [];
+      try { videos = JSON.parse(fresh.videos || "[]"); } catch { videos = []; }
+      const v = videos.find((x) => (x.index ?? 0) === idx);
+      if (v) {
+        if (patch.driveFileId) { v.driveFileId = patch.driveFileId; v.driveLink = patch.driveLink; v.driveUploadedAt = new Date().toISOString(); }
+        v.driveStatus = patch.status;
+        if (patch.error) v.driveError = patch.error; else delete v.driveError;
+        await db.update(autoEditorCampaignsTable).set({ videos: JSON.stringify(videos), updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "Drive: patching campaign videos JSON failed");
+  }
+}
+// Ek video ko EK Drive account par upload karo. Kamyabi par mark done;
+// ghalti par throw (caller agla account try karta hai).
+async function uploadVideoToDriveAccount(row, video, account, accessToken) {
+  const outName = String(video.output || "").split("/").pop();
+  if (!outName) throw new Error("No output file name");
+  const localPath = path.join(globalThis.__dirname, "..", "auto-editor", "outputs", outName);
+  if (!fs.existsSync(localPath) || !fs.statSync(localPath).isFile()) {
+    await markDriveFile(row, video, { status: "lost", error: "Local file server par nahi mili (restart/redeploy ho gaya) — Drive par upload nahi ho saki." });
+    throw new Error("local file missing");
+  }
+  const folderName = driveLib.campaignFolderName(row.name, row.createdAt);
+  const rootId = await driveLib.findOrCreateFolder(accessToken, DRIVE_ROOT_FOLDER, null);
+  const folderId = await driveLib.findOrCreateFolder(accessToken, folderName, rootId);
+  const videoNo = (video.index ?? 0) + 1;
+  const up = await driveLib.uploadLocalFile(accessToken, { name: `Video ${videoNo}.mp4`, mimeType: "video/mp4", parents: [folderId], filePath: localPath });
+  try {
+    const music = video.music ? (typeof video.music === "string" ? video.music : JSON.stringify(video.music)) : "";
+    const sheet = [`Title: ${video.title || ""}`, "", "Caption:", video.captionBlock || "", "", `Music: ${music}`, `Timing: ${video.audioNote || ""}`, `Source: ${video.sourceName || ""}`, `Duration: ${video.durationSeconds ?? ""}s`, `Campaign: ${row.name}`].join("\n");
+    await driveLib.uploadTextFile(accessToken, { name: `Video ${videoNo}.txt`, parents: [folderId], text: sheet });
+  } catch (sheetErr) {
+    logger.warn({ err: sheetErr }, "Drive caption sheet upload failed (video itself uploaded)");
+  }
+  await markDriveFile(row, video, { status: "done", driveFileId: up.id, driveLink: driveLib.driveWebLink(up.id), driveFolderId: folderId, driveAccountEmail: account.drive_email || "", size: up.size || video.outputSize || null, error: "" });
+  logger.info({ campaign: row.name, video: videoNo, driveFileId: up.id, account: account.drive_email || "" }, "Auto Editor video uploaded to Google Drive");
+}
+// Har connected Drive account try karo — default pehle, phir baaki. Ek Drive
+// FULL ho jaye to agla account use hota hai; sab fail hon to ek dafa failed mark.
+async function uploadVideoToDrive(row, video) {
+  const key = `${row.editorCampaignId}:${video.index ?? 0}`;
+  if (driveUploading.has(key)) return;
+  driveUploading.add(key);
+  try {
+    const accounts = await getDriveAccounts(row.userId);
+    if (!accounts.length) {
+      // Legacy single-account connect (pre-multi-Drive) — purana rasta.
+      const accessToken = await getDriveAccessToken(row.userId);
+      if (!accessToken) return;
+      try {
+        await uploadVideoToDriveAccount(row, video, { drive_email: "" }, accessToken);
+      } catch (err) {
+        if (String(err.message || "") === "local file missing") return;
+        logger.warn({ err, campaign: row.name, index: video.index }, "Google Drive upload failed");
+        await markDriveFile(row, video, { status: "failed", error: String(err && err.message ? err.message : err).slice(0, 300) });
+      }
+      return;
+    }
+    let lastErr = null;
+    for (const account of accounts) {
+      try {
+        const accessToken = await getDriveAccessTokenForAccount(account);
+        if (!accessToken) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); continue; }
+        await uploadVideoToDriveAccount(row, video, account, accessToken);
+        return; // done — markDriveFile andar ho gaya
+      } catch (err) {
+        if (String(err.message || "") === "local file missing") return;
+        lastErr = err;
+        logger.warn({ err, campaign: row.name, index: video.index, account: account.drive_email }, "Google Drive upload failed on one account, trying next");
+        // Agla account try karo (quota/full ho ya koi aur ghalti — har account alag hai).
+      }
+    }
+    await markDriveFile(row, video, { status: "failed", error: lastErr ? String(lastErr.message || lastErr).slice(0, 300) : "Drive upload failed — saaray connected Drives full ya unavailable hain." });
+  } catch (err) {
+    logger.warn({ err, campaign: row.name, index: video.index }, "Google Drive upload failed");
+    await markDriveFile(row, video, { status: "failed", error: String(err && err.message ? err.message : err).slice(0, 300) });
+  } finally {
+    driveUploading.delete(key);
+  }
+}
+async function driveUploadTick() {
+  if (driveTickRunning) return;
+  driveTickRunning = true;
+  try {
+    const rows = await db.select().from(autoEditorCampaignsTable).orderBy(desc(autoEditorCampaignsTable.createdAt)).limit(50);
+    for (const row of rows) {
+      let videos = [];
+      try { videos = JSON.parse(row.videos || "[]"); } catch { videos = []; }
+      if (!videos.length) continue;
+      for (const video of videos) {
+        if (!video.output) continue;
+        try {
+          const r = await db.execute(sql`SELECT "id", "status", "attempts", "updated_at" FROM "drive_files" WHERE "editor_campaign_id" = ${row.editorCampaignId} AND "video_index" = ${video.index ?? 0} LIMIT 1`);
+          const ex = r.rows && r.rows[0];
+          if (ex && ex.status === "done") continue;
+          if (ex && ex.status === "lost") continue;
+          if (ex && ex.status === "failed" && Number(ex.attempts || 0) >= 5) continue;
+          if (ex && ex.status === "failed" && ex.updated_at && Date.now() - new Date(ex.updated_at).getTime() < 5 * 60 * 1000) continue;
+          await uploadVideoToDrive(row, video);
+        } catch (err) {
+          logger.warn({ err, campaign: row.name, index: video.index }, "Drive upload tick: video check failed");
+        }
+      }
+    }
+  } catch (err) {
+    logger.error({ err }, "Google Drive upload tick error");
+  } finally {
+    driveTickRunning = false;
+  }
+}
+function startDriveUploadWatcher() {
+  logger.info("Google Drive upload watcher started — tick every 30s");
+  driveUploadTick();
+  setInterval(driveUploadTick, 3e4);
+}
+var drive_default = (() => {
+  var router = (0, import_express9.Router)();
+  router.get("/status", requireAuth, async (req, res) => {
+    try {
+      const cfg = driveClientConfig();
+      const accounts = await getDriveAccounts(req.user.id);
+      // Legacy fallback: drive_tokens row (pre-multi-Drive connect).
+      let legacy = null;
+      if (!accounts.length) legacy = await getDriveTokenRow(req.user.id);
+      const def = accounts[0] || null;
+      // Har account ki asal storage (Total / Used / Remaining) Google se lo —
+      // token refresh bhi isi mein hota hai. Ek account fail ho to uska quota
+      // null rehta hai (page par "Storage info nahi mil saki" dikhega), baaqi
+      // accounts par koi asar nahi.
+      const accountsWithQuota = await Promise.all(accounts.map(async (a) => {
+        const base = { id: a.id, email: a.drive_email || "", label: a.label || a.drive_email || "", isDefault: !!a.is_default, connected: !!a.refresh_token, updatedAt: a.updated_at ? new Date(a.updated_at).toISOString() : "" };
+        try {
+          const token = await getDriveAccessTokenForAccount(a);
+          if (!token) return { ...base, quota: null };
+          const q = await driveLib.fetchDriveQuota(token);
+          return { ...base, quota: { limit: q.limit, usage: q.usage, usageInDrive: q.usageInDrive } };
+        } catch (err) {
+          logger.warn({ err, accountId: a.id }, "Drive quota fetch failed");
+          return { ...base, quota: null };
+        }
+      }));
+      res.json({
+        configured: cfg.configured,
+        connected: accounts.length > 0 || !!(legacy && legacy.refresh_token),
+        email: (def && def.drive_email) || (legacy && legacy.drive_email) || "",
+        canConnect: true,
+        accounts: accountsWithQuota,
+      });
+    } catch (err) {
+      logger.error({ err }, "Drive status failed");
+      res.status(500).json({ error: "Could not check Drive status" });
+    }
+  });
+  router.get("/auth", requireAuth, async (req, res) => {
+    try {
+      // Har user apna Drive connect kar sakta hai (sirf admin nahi).
+      const cfg = driveClientConfig();
+      if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
+      const state = randomBytes(16).toString("hex");
+      driveOAuthStates.set(state, { userId: req.user.id, expiresAt: Date.now() + 10 * 60 * 1000 });
+      const authUrl = driveLib.buildAuthUrl({ clientId: cfg.clientId, redirectUri: cfg.redirectUri, state });
+      // FIX (2026-12-04): frontend fetch (Bearer token) ko 302 Location nahi
+      // mil sakta — redirect:"manual" par response opaque-redirect hota hai aur
+      // headers khaali hote hain. JSON mode (?json=1 ya Accept: application/json)
+      // mein URL JSON mein do; plain navigation pehle jaisa 302 hi rahega.
+      const wantsJson = (req.query && (req.query.json === "1" || req.query.json === "true")) || String((req.headers && req.headers.accept) || "").includes("application/json");
+      if (wantsJson) { res.json({ url: authUrl }); return; }
+      res.redirect(authUrl);
+    } catch (err) {
+      logger.error({ err }, "Drive auth start failed");
+      res.status(500).json({ error: "Could not start Drive connect" });
+    }
+  });
+  router.get("/callback", async (req, res) => {
+    try {
+      const { code, state, error } = req.query || {};
+      if (error || !code || !state) { res.redirect("/drive-connect?drive=error"); return; }
+      const st = driveOAuthStates.get(String(state));
+      driveOAuthStates.delete(String(state));
+      if (!st || st.expiresAt < Date.now()) { res.redirect("/drive-connect?drive=error"); return; }
+      const cfg = driveClientConfig();
+      if (!cfg.configured) { res.redirect("/drive-connect?drive=error"); return; }
+      const t = await driveLib.exchangeCode({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, redirectUri: cfg.redirectUri, code: String(code) });
+      if (!t.refreshToken) { logger.warn("Drive callback: Google gave no refresh token"); res.redirect("/drive-connect?drive=error"); return; }
+      let email = "";
+      try { const u = await driveLib.fetchDriveUser(t.accessToken); email = u.email || ""; } catch { /* email is optional */ }
+      // Multi-Drive: naya account add karo (ya usi email ka token update karo).
+      // Legacy drive_tokens bhi update rakho taake purana code chalta rahe.
+      const accountId = await saveDriveAccount(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email });
+      try { await saveDriveTokens(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email }); } catch { /* legacy best-effort */ }
+      // Connect notification — sirf is user ko (actor nahi, warna
+      // notifyPanelUsers actor ko skip kar deta hai). Bell + APK push, waisa
+      // hi rasta jaisa campaign-ready notification ka hai.
+      notifyPanelUsers({ section: "drive", kind: "drive_connected", title: `✅ Google Drive connect ho gayi — ${email || "aapki Drive"} ab save ke liye tayyar hai.`, body: "Aapki videos aur data ab is Drive par save honge.", itemName: email || "", refType: "drive_account", refId: accountId, dedupeKey: `drive_connected:${accountId || st.userId}:${Date.now()}`, recipientIds: [st.userId] });
+      logger.info({ userId: st.userId, email }, "Google Drive connected");
+      res.redirect("/drive-connect?drive=connected");
+    } catch (err) {
+      logger.error({ err }, "Drive callback failed");
+      res.redirect("/drive-connect?drive=error");
+    }
+  });
+  router.post("/disconnect", requireAuth, async (req, res) => {
+    try {
+      // accountId diya ho to sirf woh Drive disconnect karo; warna saaray.
+      const body = req.body || {};
+      const accountId = body.accountId != null ? Number(body.accountId) : NaN;
+      if (Number.isFinite(accountId)) {
+        const acct = await getDriveAccountRow(accountId, req.user.id);
+        if (!acct) { res.status(404).json({ error: "Drive account nahi mila" }); return; }
+        await db.execute(sql`DELETE FROM "drive_accounts" WHERE "id" = ${accountId} AND "user_id" = ${req.user.id}`);
+        const remaining = await getDriveAccounts(req.user.id);
+        if (!remaining.length) {
+          await db.execute(sql`DELETE FROM "drive_tokens" WHERE "user_id" = ${req.user.id}`);
+        } else if (acct.is_default) {
+          // Default gaya to sab se purana baaqi account default banao.
+          await db.execute(sql`UPDATE "drive_accounts" SET "is_default" = true WHERE "id" = (SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${req.user.id} ORDER BY "id" ASC LIMIT 1)`);
+        }
+        // Disconnect notification — sirf is user ko (actor nahi).
+        notifyPanelUsers({ section: "drive", kind: "drive_disconnected", title: `⚠️ Google Drive disconnect ho gayi — ${acct.drive_email || "aapki Drive"} ab save ke liye istemal nahi hogi.`, body: "Uploads ab is Drive par nahi jayengi.", itemName: acct.drive_email || "", refType: "drive_account", refId: accountId, dedupeKey: `drive_disconnected:${accountId}:${Date.now()}`, recipientIds: [req.user.id] });
+        res.json({ ok: true });
+        return;
+      }
+      const allAccts = await getDriveAccounts(req.user.id);
+      await db.execute(sql`DELETE FROM "drive_accounts" WHERE "user_id" = ${req.user.id}`);
+      await db.execute(sql`DELETE FROM "drive_tokens" WHERE "user_id" = ${req.user.id}`);
+      for (const a of allAccts) {
+        notifyPanelUsers({ section: "drive", kind: "drive_disconnected", title: `⚠️ Google Drive disconnect ho gayi — ${a.drive_email || "aapki Drive"} ab save ke liye istemal nahi hogi.`, body: "Uploads ab is Drive par nahi jayengi.", itemName: a.drive_email || "", refType: "drive_account", refId: a.id, dedupeKey: `drive_disconnected:${a.id}:${Date.now()}`, recipientIds: [req.user.id] });
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Drive disconnect failed");
+      res.status(500).json({ error: "Could not disconnect Drive" });
+    }
+  });
+  // Kisi connected Drive ko default banao (uploads pehle usi par jati hain).
+  router.post("/default", requireAuth, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const accountId = Number(body.accountId);
+      if (!Number.isFinite(accountId)) { res.status(400).json({ error: "accountId chahiye" }); return; }
+      const acct = await getDriveAccountRow(accountId, req.user.id);
+      if (!acct) { res.status(404).json({ error: "Drive account nahi mila" }); return; }
+      await db.execute(sql`UPDATE "drive_accounts" SET "is_default" = false WHERE "user_id" = ${req.user.id}`);
+      await db.execute(sql`UPDATE "drive_accounts" SET "is_default" = true, "updated_at" = now() WHERE "id" = ${accountId} AND "user_id" = ${req.user.id}`);
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Drive set-default failed");
+      res.status(500).json({ error: "Could not set default Drive" });
+    }
+  });
+  // Internal only: server.mjs asks for a finished video's bytes by its local
+  // output name (after the editor 404s — e.g. a restart wiped the local file).
+  // Must carry x-drive-internal: SESSION_SECRET; localhost only. Only files
+  // recorded in drive_files are ever served (no arbitrary Drive access).
+  router.get("/by-output", async (req, res) => {
+    try {
+      const secret = process.env.SESSION_SECRET || "";
+      const given = String(req.headers["x-drive-internal"] || "");
+      const ok = secret && given.length === secret.length && timingSafeEqual(Buffer.from(given), Buffer.from(secret));
+      if (!ok) { res.status(401).json({ error: "Unauthorized" }); return; }
+      const name = String(req.query && req.query.name ? req.query.name : "").split("/").pop();
+      if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) { res.status(400).json({ error: "Invalid file name" }); return; }
+      const r = await db.execute(sql`SELECT "drive_file_id", "user_id", "drive_account_email" FROM "drive_files" WHERE "output_name" = ${name} AND "status" = 'done' ORDER BY "updated_at" DESC LIMIT 1`);
+      const row = r.rows && r.rows[0];
+      if (!row || !row.drive_file_id) { res.status(404).json({ error: "Not on Drive" }); return; }
+      // Jis Drive account par file upload hui thi, usi se download karo.
+      let accessToken = null;
+      if (row.drive_account_email) {
+        const accts = await getDriveAccounts(row.user_id);
+        const acct = accts.find((a) => (a.drive_email || "") === row.drive_account_email);
+        if (acct) accessToken = await getDriveAccessTokenForAccount(acct);
+      }
+      if (!accessToken) accessToken = await getDriveAccessToken(row.user_id);
+      if (!accessToken) { res.status(503).json({ error: "Drive not connected" }); return; }
+      const gres = await driveLib.downloadFileResponse(accessToken, row.drive_file_id, req.headers.range || null);
+      if (!gres.ok) { res.status(gres.status === 404 ? 404 : 502).json({ error: "Drive download failed" }); return; }
+      const headers = { "content-type": "video/mp4", "accept-ranges": "bytes", "cache-control": "private, max-age=0" };
+      if (gres.headers.get("content-length")) headers["content-length"] = gres.headers.get("content-length");
+      if (gres.headers.get("content-range")) headers["content-range"] = gres.headers.get("content-range");
+      res.writeHead(gres.status, headers);
+      if (gres.body) { for await (const chunk of gres.body) { if (!res.writableEnded) res.write(Buffer.from(chunk)); } }
+      res.end();
+    } catch (err) {
+      logger.error({ err }, "Drive by-output failed");
+      if (!res.headersSent) res.status(500).json({ error: "Drive download failed" }); else res.end();
+    }
+  });
+  return router;
+})();
 async function ensureDraftOrders() {
   try {
     await db.execute(sql`
@@ -73713,7 +74287,7 @@ async function ensureChatV2() {
           UNIQUE ("user_id", "conversation_id")
         )`);
     const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, MAIN_ADMIN_EMAIL)).limit(1);
-    const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "WHOP X Channel")).limit(1);
+        const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "WHOP X Channel")).limit(1);
     if (existingChannel) {
       await db.execute(sql`UPDATE "chat_v2_channels" SET "name" = 'A4CHAND V2 Channel' WHERE "name" = 'WHOP X Channel'`);
       logger.info("Renamed WHOP X Channel to A4CHAND V2 Channel");
@@ -75515,6 +76089,7 @@ router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
 router9.use("/draft-orders", draftOrders_default);
 router9.use("/auto-editor-campaigns", autoEditorCampaigns_default);
+router9.use("/drive", drive_default);
 router9.use("/notifications", notifications_default);
 router9.use("/chat-v2", chatV2_default);
 router9.use("/channels", channels_default);
@@ -75600,10 +76175,12 @@ app_default.listen(port, async (err) => {
   await ensureApprovedSlotsItems();
   await ensureDraftOrders();
   await ensureAutoEditorCampaigns();
+  await ensureDriveTables();
   await ensurePanelNotifications();
   await ensureChatV2();
   startExecutor();
   startAutoEditorWatcher();
+  startDriveUploadWatcher();
 });
 /*! Bundled license information:
 

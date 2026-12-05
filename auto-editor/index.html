@@ -123,6 +123,16 @@
     <button type="button" class="modeBtn" id="btnModeSingle">✂️ DUSRA EDITOR<small>Single Video Edit — ek video upload/link karo, templates + effects + captions ke saath khud edit karo</small></button>
   </div>
 
+  <!-- Google Drive backup: finished videos auto-upload to the user's Drive. -->
+  <div class="card" id="driveBar" style="border-color:#00c758">
+    <div class="step" style="color:#05df72">☁️ Google Drive — Storage Backup</div>
+    <div id="driveStatus" class="hint">Checking Drive connection…</div>
+    <div style="margin-top:10px">
+      <button type="button" id="driveConnectBtn" style="display:none;background:linear-gradient(90deg,#05df72,#00c758);color:#04120a;border:0;border-radius:10px;padding:11px 18px;font-size:15px;font-weight:800;cursor:pointer">🔗 Connect Google Drive</button>
+      <span id="driveHint" class="hint"></span>
+    </div>
+  </div>
+
   <div id="modeCampaign">
   <!-- ================= CAMPAIGN MODE ================= -->
   <div class="card" style="border-color:#ff2a4d;box-shadow:0 0 26px rgba(255,42,77,.25),0 12px 34px rgba(0,0,0,.5)">
@@ -189,7 +199,7 @@
     <div id="tab-youtube" style="display:none">
       <label>YouTube video link</label>
       <input type="url" id="urlYoutube" placeholder="https://www.youtube.com/watch?v=...">
-      <p class="hint">The server downloads it (max 720p, max 200MB) with yt-dlp.</p>
+      <p class="hint">The server downloads it (max 720p, no size limit — jitni badi file ho) with yt-dlp.</p>
     </div>
     <div id="tab-drive" style="display:none">
       <label>Google Drive public file link</label>
@@ -458,6 +468,7 @@ $('btnModeSingle').addEventListener('click', () => showMode('single'));
 
 // ---------- V4 Campaign Mode ----------
 let cmpBriefId = null;
+let cmpBrief = null; // last brief read via Read Brief — audios/artist saved with the campaign
 let cmpCurrent = null, cmpTimer = null; // running campaign being watched (for Save to Storage)
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
 function copyText(txt, btn) {
@@ -473,7 +484,7 @@ $('cmpReadBrief').onclick = async () => {
   try {
     const r = await fetch('/api/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, text }) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Brief read failed');
-    cmpBriefId = j.briefId; const b = j.brief;
+    cmpBriefId = j.briefId; const b = j.brief; cmpBrief = b;
     if (b.driveUrl && !$('cmpDriveUrl').value) $('cmpDriveUrl').value = b.driveUrl;
     const sel = $('cmpEditType'); sel.innerHTML = '';
     (b.editTypes && b.editTypes.length ? b.editTypes : [{ title: 'Auto' }]).forEach((e, i) => { const o = document.createElement('option'); o.value = i; o.textContent = e.title || ('Edit Type ' + (i + 1)); sel.appendChild(o); });
@@ -504,6 +515,7 @@ function renderCampaign(camp) {
     let h = '<div style="font-weight:900;font-size:17px;color:#fff">Video ' + (it.index + 1) + '</div>';
     h += '<div class="hint">Source: ' + esc(it.sourceName || '') + ' — Status: ' + esc(it.status) + (it.durationSeconds ? ' — Length: <b>' + it.durationSeconds + 's</b>' : '') + '</div>';
     if (it.mixedFrom && it.mixedFrom.length) h += '<div class="hint" style="margin-top:4px">🧩 Chhoti clips mix karke banayi gayi: ' + esc(it.mixedFrom.join(' + ')) + '</div>';
+    if (it.skippedSources && it.skippedSources.length) h += '<div class="hint" style="margin-top:4px">⚠️ ' + it.skippedSources.length + ' source file download nahi hui (Drive share/quota) — is liye folder ki doosri video use ki gayi.</div>';
     if (it.audioApplied) h += '<div style="margin-top:6px;color:#4ade80"><b>✅ Official audio is video par apply ho chuka hai</b> (brief ke start time se)</div>';
     else if (it.audioNote && it.status === 'done') h += '<div class="hint" style="margin-top:6px">🎵 ' + esc(it.audioNote) + '</div>';
     if (it.status === 'error') h += '<div class="err" style="margin-top:8px">' + esc(it.error || '') + '</div>';
@@ -549,7 +561,7 @@ $('cmpGo').onclick = async () => {
         const done = (camp.items || []).filter(x => x.status === 'done').length;
         $('cmpStatus').textContent = 'Status: ' + camp.status + ' — ' + done + '/' + camp.count + ' videos ready' + (camp.sourceCount ? ' (folder mein kul ' + camp.sourceCount + ' videos mili)' : '');
         renderCampaign(camp);
-        if (camp.status === 'done' || camp.status === 'error') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
+        if (camp.status === 'done' || camp.status === 'error' || camp.status === 'partial') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
       } catch (e) {}
     }, 3000);
     cmpTimer = timer;
@@ -564,19 +576,40 @@ $('cmpSave').onclick = async () => {
   if (!token) { $('cmpSaveStatus').innerHTML = '<span class="err">Login nahi mila — panel mein login karke dobara try karo.</span>'; return; }
   $('cmpSave').disabled = true; $('cmpSaveStatus').textContent = 'Storage mein save ho raha hai…';
   try {
+    // Full editor-mirror detail: fetch the live campaign so the brief's audios
+    // + every form field are stored with the campaign (old saves only had settings).
+    // NEVER let this block the save: while a video is rendering the editor can
+    // be slow to answer, and a hung save hits the Railway proxy timeout
+    // ("Application failed to respond"). 4s max — then save with the form
+    // values + brief already in memory; Storage backfills live values from
+    // the editor when the campaign is opened.
+    let live = null;
+    try {
+      const lr = await Promise.race([
+        fetch('/api/campaigns/' + cmpCurrent.campaignId),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('live fetch timeout')), 4000))
+      ]);
+      if (lr.ok) live = await lr.json();
+    } catch (e) {}
+    const editTypes = (live && live.editTypes) || (cmpBrief && cmpBrief.editTypes ? cmpBrief.editTypes.map(e => e.title || '') : []);
+    const editTypeIndex = Number($('cmpEditType').value) || 0;
     const payload = { editorCampaignId: cmpCurrent.campaignId, name: cmpCurrent.name || cmpCurrent.briefName || 'Campaign',
       briefName: cmpCurrent.briefName || '', briefUrl: $('cmpBriefUrl').value.trim(),
       settings: { count: Number($('cmpCount').value) || 3, startSecond: Number($('cmpStart').value) || 0,
         minDuration: Number($('cmpMin').value) || 15, maxDuration: Number($('cmpMax').value) || 20,
         platform: $('cmpPlatform').value, contentType: $('cmpContentType').value,
         searchQuery: $('cmpSearchQuery').value.trim(), template: $('cmpTemplate').value,
-        driveUrl: $('cmpDriveUrl').value.trim(), sourceUrl: $('cmpSourceUrl').value.trim() } };
+        driveUrl: $('cmpDriveUrl').value.trim(), sourceUrl: $('cmpSourceUrl').value.trim(),
+        audios: (live && live.audios && live.audios.length ? live.audios : (cmpBrief && cmpBrief.audios ? cmpBrief.audios : [])),
+        editType: editTypes[editTypeIndex] || editTypes[0] || '', editTypeIndex,
+        artist: (live && live.artist) || (cmpBrief && cmpBrief.artist) || '',
+        songTitle: (live && live.songTitle) || (cmpBrief && cmpBrief.songTitle) || '' } };
     // NOTE: '/api' + '/auto-editor-campaigns' on purpose — the panel proxy rewrites
     // the literal '/api/' inside this page to the editor's own API path.
     const r = await fetch('/api' + '/auto-editor-campaigns', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: JSON.stringify(payload) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Save failed');
     if (cmpTimer) { clearInterval(cmpTimer); cmpTimer = null; }
-    cmpCurrent = null; cmpBriefId = null;
+    cmpCurrent = null; cmpBriefId = null; cmpBrief = null;
     ['cmpName', 'cmpBriefUrl', 'cmpBriefText', 'cmpDriveUrl', 'cmpSourceUrl', 'cmpSearchQuery'].forEach(id => { $(id).value = ''; });
     $('cmpCount').value = '3'; $('cmpStart').value = '0'; $('cmpMin').value = '15'; $('cmpMax').value = '20'; $('cmpFile').value = '';
     $('cmpBriefBox').style.display = 'none'; $('cmpBriefStatus').innerHTML = '';
@@ -586,6 +619,106 @@ $('cmpSave').onclick = async () => {
     $('cmpSaveStatus').innerHTML = '✅ Storage mein save ho gaya — "<b>' + esc(j.name || '') + '</b>". Nayi campaign shuru kar sakte ho.';
   } catch (e) { $('cmpSave').disabled = false; $('cmpSaveStatus').innerHTML = '<span class="err">Save error: ' + esc(e.message) + '</span>'; }
 };
+
+// ---------- Open from Storage: load a saved campaign back into this editor ----------
+// Storage's Open button stores the saved campaign in localStorage ('a4s_open_campaign')
+// and navigates here. Fill the exact same form with the saved (edited) values,
+// show the saved brief, and re-attach live polling so the campaign's videos
+// show below exactly like after a fresh Campaign Start.
+(function loadSavedCampaign(){
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('a4s_open_campaign') || 'null'); } catch (e) {}
+  if (!saved) return;
+  try { localStorage.removeItem('a4s_open_campaign'); } catch (e) {}
+  const st = saved.settings || {};
+  const lv = saved.liveDetail || {};
+  const setVal = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null && v !== '') el.value = v; };
+  setVal('cmpName', saved.name);
+  setVal('cmpBriefUrl', saved.briefUrl);
+  setVal('cmpDriveUrl', st.driveUrl || lv.driveUrl);
+  setVal('cmpSourceUrl', st.sourceUrl || lv.sourceUrl);
+  setVal('cmpCount', st.count);
+  setVal('cmpStart', st.startSecond != null ? st.startSecond : lv.startSecond);
+  setVal('cmpMin', st.minDuration != null ? st.minDuration : lv.minDuration);
+  setVal('cmpMax', st.maxDuration != null ? st.maxDuration : lv.maxDuration);
+  setVal('cmpSearchQuery', st.searchQuery || lv.searchQuery);
+  if (st.platform && ['Instagram', 'TikTok'].includes(st.platform)) $('cmpPlatform').value = st.platform;
+  if (st.contentType) $('cmpContentType').value = st.contentType;
+  if (st.template !== undefined && st.template !== null) $('cmpTemplate').value = st.template || '';
+  // Brief (saved): audios / artist / song / hashtags — no network needed.
+  const audios = (st.audios && st.audios.length ? st.audios : (lv.audios || []));
+  const editTitles = (lv.editTypes && lv.editTypes.length ? lv.editTypes : (st.editType ? [st.editType] : []));
+  cmpBrief = {
+    name: saved.briefName || saved.name || 'Campaign',
+    artist: st.artist || lv.artist || '',
+    songTitle: st.songTitle || lv.songTitle || '',
+    hashtags: lv.hashtags || [],
+    tags: lv.tags || [],
+    audios: audios,
+    editTypes: editTitles.map(t => ({ title: t })),
+    driveUrl: st.driveUrl || lv.driveUrl || ''
+  };
+  cmpBriefId = null;
+  const sel = $('cmpEditType');
+  sel.innerHTML = '';
+  (editTitles.length ? editTitles : ['Auto']).forEach((t, i) => { const o = document.createElement('option'); o.value = i; o.textContent = t || ('Edit Type ' + (i + 1)); sel.appendChild(o); });
+  const eti = (st.editTypeIndex != null ? st.editTypeIndex : (lv.editTypeIndex || 0));
+  sel.value = String(Math.max(0, Math.min(Math.max(editTitles.length - 1, 0), eti || 0)));
+  const fmtW = s2 => { s2 = Math.max(0, Math.round(Number(s2) || 0)); const m = Math.floor(s2 / 60), r = s2 % 60; return m > 0 ? (m + ' minute ' + r + ' second') : (r + ' second'); };
+  const audHtml = audios.map(a => esc(a.platform) + ': <a href="' + esc(a.url) + '" target="_blank" rel="noopener" style="color:#22d3ee">' + esc(a.title || 'audio') + '</a> — start: <b>' + fmtW(a.startSeconds) + ' se</b>').join('<br>');
+  $('cmpBriefBox').style.display = 'block';
+  $('cmpBriefBox').innerHTML = '<b style="color:#fff">' + esc(cmpBrief.name) + '</b>' +
+    (cmpBrief.artist ? '<br>Artist: <b>' + esc(cmpBrief.artist) + '</b>' : '') + (cmpBrief.songTitle ? ' — ' + esc(cmpBrief.songTitle) : '') +
+    (cmpBrief.hashtags.length ? '<br>Hashtags: <b>' + esc(cmpBrief.hashtags.join(' ')) + '</b>' : '') +
+    (cmpBrief.tags.length ? '<br>Tags: <b>' + esc(cmpBrief.tags.join(' ')) + '</b>' : '') +
+    (audHtml ? '<br><br><b>Official Audio:</b><br>' + audHtml : '') +
+    '<br><br><span class="hint">Storage se load hua — saved (edited) values. Fresh brief chahiye to upar Read Brief dabao.</span>';
+  $('cmpBriefStatus').innerHTML = '✅ Saved campaign load ho gayi — values edit karke dobara Campaign Start ya Save to Storage dabao.';
+  // Re-attach live polling so this campaign's videos show below, exactly
+  // like after a fresh start. Works only while the editor still has it.
+  const ecid = saved.editorCampaignId;
+  if (ecid) {
+    cmpCurrent = { campaignId: ecid, name: saved.name || '', briefName: saved.briefName || '', count: Number(st.count) || 0 };
+    $('cmpSave').style.display = 'block'; $('cmpSave').disabled = false;
+    $('cmpStatus').textContent = 'Campaign load ho raha hai…';
+    const timer = setInterval(async () => {
+      try {
+        const cr = await fetch('/api/campaigns/' + ecid);
+        if (!cr.ok) { clearInterval(timer); cmpTimer = null; $('cmpStatus').textContent = 'Editor mein is campaign ka record nahi mila (restart/redeploy ho gaya hoga) — form upar saved values se bhara hai, Campaign Start se dobara chalao.'; return; }
+        const camp = await cr.json();
+        const done = (camp.items || []).filter(x => x.status === 'done').length;
+        $('cmpStatus').textContent = 'Status: ' + camp.status + ' — ' + done + '/' + camp.count + ' videos ready' + (camp.sourceCount ? ' (folder mein kul ' + camp.sourceCount + ' videos mili)' : '');
+        renderCampaign(camp);
+        if (camp.status === 'done' || camp.status === 'error' || camp.status === 'partial') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
+      } catch (e) {}
+    }, 3000);
+    cmpTimer = timer;
+  }
+})();
+
+// ---------- Google Drive backup ----------
+// Panel API calls use the concat form on purpose — the panel proxy rewrites
+// the quoted api path inside this page to the editor's own API path.
+(function driveStatus(){
+  const bar = $('driveStatus'), btn = $('driveConnectBtn'), hint = $('driveHint');
+  if (!bar) return;
+  const params = new URLSearchParams(location.search);
+  const justConnected = params.get('drive') === 'connected';
+  const justFailed = params.get('drive') === 'error';
+  if (justConnected) { bar.innerHTML = '✅ <b>Google Drive connected!</b> Ready videos ab aapke Drive par bhi save hongi — folder <b>A4CHAND Auto Editor</b>.'; return; }
+  const token = localStorage.getItem('a4s_token');
+  if (!token) { bar.textContent = 'Drive connect karne ke liye pehle panel mein login karo.'; return; }
+  fetch('/api' + '/drive/status', { headers: { 'Authorization': 'Bearer ' + token } })
+    .then(r => r.json())
+    .then(j => {
+      if (!j.configured) { bar.innerHTML = '⚠️ Drive setup baaki hai — Railway mein Google Drive Client ID/Secret dalna hai (admin ka kaam).'; }
+      else if (j.connected) { bar.innerHTML = '✅ <b>Google Drive connected</b>' + (j.email ? ' — <b>' + esc(j.email) + '</b>' : '') + ' — ready videos auto-upload hongi: folder <b>A4CHAND Auto Editor</b> (private, sirf aapke account mein).'; }
+      else if (j.canConnect) { bar.innerHTML = (justFailed ? '<span class="err">Drive connect nahi ho saka — dobara try karo.</span><br>' : '') + 'Google Drive connect nahi hai — ready videos sirf server par hain (restart par khatam ho sakti hain). Connect karo to wo Drive par bhi save hongi — jitni marzi stories/Reels, koi limit nahi.'; if (btn) btn.style.display = 'inline-block'; if (hint) hint.textContent = ' Ek dafa connect karo — phir har ready video khud Drive par jayegi.'; }
+      else { bar.textContent = 'Google Drive connect nahi hai — main admin se connect karwao.'; }
+    })
+    .catch(() => { bar.textContent = 'Drive status check nahi ho saka.'; });
+  if (btn) btn.onclick = () => { window.top.location.href = '/api' + '/drive/auth'; };
+})();
 
 </script>
 </body>

@@ -4,7 +4,8 @@ This is a **100% clone** of the A4CHAND Jaan ji SMM Panel, rebranded as
 **A4CHAND V2** with its own horror DP/logo (green glowing skull, A4CHAND).
 Every function is identical: Dashboard, Bot Safety, Panels, Orders, History,
 Slot Generator, Chat, Chat V2, Channels, Editors & Updates, New Slots,
-Approved Slots, Draft Orders, Help Center, login + admin panel.
+Approved Slots, Draft Orders, Help Center, A4CHAND Auto Editors, Auto Editor
+Storage, Google Drive Connect (per-user multi-Drive backup), login + admin panel.
 
 The original app is untouched — this clone has its own GitHub repo, its own
 Neon Postgres database, its own Railway service/URL, and its own APK.
