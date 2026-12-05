@@ -72974,6 +72974,67 @@ function makeSlotsRouter(table, label, moveTarget) {
       res.status(500).json({ error: "Could not create item" });
     }
   });
+  // Edit (2026-12-05): existing slot ka title / script / image in place
+  // update karo — sirf main admin. Nayi image ho to wahi Drive flow
+  // (browser ne seedha Drive par upload ki, yahan sirf verify); nayi image
+  // na ho to purani image/Drive ref bilkul untouched rehti hai.
+  router.put("/:id", requireMainAdmin, uploadSlotImage, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid item id" });
+        return;
+      }
+      const [existing] = await db.select().from(table).where(eq(table.id, id));
+      if (!existing) {
+        res.status(404).json({ error: "Item not found" });
+        return;
+      }
+      const patch = { updatedAt: /* @__PURE__ */ new Date() };
+      if (req.body && "title" in req.body) {
+        const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+        if (!title) {
+          res.status(400).json({ error: "Title is required" });
+          return;
+        }
+        patch.title = title;
+      }
+      if (typeof req.body?.script === "string") patch.script = req.body.script;
+      const driveFile = (req.body && typeof req.body.driveFile === "object" && req.body.driveFile) || null;
+      let driveImage = null;
+      try {
+        driveImage = await verifyDriveUploadRef(req.user.id, driveFile);
+      } catch (vErr) {
+        res.status(400).json({ error: vErr instanceof Error ? vErr.message : "Drive upload verify nahi hua" });
+        return;
+      }
+      if (driveImage) {
+        await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveImageFileId, existing.driveImageAccountEmail);
+        deleteUploadFile(existing.imageUrl);
+        patch.imageUrl = null;
+        patch.imageName = driveImage.name;
+        patch.driveImageFileId = driveImage.fileId;
+        patch.driveImageAccountEmail = driveImage.accountEmail;
+        patch.driveImageSize = driveImage.size != null ? driveImage.size : null;
+        patch.driveImageMime = driveImage.mimeType;
+      } else if (req.file) {
+        await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveImageFileId, existing.driveImageAccountEmail);
+        deleteUploadFile(existing.imageUrl);
+        patch.imageUrl = publicUrl(req.file);
+        patch.imageName = fileName(req.file);
+        patch.driveImageFileId = null;
+        patch.driveImageAccountEmail = null;
+        patch.driveImageSize = null;
+        patch.driveImageMime = null;
+      }
+      const [row] = await db.update(table).set(patch).where(eq(table.id, id)).returning();
+      await notifyPanelUsers({ actorUser: req.user, section: label === "approved slots" ? "approved-slots" : "slots", kind: label === "approved slots" ? "approved_slot_update" : "slot_update", title: label === "approved slots" ? "Approved slot updated" : "Slot updated", body: `${row.title} was updated in ${label}`, itemName: row.title, refType: label === "approved slots" ? "approved_slots_item" : "slots_item", refId: row.id, dedupeKey: `${label === "approved slots" ? "approved_slot_update" : "slot_update"}:${row.id}:${new Date(row.updatedAt).getTime()}` });
+      res.json(toPublicSlot(row));
+    } catch (err) {
+      logger.error({ err }, `Failed to update ${label} item`);
+      res.status(500).json({ error: "Could not update item" });
+    }
+  });
   router.delete("/:id", requireMainAdmin, async (req, res) => {
     try {
       const id = Number(req.params.id);
