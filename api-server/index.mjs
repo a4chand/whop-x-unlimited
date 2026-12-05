@@ -73678,6 +73678,32 @@ import * as driveLib from "./drive-lib.mjs";
 const DRIVE_ROOT_FOLDER = "A4CHAND Auto Editor";
 const driveOAuthStates = new Map();
 const driveRefreshInflight = new Map();
+// Drive folder/quota cache (2026-12-05, upload-speed fix): har upload par
+// folder dhoondna + quota poochhna 2-3 Google round trips khata tha —
+// session create mein quota + folder-list/create + session-init = 3-5
+// calls. Folder ID kabhi badalta nahi, quota 60s tak valid rehta hai.
+// Cache se session create 1 Google call (sirf session-init) reh jata hai.
+// Folder delete ho jaye to session-create fail par entry invalidate hoti hai.
+const driveFolderCache = new Map(); // `${accountId}:${folderName}` -> folderId
+const driveQuotaCache = new Map(); // accountId -> { quota, at }
+async function driveGetFolderIdCached(token, accountId, folderName) {
+  const key = accountId + ":" + folderName;
+  const hit = driveFolderCache.get(key);
+  if (hit) return hit;
+  const id = await driveLib.findOrCreateFolder(token, folderName, null);
+  driveFolderCache.set(key, id);
+  return id;
+}
+async function driveGetQuotaCached(token, accountId) {
+  const hit = driveQuotaCache.get(accountId);
+  if (hit && Date.now() - hit.at < 60000) return hit.quota;
+  const q = await driveLib.fetchDriveQuota(token);
+  driveQuotaCache.set(accountId, { quota: q, at: Date.now() });
+  return q;
+}
+function driveDropFolderCache(accountId, folderName) {
+  driveFolderCache.delete(accountId + ":" + folderName);
+}
 const driveUploading = new Set();
 let driveTickRunning = false;
 function driveRedirectUri() {
@@ -74211,15 +74237,15 @@ var drive_default = (() => {
         try {
           const token = await getDriveAccessTokenForAccount(account);
           if (!token) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); driveFailures.push({ email: account.drive_email || "", reason: "token refresh nahi hua" }); continue; }
-          // Quota check (best-effort): jagah kam ho to agla Drive try karo.
+          // Quota check (best-effort, 60s cache): jagah kam ho to agla Drive try karo.
           try {
-            const q = await driveLib.fetchDriveQuota(token);
+            const q = await driveGetQuotaCached(token, account.id);
             if (q.limit) {
               const remaining = BigInt(q.limit) - BigInt(q.usage || "0");
               if (remaining < BigInt(Math.floor(size))) { lastErr = new Error("Drive full hai — jagah nahi hai"); driveFailures.push({ email: account.drive_email || "", reason: "full", remainingMB: fmtMB2(remaining) }); continue; }
             }
           } catch { /* quota na mile to bhi try karo */ }
-          const folderId = await driveLib.findOrCreateFolder(token, folderName, null);
+          const folderId = await driveGetFolderIdCached(token, account.id, folderName);
           // Session banao — 401 aaye to token stale race hai: ek dafa force
           // refresh karke dobara try karo, phir hi haar mano.
           let sess = null;
@@ -74237,6 +74263,9 @@ var drive_default = (() => {
           return;
         } catch (err) {
           lastErr = err;
+          // Folder cache invalidate karo — folder delete hua ho to agla
+          // session create dobara dhoondhe, purana ID na istemal kare.
+          driveDropFolderCache(account.id, folderName);
           if (!driveFailures.some((f) => f.email === (account.drive_email || ""))) driveFailures.push({ email: account.drive_email || "", reason: String(err.message || err).slice(0, 120) });
           logger.warn({ err, account: account.drive_email }, "Drive upload-session failed on one account, trying next");
         }
@@ -74251,6 +74280,84 @@ var drive_default = (() => {
       logger.error({ err }, "Drive upload-session failed");
       res.status(500).json({ error: "Drive upload session nahi ban saki" });
     }
+  });
+  // Small-file fast path (2026-12-05, upload-speed fix): 5MB tak ki file
+  // browser seedha panel ko bhejta hai (FormData, ek POST), panel use ek hi
+  // Google multipart call mein Drive par daal deta hai — na resumable
+  // session, na chunks, na status queries. Chhoti file (0.1MB image) is
+  // liye 3-5 minute nahi, ~1 second mein upload hoti hai: browser->Google
+  // direct PUT par latka hua connection (koi timeout nahi tha) ab is raste
+  // mein aata hi nahi. 5MB se badi file yahan 413 khati hai — browser phir
+  // resumable chunked path se jata hai (driveUploadFile fallback).
+  // Bytes Railway se guzarte hain, lekin sirf <=5MB — 502 ka khatra nahi.
+  const driveSmallUpload = (0, import_multer.default)({
+    storage: import_multer.default.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  }).single("file");
+  router.post("/upload-small", requireAuth, (req, res) => {
+    driveSmallUpload(req, res, async (err) => {
+      try {
+        if (err) {
+          if (err.code === "LIMIT_FILE_SIZE") { res.status(413).json({ error: "File 5MB se badi hai", code: "too_large_for_small_path" }); return; }
+          res.status(400).json({ error: err.message || "Upload fail ho gayi" });
+          return;
+        }
+        const folder = (req.body && req.body.folder) === "slots" ? "slots" : (req.body && req.body.folder) === "editors" ? "editors" : null;
+        if (!folder) { res.status(400).json({ error: "folder chahiye (editors ya slots)" }); return; }
+        const file = req.file;
+        if (!file || !file.buffer || !file.buffer.length) { res.status(400).json({ error: "file is required" }); return; }
+        const rawName = String(file.originalname || "file").replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 150) || "file";
+        const mimeType = String(file.mimetype || "application/octet-stream");
+        const size = file.buffer.length;
+        const ext = (rawName.split(".").pop() || "").toLowerCase();
+        const mimeOk = folder === "editors"
+          ? mimeType.startsWith("image/") || mimeType.startsWith("video/") || mimeType === "application/vnd.android.package-archive" || mimeType === "application/octet-stream" || ext === "apk"
+          : mimeType.startsWith("image/") || ["png", "jpg", "jpeg", "svg", "webp", "gif"].includes(ext);
+        if (!mimeOk) { res.status(400).json({ error: `Is file type ki upload allowed nahi hai (${mimeType || ext})` }); return; }
+        const cfg = driveClientConfig();
+        if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
+        const accounts = await getDriveAccounts(req.user.id);
+        if (!accounts.length) {
+          res.status(400).json({ error: "Pehle Google Drive connect karo — Drive Connect page se apni Drive connect karo, phir upload karo.", code: "drive_not_connected" });
+          return;
+        }
+        const folderName = folder === "editors" ? "A4CHAND V2 Editors" : "A4CHAND V2 Slots";
+        const fmtMB2 = (n) => (Number(n) / 1048576).toFixed(1) + " MB";
+        let lastErr = null;
+        const driveFailures = [];
+        for (const account of accounts) {
+          try {
+            const token = await getDriveAccessTokenForAccount(account);
+            if (!token) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); driveFailures.push({ email: account.drive_email || "", reason: "token refresh nahi hua" }); continue; }
+            try {
+              const q = await driveGetQuotaCached(token, account.id);
+              if (q.limit) {
+                const remaining = BigInt(q.limit) - BigInt(q.usage || "0");
+                if (remaining < BigInt(Math.floor(size))) { lastErr = new Error("Drive full hai — jagah nahi hai"); driveFailures.push({ email: account.drive_email || "", reason: "full", remainingMB: fmtMB2(remaining) }); continue; }
+              }
+            } catch { /* quota na mile to bhi try karo */ }
+            const folderId = await driveGetFolderIdCached(token, account.id, folderName);
+            const up = await driveLib.uploadSmallFile(token, { name: rawName, mimeType, parents: [folderId], buffer: file.buffer });
+            res.json({ driveFileId: up.id, driveAccountId: account.id, driveAccountEmail: account.drive_email || "", folderId, name: rawName, size, mimeType });
+            return;
+          } catch (e2) {
+            lastErr = e2;
+            driveDropFolderCache(account.id, folderName);
+            if (!driveFailures.some((f) => f.email === (account.drive_email || ""))) driveFailures.push({ email: account.drive_email || "", reason: String(e2.message || e2).slice(0, 120) });
+            logger.warn({ err: e2, account: account.drive_email }, "Drive upload-small failed on one account, trying next");
+          }
+        }
+        const fullOnes = driveFailures.filter((f) => f.reason === "full");
+        if (fullOnes.length && fullOnes.length === driveFailures.length) {
+          res.status(507).json({ error: "Drive full hai — " + fullOnes.map((f) => `${f.email || "aapki Drive"} mein sirf ${f.remainingMB || "?"} bacha hai, file ${fmtMB2(size)} ki hai`).join("; ") + " — koi aur Drive connect karo ya jagah khaali karo.", code: "drive_full", drives: driveFailures });
+          return;
+        }
+        res.status(502).json({ error: "Google Drive upload nahi ho saki — " + (driveFailures.length ? driveFailures.map((f) => `${f.email || "Drive"}: ${f.reason}`).join("; ") : (lastErr ? String(lastErr.message || lastErr).slice(0, 200) : "saaray Drives full ya unavailable hain.")), code: "drive_small_failed", drives: driveFailures });
+      } catch (e3) {
+        logger.error({ err: e3 }, "Drive upload-small failed");
+        res.status(500).json({ error: "Drive upload nahi ho saki" });
+      }
+    });
   });
   // Relay chunk (2026-12-05): browser se Google seedha na khule (carrier /
   // network path issue) to chunk panel server se hokar Google jata hai —

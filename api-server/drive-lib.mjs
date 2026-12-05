@@ -262,6 +262,36 @@ export async function uploadLocalFile(accessToken, { name, mimeType, parents, fi
   return { id: json.id, name: json.name || name, webViewLink: json.webViewLink || "", webContentLink: json.webContentLink || "", size: Number(json.size) || size };
 }
 
+// Upload a SMALL file (<=5MB) in ONE multipart request — no resumable
+// session, no chunking, no status queries. Single Google round trip.
+// Used by the panel server for the /api/drive/upload-small fast path:
+// the browser POSTs the small file to the panel (fast — Railway is
+// reachable), the panel forwards it to Google in one call. Small files
+// never touch the flaky browser->Google direct path, so a 0.1MB image
+// cannot stall for minutes on a hung chunk PUT.
+export async function uploadSmallFile(accessToken, { name, mimeType, parents, buffer }) {
+  const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const boundary = "a4chand-drive-small-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const meta = JSON.stringify({ name, mimeType, parents });
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    "utf8"
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  const body = Buffer.concat([head, data, tail]);
+  const res = await fetch(`${uploadBase()}/files?uploadType=multipart&fields=id,name,webViewLink,webContentLink,size`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+    signal: AbortSignal.timeout(60000),
+  });
+  const t = await res.text();
+  let json = null;
+  try { json = JSON.parse(t); } catch { /* non-JSON */ }
+  if (!res.ok) throw new Error(`Drive small upload failed (${res.status}): ${(json && json.error && json.error.message) || t.slice(0, 200)}`);
+  return { id: json.id, name: json.name || name, webViewLink: json.webViewLink || "", webContentLink: json.webContentLink || "", size: Number(json.size) || data.length };
+}
+
 // Upload a small text file (title/caption sheet) in one multipart request.
 export async function uploadTextFile(accessToken, { name, parents, text }) {
   const boundary = "a4chand-drive-" + Date.now().toString(36);
