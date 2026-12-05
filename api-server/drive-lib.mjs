@@ -137,6 +137,18 @@ export async function findOrCreateFolder(accessToken, name, parentId = null) {
   return created.id;
 }
 
+// Find ONE file by exact name inside a parent folder (or Drive root).
+// Returns the file id or null. Used for legacy caption .txt cleanup — the
+// .txt file id was not recorded before, so it is found by exact name inside
+// the campaign's own folder only (never a whole-folder delete).
+export async function findFileByName(accessToken, name, parentId = null) {
+  const q = `name='${escName(name)}' and trashed=false` +
+    (parentId ? ` and '${escName(parentId)}' in parents` : "");
+  const found = await driveJson(accessToken, `/files?q=${encodeURIComponent(q)}&fields=files(id,name)&spaces=drive&pageSize=10`);
+  if (found.files && found.files.length) return found.files[0].id;
+  return null;
+}
+
 export function sanitizeDriveName(name) {
   return String(name || "Campaign").replace(/[\\/:*?"<>|]/g, "-").replace(/\s+/g, " ").trim().slice(0, 100) || "Campaign";
 }
