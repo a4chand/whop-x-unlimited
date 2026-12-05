@@ -70830,6 +70830,20 @@ var editorsItemsTable = pgTable("editors_items", {
   videoUrl: text("video_url"),
   videoName: text("video_name"),
   websiteLink: text("website_link"),
+  // Google Drive storage (2026-12-04): uploads go to the uploader's own
+  // Drive, never to Railway disk. One set of columns per file kind.
+  driveApkFileId: text("drive_apk_file_id"),
+  driveApkAccountEmail: text("drive_apk_account_email"),
+  driveApkSize: bigint("drive_apk_size", { mode: "number" }),
+  driveApkMime: text("drive_apk_mime"),
+  driveIconFileId: text("drive_icon_file_id"),
+  driveIconAccountEmail: text("drive_icon_account_email"),
+  driveIconSize: bigint("drive_icon_size", { mode: "number" }),
+  driveIconMime: text("drive_icon_mime"),
+  driveVideoFileId: text("drive_video_file_id"),
+  driveVideoAccountEmail: text("drive_video_account_email"),
+  driveVideoSize: bigint("drive_video_size", { mode: "number" }),
+  driveVideoMime: text("drive_video_mime"),
   createdByUserId: integer("created_by_user_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -70857,6 +70871,11 @@ var slotsItemsTable = pgTable("slots_items", {
   imageUrl: text("image_url"),
   imageName: text("image_name"),
   script: text("script").notNull().default(""),
+  // Google Drive storage (2026-12-04): image goes to the uploader's own Drive.
+  driveImageFileId: text("drive_image_file_id"),
+  driveImageAccountEmail: text("drive_image_account_email"),
+  driveImageSize: bigint("drive_image_size", { mode: "number" }),
+  driveImageMime: text("drive_image_mime"),
   createdByUserId: integer("created_by_user_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -70867,6 +70886,11 @@ var approvedSlotsItemsTable = pgTable("approved_slots_items", {
   imageUrl: text("image_url"),
   imageName: text("image_name"),
   script: text("script").notNull().default(""),
+  // Google Drive storage (2026-12-04): image goes to the uploader's own Drive.
+  driveImageFileId: text("drive_image_file_id"),
+  driveImageAccountEmail: text("drive_image_account_email"),
+  driveImageSize: bigint("drive_image_size", { mode: "number" }),
+  driveImageMime: text("drive_image_mime"),
   createdByUserId: integer("created_by_user_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -72530,16 +72554,32 @@ function normalizeWebsiteLink(value) {
   if (!/^https?:\/\//i.test(v)) return `https://${v}`;
   return v;
 }
+// Purani local file ab disk par nahi hai (redeploy ne mita di) to uska URL
+// null kar do — card par "APK coming soon — admin upload pending" dikhega aur
+// admin dobara upload kar sakta hai. Kabhi dead link mat do.
+function legacyUploadUrlOrNull(url2) {
+  if (!url2 || !url2.startsWith("/uploads/")) return url2 || null;
+  try {
+    const name = path.basename(url2);
+    if (!name || name === "." || name === "..") return null;
+    return fs.existsSync(path.join(UPLOADS_DIR, name)) ? url2 : null;
+  } catch {
+    return url2;
+  }
+}
 function toPublic2(row) {
   return {
     id: row.id,
     platform: row.platform,
     title: row.title,
-    iconUrl: row.iconUrl,
-    apkUrl: row.apkUrl,
+    iconUrl: row.driveIconFileId ? driveStreamUrl("editor", row.id, "icon") : legacyUploadUrlOrNull(row.iconUrl),
+    apkUrl: row.driveApkFileId ? driveStreamUrl("editor", row.id, "apk") : legacyUploadUrlOrNull(row.apkUrl),
     apkName: row.apkName,
-    videoUrl: row.videoUrl,
+    apkSize: row.driveApkSize != null ? Number(row.driveApkSize) : null,
+    videoUrl: row.driveVideoFileId ? driveStreamUrl("editor", row.id, "video") : legacyUploadUrlOrNull(row.videoUrl),
     videoName: row.videoName,
+    videoSize: row.driveVideoSize != null ? Number(row.driveVideoSize) : null,
+    iconSize: row.driveIconSize != null ? Number(row.driveIconSize) : null,
     websiteLink: row.websiteLink,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
@@ -72564,16 +72604,42 @@ router8.post("/", requireAdmin, uploadFields, async (req, res) => {
       res.status(400).json({ error: "Title is required" });
       return;
     }
+    // Drive upload (naya rasta): browser ne file seedha Google Drive par
+    // upload ki hai — yahan sirf verify karo ke file waqai us Drive par hai.
+    const driveFiles = (req.body && typeof req.body.driveFiles === "object" && req.body.driveFiles) || {};
+    let driveApk = null;
+    let driveIcon = null;
+    let driveVideo = null;
+    try {
+      driveApk = await verifyDriveUploadRef(user.id, driveFiles.apk);
+      driveIcon = await verifyDriveUploadRef(user.id, driveFiles.icon);
+      driveVideo = await verifyDriveUploadRef(user.id, driveFiles.video);
+    } catch (vErr) {
+      res.status(400).json({ error: vErr instanceof Error ? vErr.message : "Drive upload verify nahi hua" });
+      return;
+    }
     const [row] = await db.insert(editorsItemsTable).values({
       platform,
       title,
       iconUrl: publicUrl(firstFile(req.files, "icon")),
       apkUrl: publicUrl(firstFile(req.files, "apk")),
-      apkName: fileName(firstFile(req.files, "apk")),
+      apkName: driveApk ? driveApk.name : fileName(firstFile(req.files, "apk")),
       videoUrl: publicUrl(firstFile(req.files, "video")),
-      videoName: fileName(firstFile(req.files, "video")),
+      videoName: driveVideo ? driveVideo.name : fileName(firstFile(req.files, "video")),
       websiteLink: normalizeWebsiteLink(req.body?.websiteLink ?? req.body?.website_link),
-      createdByUserId: user.id
+      createdByUserId: user.id,
+      driveApkFileId: driveApk ? driveApk.fileId : null,
+      driveApkAccountEmail: driveApk ? driveApk.accountEmail : null,
+      driveApkSize: driveApk && driveApk.size != null ? driveApk.size : null,
+      driveApkMime: driveApk ? driveApk.mimeType : null,
+      driveIconFileId: driveIcon ? driveIcon.fileId : null,
+      driveIconAccountEmail: driveIcon ? driveIcon.accountEmail : null,
+      driveIconSize: driveIcon && driveIcon.size != null ? driveIcon.size : null,
+      driveIconMime: driveIcon ? driveIcon.mimeType : null,
+      driveVideoFileId: driveVideo ? driveVideo.fileId : null,
+      driveVideoAccountEmail: driveVideo ? driveVideo.accountEmail : null,
+      driveVideoSize: driveVideo && driveVideo.size != null ? driveVideo.size : null,
+      driveVideoMime: driveVideo ? driveVideo.mimeType : null
     }).returning();
     await notifyPanelUsers({ actorUser: user, section: "editors", kind: "editors_upload", title: "New editor uploaded", body: `${row.title} was added to Editors & Updates`, itemName: row.title, refType: "editors_item", refId: row.id, dedupeKey: `editors_upload:${row.id}` });
     res.status(201).json(toPublic2(row));
@@ -72602,6 +72668,48 @@ router8.post("/:id/files", requireAdmin, uploadFields, async (req, res) => {
     const websiteLink = normalizeWebsiteLink(req.body?.websiteLink ?? req.body?.website_link);
     if (websiteLink !== null) patch.websiteLink = websiteLink;
     if (req.body?.clearWebsiteLink === "true" || req.body?.clearWebsiteLink === true) patch.websiteLink = null;
+    // Drive upload (naya rasta): purani Drive file best-effort delete karo.
+    const driveFiles = (req.body && typeof req.body.driveFiles === "object" && req.body.driveFiles) || {};
+    let updApk = null;
+    let updIcon = null;
+    let updVideo = null;
+    try {
+      updApk = await verifyDriveUploadRef(req.user.id, driveFiles.apk);
+      updIcon = await verifyDriveUploadRef(req.user.id, driveFiles.icon);
+      updVideo = await verifyDriveUploadRef(req.user.id, driveFiles.video);
+    } catch (vErr) {
+      res.status(400).json({ error: vErr instanceof Error ? vErr.message : "Drive upload verify nahi hua" });
+      return;
+    }
+    if (updApk) {
+      await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveApkFileId, existing.driveApkAccountEmail);
+      deleteUploadFile(existing.apkUrl);
+      patch.apkUrl = null;
+      patch.apkName = updApk.name;
+      patch.driveApkFileId = updApk.fileId;
+      patch.driveApkAccountEmail = updApk.accountEmail;
+      patch.driveApkSize = updApk.size != null ? updApk.size : null;
+      patch.driveApkMime = updApk.mimeType;
+    }
+    if (updIcon) {
+      await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveIconFileId, existing.driveIconAccountEmail);
+      deleteUploadFile(existing.iconUrl);
+      patch.iconUrl = null;
+      patch.driveIconFileId = updIcon.fileId;
+      patch.driveIconAccountEmail = updIcon.accountEmail;
+      patch.driveIconSize = updIcon.size != null ? updIcon.size : null;
+      patch.driveIconMime = updIcon.mimeType;
+    }
+    if (updVideo) {
+      await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveVideoFileId, existing.driveVideoAccountEmail);
+      deleteUploadFile(existing.videoUrl);
+      patch.videoUrl = null;
+      patch.videoName = updVideo.name;
+      patch.driveVideoFileId = updVideo.fileId;
+      patch.driveVideoAccountEmail = updVideo.accountEmail;
+      patch.driveVideoSize = updVideo.size != null ? updVideo.size : null;
+      patch.driveVideoMime = updVideo.mimeType;
+    }
     const apk = firstFile(req.files, "apk");
     if (apk) {
       deleteUploadFile(existing.apkUrl);
@@ -72643,6 +72751,9 @@ router8.delete("/:id", requireAdmin, async (req, res) => {
     deleteUploadFile(existing.apkUrl);
     deleteUploadFile(existing.iconUrl);
     deleteUploadFile(existing.videoUrl);
+    await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveApkFileId, existing.driveApkAccountEmail);
+    await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveIconFileId, existing.driveIconAccountEmail);
+    await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveVideoFileId, existing.driveVideoAccountEmail);
     await notifyPanelUsers({ actorUser: req.user, section: "editors", kind: "editors_delete", title: "Editor removed", body: `${existing.title} was removed from Editors & Updates`, itemName: existing.title, refType: "editors_item", refId: id, dedupeKey: `editors_delete:${id}` });
     res.json({ ok: true });
   } catch (err) {
@@ -72742,10 +72853,35 @@ async function ensureEditorsItems() {
           "video_url" text,
           "video_name" text,
           "website_link" text,
+          "drive_apk_file_id" text,
+          "drive_apk_account_email" text,
+          "drive_apk_size" bigint,
+          "drive_apk_mime" text,
+          "drive_icon_file_id" text,
+          "drive_icon_account_email" text,
+          "drive_icon_size" bigint,
+          "drive_icon_mime" text,
+          "drive_video_file_id" text,
+          "drive_video_account_email" text,
+          "drive_video_size" bigint,
+          "drive_video_mime" text,
           "created_by_user_id" integer,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL,
           "updated_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    // Drive columns on an existing DB (fresh DBs get them from CREATE above).
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_apk_file_id" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_apk_account_email" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_apk_size" bigint`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_apk_mime" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_icon_file_id" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_icon_account_email" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_icon_size" bigint`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_icon_mime" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_video_file_id" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_video_account_email" text`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_video_size" bigint`);
+    await db.execute(sql`ALTER TABLE "editors_items" ADD COLUMN IF NOT EXISTS "drive_video_mime" text`);
     const existing = await db.select({ platform: editorsItemsTable.platform, title: editorsItemsTable.title }).from(editorsItemsTable);
     const have = new Set(existing.map((r) => `${r.platform}::${r.title}`));
     const missing = EDITORS_SEED_ITEMS.filter((s) => !have.has(`${s.platform}::${s.title}`));
@@ -72784,8 +72920,9 @@ function makeSlotsRouter(table, label, moveTarget) {
     return {
       id: row.id,
       title: row.title,
-      imageUrl: row.imageUrl,
+      imageUrl: row.driveImageFileId ? driveStreamUrl(label === "approved slots" ? "approved" : "slots", row.id, "image") : legacyUploadUrlOrNull(row.imageUrl),
       imageName: row.imageName,
+      imageSize: row.driveImageSize != null ? Number(row.driveImageSize) : null,
       script: row.script,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
@@ -72809,12 +72946,26 @@ function makeSlotsRouter(table, label, moveTarget) {
         res.status(400).json({ error: "Title is required" });
         return;
       }
+      // Drive upload (naya rasta): browser ne image seedha Google Drive par
+      // upload ki hai — yahan sirf verify karo ke file waqai us Drive par hai.
+      const driveFile = (req.body && typeof req.body.driveFile === "object" && req.body.driveFile) || null;
+      let driveImage = null;
+      try {
+        driveImage = await verifyDriveUploadRef(user.id, driveFile);
+      } catch (vErr) {
+        res.status(400).json({ error: vErr instanceof Error ? vErr.message : "Drive upload verify nahi hua" });
+        return;
+      }
       const [row] = await db.insert(table).values({
         title,
         script,
         imageUrl: publicUrl(req.file || null),
-        imageName: fileName(req.file || null),
-        createdByUserId: user.id
+        imageName: driveImage ? driveImage.name : fileName(req.file || null),
+        createdByUserId: user.id,
+        driveImageFileId: driveImage ? driveImage.fileId : null,
+        driveImageAccountEmail: driveImage ? driveImage.accountEmail : null,
+        driveImageSize: driveImage && driveImage.size != null ? driveImage.size : null,
+        driveImageMime: driveImage ? driveImage.mimeType : null
       }).returning();
       await notifyPanelUsers({ actorUser: user, section: label === "approved slots" ? "approved-slots" : "slots", kind: label === "approved slots" ? "approved_slot_upload" : "slot_upload", title: label === "approved slots" ? "New approved slot added" : "New slot added", body: `${row.title} was added to ${label}`, itemName: row.title, refType: label === "approved slots" ? "approved_slots_item" : "slots_item", refId: row.id, dedupeKey: `${label === "approved slots" ? "approved_slot_upload" : "slot_upload"}:${row.id}` });
       res.status(201).json(toPublicSlot(row));
@@ -72837,6 +72988,7 @@ function makeSlotsRouter(table, label, moveTarget) {
       }
       await db.delete(table).where(eq(table.id, id));
       deleteUploadFile(existing.imageUrl);
+      await deleteDriveFileBestEffort(existing.createdByUserId || req.user.id, existing.driveImageFileId, existing.driveImageAccountEmail);
       await notifyPanelUsers({ actorUser: req.user, section: label === "approved slots" ? "approved-slots" : "slots", kind: label === "approved slots" ? "approved_slot_delete" : "slot_delete", title: label === "approved slots" ? "Approved slot removed" : "Slot removed", body: `${existing.title} was removed from ${label}`, itemName: existing.title, refType: label === "approved slots" ? "approved_slots_item" : "slots_item", refId: id, dedupeKey: `${label === "approved slots" ? "approved_slot_delete" : "slot_delete"}:${id}` });
       res.json({ ok: true });
     } catch (err) {
@@ -72862,11 +73014,27 @@ function makeSlotsRouter(table, label, moveTarget) {
           script: existing.script,
           imageUrl: existing.imageUrl,
           imageName: existing.imageName,
-          createdByUserId: existing.createdByUserId
+          createdByUserId: existing.createdByUserId,
+          driveImageFileId: existing.driveImageFileId || null,
+          driveImageAccountEmail: existing.driveImageAccountEmail || null,
+          driveImageSize: existing.driveImageSize != null ? existing.driveImageSize : null,
+          driveImageMime: existing.driveImageMime || null
         }).returning();
         await db.delete(table).where(eq(table.id, id));
         await notifyPanelUsers({ actorUser: req.user, section: "slots", kind: "slot_moved_to_approved", title: "Slot moved to Approved Slots", body: `${row.title} was moved from New Slots to Approved Slots`, itemName: row.title, refType: "approved_slots_item", refId: row.id, dedupeKey: `slot_moved_to_approved:${row.id}` });
-        res.status(201).json(toPublicSlot(row));
+        // NOTE: moved row ko source router ki toPublicSlot se NAHI — woh
+        // "?slots=<id>" banati hai, jabke row ab approved table mein hai.
+        // Approved kind se signed URL banao, warna image 404 dega.
+        res.status(201).json({
+          id: row.id,
+          title: row.title,
+          imageUrl: row.driveImageFileId ? driveStreamUrl("approved", row.id, "image") : legacyUploadUrlOrNull(row.imageUrl),
+          imageName: row.imageName,
+          imageSize: row.driveImageSize != null ? Number(row.driveImageSize) : null,
+          script: row.script,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt
+        });
       } catch (err) {
         logger.error({ err }, "Failed to move slot item");
         res.status(500).json({ error: "Could not move item" });
@@ -72886,10 +73054,18 @@ async function ensureSlotsItems() {
           "image_url" text,
           "image_name" text,
           "script" text DEFAULT '' NOT NULL,
+          "drive_image_file_id" text,
+          "drive_image_account_email" text,
+          "drive_image_size" bigint,
+          "drive_image_mime" text,
           "created_by_user_id" integer,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL,
           "updated_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    await db.execute(sql`ALTER TABLE "slots_items" ADD COLUMN IF NOT EXISTS "drive_image_file_id" text`);
+    await db.execute(sql`ALTER TABLE "slots_items" ADD COLUMN IF NOT EXISTS "drive_image_account_email" text`);
+    await db.execute(sql`ALTER TABLE "slots_items" ADD COLUMN IF NOT EXISTS "drive_image_size" bigint`);
+    await db.execute(sql`ALTER TABLE "slots_items" ADD COLUMN IF NOT EXISTS "drive_image_mime" text`);
   } catch (err) {
     logger.error({ err }, "Failed to ensure slots_items table");
   }
@@ -72903,10 +73079,18 @@ async function ensureApprovedSlotsItems() {
           "image_url" text,
           "image_name" text,
           "script" text DEFAULT '' NOT NULL,
+          "drive_image_file_id" text,
+          "drive_image_account_email" text,
+          "drive_image_size" bigint,
+          "drive_image_mime" text,
           "created_by_user_id" integer,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL,
           "updated_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    await db.execute(sql`ALTER TABLE "approved_slots_items" ADD COLUMN IF NOT EXISTS "drive_image_file_id" text`);
+    await db.execute(sql`ALTER TABLE "approved_slots_items" ADD COLUMN IF NOT EXISTS "drive_image_account_email" text`);
+    await db.execute(sql`ALTER TABLE "approved_slots_items" ADD COLUMN IF NOT EXISTS "drive_image_size" bigint`);
+    await db.execute(sql`ALTER TABLE "approved_slots_items" ADD COLUMN IF NOT EXISTS "drive_image_mime" text`);
   } catch (err) {
     logger.error({ err }, "Failed to ensure approved_slots_items table");
   }
@@ -73720,6 +73904,67 @@ function startDriveUploadWatcher() {
   driveUploadTick();
   setInterval(driveUploadTick, 3e4);
 }
+// ---- Panel uploads on the uploader's own Drive (2026-12-04) ----
+// Editors & Slots files live on the uploader's connected Drive, never on
+// Railway disk. The panel serves them through /api/drive/by-output with a
+// signed URL (HMAC over kind:id:field with SESSION_SECRET) — no session
+// needed, so <video>/<img> and plain browser downloads work, and the URL is
+// unguessable. Only URLs the server itself issued will verify.
+function driveStreamUrl(kind, id, field) {
+  const secret = process.env.SESSION_SECRET || "";
+  const data = `${kind}:${id}:${field}`;
+  const sig = createHmac("sha256", secret).update(data).digest("hex").slice(0, 32);
+  return `/api/drive/by-output?${kind}=${id}&field=${field}&sig=${sig}`;
+}
+function verifyDriveSig(kind, id, field, sig) {
+  const secret = process.env.SESSION_SECRET || "";
+  if (!secret || !sig) return false;
+  const data = `${kind}:${id}:${field}`;
+  const expected = createHmac("sha256", secret).update(data).digest("hex").slice(0, 32);
+  return sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+}
+// Verify a browser-direct Drive upload: the file must really exist on the
+// uploader's Drive (files.get with the drive.file scope only ever sees files
+// the app itself created). Returns {fileId, accountEmail, name, size,
+// mimeType} or null when no ref was sent.
+async function verifyDriveUploadRef(userId, ref) {
+  if (!ref || !ref.driveFileId || !ref.driveAccountId) return null;
+  const acct = await getDriveAccountRow(Number(ref.driveAccountId), userId);
+  if (!acct) throw new Error("Drive account nahi mila — Drive Connect page se dobara connect karo");
+  const token = await getDriveAccessTokenForAccount(acct);
+  if (!token) throw new Error("Drive token refresh nahi hua — Drive Connect page se dobara connect karo");
+  let meta;
+  try {
+    meta = await driveLib.getFileMeta(token, String(ref.driveFileId));
+  } catch (err) {
+    throw new Error("Drive par file nahi mili — upload complete nahi hua, dobara upload karo");
+  }
+  if (ref.folderId && Array.isArray(meta.parents) && !meta.parents.includes(String(ref.folderId))) {
+    throw new Error("Drive file galat folder mein hai — dobara upload karo");
+  }
+  return {
+    fileId: meta.id,
+    accountEmail: acct.drive_email || "",
+    name: meta.name || String(ref.name || ""),
+    size: meta.size != null ? Number(meta.size) : (Number(ref.size) || null),
+    mimeType: meta.mimeType || String(ref.mimeType || "")
+  };
+}
+// Best-effort: delete one Drive file by its stored id + account email.
+// Never throws — the panel delete must succeed even if Drive cleanup fails.
+async function deleteDriveFileBestEffort(userId, fileId, accountEmail) {
+  try {
+    if (!fileId) return;
+    const accounts = await getDriveAccounts(userId);
+    const acct = accounts.find((a) => (a.drive_email || "") === (accountEmail || "")) || accounts[0];
+    if (!acct) return;
+    const token = await getDriveAccessTokenForAccount(acct);
+    if (!token) return;
+    await driveLib.deleteDriveFile(token, String(fileId));
+  } catch (err) {
+    logger.warn({ err, fileId }, "Drive file delete failed (best-effort)");
+  }
+}
 var drive_default = (() => {
   var router = (0, import_express9.Router)();
   router.get("/status", requireAuth, async (req, res) => {
@@ -73756,6 +74001,63 @@ var drive_default = (() => {
     } catch (err) {
       logger.error({ err }, "Drive status failed");
       res.status(500).json({ error: "Could not check Drive status" });
+    }
+  });
+  // Resumable upload session (2026-12-04): Editors & Slots uploads ab
+  // Railway se nahi guzarte — browser file seedha Google Drive ko bhejta
+  // hai (session URL par chunked PUT), is liye bada file bhi 502 nahi
+  // khata. Server sirf session banata hai (uploader ki default Drive;
+  // full ho to agli connected Drive) aur folder dhoondta/banata hai.
+  router.post("/upload-session", requireAuth, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const folder = body.folder === "slots" ? "slots" : body.folder === "editors" ? "editors" : null;
+      if (!folder) { res.status(400).json({ error: "folder chahiye (editors ya slots)" }); return; }
+      const rawName = String(body.name || "file").replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 150) || "file";
+      const mimeType = String(body.mimeType || "application/octet-stream");
+      const size = Number(body.size);
+      if (!Number.isFinite(size) || size <= 0 || size > 2 * 1024 * 1024 * 1024) { res.status(400).json({ error: "File size galat hai (0 se 2 GB tak)" }); return; }
+      // Mime check (browser kabhi kabhi APK ke liye khaali/octet-stream bhejta
+      // hai — extension se bhi allow karo).
+      const ext = (rawName.split(".").pop() || "").toLowerCase();
+      const mimeOk = folder === "editors"
+        ? mimeType.startsWith("image/") || mimeType.startsWith("video/") || mimeType === "application/vnd.android.package-archive" || mimeType === "application/octet-stream" || ext === "apk"
+        : mimeType.startsWith("image/") || ["png", "jpg", "jpeg", "svg", "webp", "gif"].includes(ext);
+      if (!mimeOk) { res.status(400).json({ error: `Is file type ki upload allowed nahi hai (${mimeType || ext})` }); return; }
+      const cfg = driveClientConfig();
+      if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
+      const accounts = await getDriveAccounts(req.user.id);
+      if (!accounts.length) {
+        res.status(400).json({ error: "Pehle Google Drive connect karo — Drive Connect page se apni Drive connect karo, phir upload karo.", code: "drive_not_connected" });
+        return;
+      }
+      const folderName = folder === "editors" ? "A4CHAND V2 Editors" : "A4CHAND V2 Slots";
+      let lastErr = null;
+      for (const account of accounts) {
+        try {
+          const token = await getDriveAccessTokenForAccount(account);
+          if (!token) { lastErr = new Error("Is Drive account ka token refresh nahi hua"); continue; }
+          // Quota check (best-effort): jagah kam ho to agla Drive try karo.
+          try {
+            const q = await driveLib.fetchDriveQuota(token);
+            if (q.limit) {
+              const remaining = BigInt(q.limit) - BigInt(q.usage || "0");
+              if (remaining < BigInt(size)) { lastErr = new Error("Drive full hai — jagah nahi hai"); continue; }
+            }
+          } catch { /* quota na mile to bhi try karo */ }
+          const folderId = await driveLib.findOrCreateFolder(token, folderName, null);
+          const sess = await driveLib.createResumableSession(token, { name: rawName, mimeType, size, parents: [folderId] });
+          res.json({ sessionUrl: sess.sessionUrl, driveAccountId: account.id, driveAccountEmail: account.drive_email || "", folderId, folderName });
+          return;
+        } catch (err) {
+          lastErr = err;
+          logger.warn({ err, account: account.drive_email }, "Drive upload-session failed on one account, trying next");
+        }
+      }
+      res.status(502).json({ error: "Google Drive upload session nahi ban saki — " + (lastErr ? String(lastErr.message || lastErr).slice(0, 200) : "saaray Drives full ya unavailable hain.") });
+    } catch (err) {
+      logger.error({ err }, "Drive upload-session failed");
+      res.status(500).json({ error: "Drive upload session nahi ban saki" });
     }
   });
   router.get("/auth", requireAuth, async (req, res) => {
@@ -73861,6 +74163,63 @@ var drive_default = (() => {
   // recorded in drive_files are ever served (no arbitrary Drive access).
   router.get("/by-output", async (req, res) => {
     try {
+      // Signed panel-file path (2026-12-04): Editors / Slots files jo uploader
+      // ki Drive par hain. URL mein HMAC signature hoti hai (SESSION_SECRET),
+      // is liye session ki zaroorat nahi — <video>/<img> aur seedha browser
+      // download dono chalte hain. Sirf DB mein recorded file hi serve hoti
+      // hai (query se koi bhi Drive file id nahi li jati).
+      const q = req.query || {};
+      const editorId = Number(q.editor);
+      const slotsId = Number(q.slots);
+      const approvedId = Number(q.approved);
+      if ((Number.isSafeInteger(editorId) && editorId > 0) || (Number.isSafeInteger(slotsId) && slotsId > 0) || (Number.isSafeInteger(approvedId) && approvedId > 0)) {
+        const kind = Number.isSafeInteger(editorId) && editorId > 0 ? "editor" : Number.isSafeInteger(slotsId) && slotsId > 0 ? "slots" : "approved";
+        const itemId = kind === "editor" ? editorId : kind === "slots" ? slotsId : approvedId;
+        const field = String(q.field || "");
+        const sig = String(q.sig || "");
+        if (!verifyDriveSig(kind, itemId, field, sig)) { res.status(401).json({ error: "Unauthorized" }); return; }
+        const fieldMap = {
+          editor: {
+            apk: { fileId: "driveApkFileId", email: "driveApkAccountEmail", mime: "driveApkMime", name: "apkName", fallbackMime: "application/vnd.android.package-archive" },
+            icon: { fileId: "driveIconFileId", email: "driveIconAccountEmail", mime: "driveIconMime", name: null, fallbackMime: "image/png" },
+            video: { fileId: "driveVideoFileId", email: "driveVideoAccountEmail", mime: "driveVideoMime", name: "videoName", fallbackMime: "video/mp4" }
+          },
+          slots: { image: { fileId: "driveImageFileId", email: "driveImageAccountEmail", mime: "driveImageMime", name: "imageName", fallbackMime: "image/png" } },
+          approved: { image: { fileId: "driveImageFileId", email: "driveImageAccountEmail", mime: "driveImageMime", name: "imageName", fallbackMime: "image/png" } }
+        };
+        const spec = (fieldMap[kind] || {})[field];
+        if (!spec) { res.status(400).json({ error: "Invalid field" }); return; }
+        let rows = null;
+        if (kind === "editor") rows = await db.select().from(editorsItemsTable).where(eq(editorsItemsTable.id, itemId));
+        else if (kind === "slots") rows = await db.select().from(slotsItemsTable).where(eq(slotsItemsTable.id, itemId));
+        else rows = await db.select().from(approvedSlotsItemsTable).where(eq(approvedSlotsItemsTable.id, itemId));
+        const panelRow = rows && rows[0];
+        if (!panelRow) { res.status(404).json({ error: "Item nahi mila" }); return; }
+        const driveFileId = panelRow[spec.fileId];
+        if (!driveFileId) { res.status(404).json({ error: "File Drive par nahi hai — admin dobara upload kare" }); return; }
+        // Jis Drive account par file upload hui thi, usi se download karo.
+        let panelToken = null;
+        if (panelRow[spec.email]) {
+          const accts = await getDriveAccounts(panelRow.createdByUserId);
+          const acct = accts.find((a) => (a.drive_email || "") === panelRow[spec.email]);
+          if (acct) panelToken = await getDriveAccessTokenForAccount(acct);
+        }
+        if (!panelToken) panelToken = await getDriveAccessToken(panelRow.createdByUserId);
+        if (!panelToken) { res.status(503).json({ error: "Drive not connected" }); return; }
+        const gres = await driveLib.downloadFileResponse(panelToken, driveFileId, req.headers.range || null);
+        if (!gres.ok) { res.status(gres.status === 404 ? 404 : 502).json({ error: "Drive download failed" }); return; }
+        const outHeaders = { "content-type": panelRow[spec.mime] || spec.fallbackMime, "accept-ranges": "bytes", "cache-control": "private, max-age=0" };
+        if (q.download === "1") {
+          const dlName = (spec.name && panelRow[spec.name]) || `${kind}-${itemId}-${field}`;
+          outHeaders["content-disposition"] = `attachment; filename="${String(dlName).replace(/"/g, "")}"`;
+        }
+        if (gres.headers.get("content-length")) outHeaders["content-length"] = gres.headers.get("content-length");
+        if (gres.headers.get("content-range")) outHeaders["content-range"] = gres.headers.get("content-range");
+        res.writeHead(gres.status, outHeaders);
+        if (gres.body) { for await (const chunk of gres.body) { if (!res.writableEnded) res.write(Buffer.from(chunk)); } }
+        res.end();
+        return;
+      }
       const secret = process.env.SESSION_SECRET || "";
       const given = String(req.headers["x-drive-internal"] || "");
       const ok = secret && given.length === secret.length && timingSafeEqual(Buffer.from(given), Buffer.from(secret));
