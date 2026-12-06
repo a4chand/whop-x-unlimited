@@ -511,7 +511,7 @@ check("f5: foreground poll keeps actorAvatar through the pending map",
 check("f5: notifySystem passes icon to the service worker and to the fallback Notification (only when present)",
   js.includes("payload.icon = n.actorAvatar") && js.includes("opts.icon = n.actorAvatar"));
 check("f5: service worker forwards payload.icon to showNotification (default icon kept)",
-  sw.includes("icon: item.icon ||") && sw.includes('"./icon.png"'));
+  sw.includes("icon: item.icon ||") && sw.includes('"../icon-192.png"')); // fallback is the repo-root app icon (chat-v2/icon.png was a byte-identical duplicate — no binary in the push)
 check("f5: notification tap still lands on Chat V2 home", sw.includes("./index.html") && js.includes("goHome()"));
 
 // (31) 2026-12-05: Chat V2 media goes to the sender's own Drive (F6).

@@ -72842,7 +72842,7 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
     // surface when the app next opens. No route, handler or table changed.
     if (pushed.length > 0) {
       try {
-        await chatV2PushToUsers(pushed, { title, body, section, kind, refType, refId, avatarUrl: actorAvatar || "" });
+        await chatV2PushToUsers(pushed, { title, body, section, kind, refType, refId, avatarUrl: actorAvatar || "", actorAvatar: actorAvatar || "" });
       } catch {
       }
     }
@@ -74689,6 +74689,7 @@ var notifications_default = (() => {
       id: row.id,
       actorName: row.actorName || "",
       actorAvatar: row.actorAvatar ?? null,
+      actorUserId: row.actorUserId ?? null,
       section: row.section,
       kind: row.kind,
       title: row.title,
@@ -75182,7 +75183,9 @@ async function chatV2PushToUsers(targets, payload) {
         const data = {
           title: String(payload.title || "A4CHAND V2"),
           body: String(payload.body || ""),
-          avatar_url: String(payload.avatarUrl || ""),
+          avatar_url: String(payload.avatarUrl || payload.actorAvatar || ""),
+          actor_avatar: String(payload.actorAvatar || payload.avatarUrl || ""),
+          actorAvatar: String(payload.actorAvatar || payload.avatarUrl || ""),
           section: String(payload.section || "chat-v2"),
           kind: String(payload.kind || ""),
           ref_type: String(payload.refType || ""),
@@ -75404,6 +75407,9 @@ async function chatV2ShapeMessages(rows, viewerId, memberIds) {
       conversationId: m.conversationId,
       senderId: m.senderId,
       senderName: sender?.name || "",
+      // Sender DP on the message itself (2026-12-06): the thread must not
+      // depend on the client's (possibly stale) members snapshot for DPs.
+      senderDpUrl: sender?.avatarUrl || null,
       body: m.body || "",
       mediaType: m.mediaType,
       mediaUrl: m.viewOnce && m.senderId !== viewerId ? (alreadyViewed ? null : m.mediaUrl || null) : m.mediaUrl || null,
@@ -75460,8 +75466,10 @@ async function chatV2ShapeConversation(conv, me) {
 var CHAT_V2_MEDIA_TYPES = ["text", "image", "video", "audio", "voice", "gift", "location", "contact", "document"];
 var CHAT_V2_MEDIA_LABEL = { image: "Photo", video: "Video", audio: "Voice message", voice: "Voice message", gift: "Gift", location: "Location", contact: "Contact", document: "Document" };
 // Insert a message + fan out notifications (and, via notifyPanelUsers, an
-// FCM/data push attempt to offline recipients). @username tags narrow the
-// fan-out: when tagged members exist, ONLY they are notified.
+// FCM/data push attempt to offline recipients). @username tags are a
+// highlight only — they NEVER narrow the fan-out: EVERY non-sender member
+// is notified (2026-12-06 fix: a tagged message used to notify only the
+// tagged members, so the rest of the group never got woken).
 async function chatV2SendMessage(conversation, sender, input) {
   const body = typeof input.body === "string" ? input.body.trim() : "";
   const mediaType = CHAT_V2_MEDIA_TYPES.includes(input.mediaType) ? input.mediaType : "text";
@@ -75476,12 +75484,20 @@ async function chatV2SendMessage(conversation, sender, input) {
     const [target] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.id, replyTo), eq(chatV2MessagesTable.conversationId, conversation.id)));
     if (!target) throw chatV2HttpError(400, "Reply target not found in this conversation");
   }
-  // Block wall: sending fails when the sender blocked any recipient, or any
-  // recipient blocked the sender (either direction blocks the message).
+  // Block wall (DM only): sending fails when the sender blocked the peer,
+  // or the peer blocked the sender. In a GROUP one blocked pair must NOT
+  // kill the message for everyone (2026-12-06 fix) — blocked members are
+  // simply skipped from the notification list below; the shared message
+  // row stays visible in-thread to members. Remove a member via the
+  // members endpoint instead of blocking the whole group.
   const memberRows = await chatV2ConversationMembers(conversation.id);
+  const blockedIds = new Set();
   for (const m of memberRows) {
     if (m.userId === sender.id) continue;
-    if (await chatV2IsBlockedEitherWay(sender.id, m.userId)) throw chatV2HttpError(403, "You cannot message this user");
+    if (await chatV2IsBlockedEitherWay(sender.id, m.userId)) {
+      if (conversation.type === "dm") throw chatV2HttpError(403, "You cannot message this user");
+      blockedIds.add(m.userId);
+    }
   }
   const [row] = await db.insert(chatV2MessagesTable).values({
     conversationId: conversation.id,
@@ -75505,8 +75521,10 @@ async function chatV2SendMessage(conversation, sender, input) {
   if (mediaUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(mediaUrl), sender.id, "message", row.id);
   const members = await chatV2ConversationMembers(conversation.id);
   const memberIds = members.map((m) => m.userId);
-  const tagged = await chatV2ResolveMentions(body, memberIds, sender.id);
-  const recipients = tagged.length > 0 ? tagged : memberIds.filter((id) => id !== sender.id);
+  // Mentions are a highlight only — notify ALL non-sender members, minus
+  // members blocked either way in a group (DMs throw above instead).
+  await chatV2ResolveMentions(body, memberIds, sender.id);
+  const recipients = memberIds.filter((id) => id !== sender.id && !blockedIds.has(id));
   const preview = body ? body.slice(0, 200) : CHAT_V2_MEDIA_LABEL[mediaType] || "Message";
   await notifyPanelUsers({
     actorUser: sender,
@@ -75782,10 +75800,15 @@ var chatV2_default = (() => {
       }
       const bio = typeof req.body?.bio === "string" ? req.body.bio.trim() : null;
       const dpUrl = typeof req.body?.dpUrl === "string" ? req.body.dpUrl.trim() : null;
-      const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "group", title, bio: bio || null, dpUrl: dpUrl || null, createdBy: me.id }).returning();
+      // Transaction (2026-12-06): conversation + members insert atomically —
+      // a failed member insert must not leave a member-less group behind.
+      const [conv] = await db.transaction(async (tx) => {
+        const [c] = await tx.insert(chatV2ConversationsTable).values({ type: "group", title, bio: bio || null, dpUrl: dpUrl || null, createdBy: me.id }).returning();
+        await tx.insert(chatV2ConversationMembersTable).values(memberIds.map((id) => ({ conversationId: c.id, userId: id, role: id === me.id ? "admin" : "member" })));
+        return [c];
+      });
       // F6: a Drive group DP links its row to this group.
       if (dpUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(dpUrl), me.id, "group_dp", conv.id);
-      await db.insert(chatV2ConversationMembersTable).values(memberIds.map((id) => ({ conversationId: conv.id, userId: id, role: id === me.id ? "admin" : "member" })));
       res.status(201).json(await chatV2ShapeConversation(conv, me));
     } catch (err) {
       logger.error({ err }, "Failed to create Chat V2 conversation");
@@ -76592,6 +76615,49 @@ var chatV2_default = (() => {
       res.status(500).json({ error: "Could not add members" });
     }
   });
+  // DELETE /conversations/:id/members/:userId — groups only, removes a
+  // member (creator or admin only; removing yourself = leave, which the
+  // existing DELETE /conversations/:id already does).
+  router.delete("/conversations/:id/members/:userId", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      const userId = Number(req.params.userId);
+      if (!Number.isSafeInteger(convId) || convId <= 0 || !Number.isSafeInteger(userId) || userId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv || conv.type !== "group") {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const mine = members.find((m) => m.userId === me.id);
+      if (!mine) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (conv.createdBy !== me.id && mine.role !== "admin") {
+        res.status(403).json({ error: "Only the group creator or an admin can remove members" });
+        return;
+      }
+      if (userId === conv.createdBy) {
+        res.status(400).json({ error: "The group creator cannot be removed" });
+        return;
+      }
+      const target = members.find((m) => m.userId === userId);
+      if (!target) {
+        res.status(404).json({ error: "Not a member of this group" });
+        return;
+      }
+      await db.delete(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.id, target.id));
+      res.json(await chatV2ShapeConversation(conv, me));
+    } catch (err) {
+      logger.error({ err }, "Failed to remove Chat V2 group member");
+      res.status(500).json({ error: "Could not remove member" });
+    }
+  });
   // GET /unread — Chat V2 unread counts ONLY (per-conversation + total).
   // This is the Chat V2 badge source; panel-section badges were deliberately
   // NOT added (the panel must not change).
@@ -76789,7 +76855,7 @@ var chatV2_default = (() => {
         }
         if (!mine) continue;
         const [caller] = await db.select().from(usersTable).where(eq(usersTable.id, c.callerId));
-        out.push({ ...chatV2ShapeCall(c, me.id), callerName: caller?.name || "" });
+        out.push({ ...chatV2ShapeCall(c, me.id), callerName: caller?.name || "", callerAvatar: caller?.avatarUrl || null });
       }
       res.json(out);
     } catch (err) {

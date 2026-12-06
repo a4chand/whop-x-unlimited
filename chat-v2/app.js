@@ -1822,7 +1822,7 @@
     if (!mine) {
       var sender = null;
       if (isGroupConv(c)) { var mm = (c.members || []).filter(function (x) { return String(x.id) === String(m.senderId); }); sender = mm[0] || null; }
-      var dpUrl = (sender && sender.dpUrl) || (!isGroupConv(c) && peerOf(c) && peerOf(c).dpUrl) || "";
+      var dpUrl = m.senderDpUrl || (sender && sender.dpUrl) || (!isGroupConv(c) && peerOf(c) && peerOf(c).dpUrl) || "";
       dpHtml = '<span class="voice-dp">' + (dpUrl ? '<img src="' + esc(dpUrl) + '" alt="" />' : esc(initials(m.senderName || "?"))) + '<span class="voice-dp-mic">' + svgIcon("mic") + '</span></span>';
     }
     return '<div class="voice-player' + (isVO ? " vo" : "") + '">' +
@@ -1951,13 +1951,16 @@
     var mine = me && String(m.senderId) === String(me.id);
     if (mine) return node;
     var sender = (c.members || []).filter(function (x) { return String(x.id) === String(m.senderId); })[0];
+    // Sender DP: prefer the DP shipped on the message itself (server-side,
+    // always fresh), fall back to the members snapshot.
+    var senderDp = m.senderDpUrl || (sender && sender.dpUrl) || "";
     var wrap = document.createElement("div");
     wrap.className = "group-msg-row";
     wrap.style.cssText = "display:flex;gap:6px;align-items:flex-end;max-width:100%;";
     var av = document.createElement("div");
     av.className = "avatar";
     av.style.cssText = "width:32px;height:32px;font-size:13px;flex:0 0 auto;margin-bottom:2px;";
-    av.innerHTML = sender && sender.dpUrl ? '<img src="' + esc(sender.dpUrl) + '" alt="" />' : esc(initials(m.senderName || "?"));
+    av.innerHTML = senderDp ? '<img src="' + esc(senderDp) + '" alt="" />' : esc(initials(m.senderName || "?"));
     wrap.appendChild(av);
     node.style.maxWidth = "72%";
     wrap.appendChild(node);
@@ -2584,6 +2587,22 @@
       var arr = Array.isArray(j) ? j : (j.conversations || []);
       applyCustomNames(arr);
       state.conversations = arr;
+      // STALE-SNAPSHOT FIX (2026-12-06): the open thread + profile used
+      // the conversation object from when the chat was opened, so new
+      // members / DPs never appeared until the chat was closed and
+      // reopened. Re-sync the open conversation from the fresh list.
+      if (state.openConv) {
+        var fresh = null;
+        for (var i = 0; i < arr.length; i++) { if (String(arr[i].id) === String(state.openConv.id)) { fresh = arr[i]; break; } }
+        if (fresh) {
+          state.openConv = fresh;
+          if ($("view-profile") && $("view-profile").classList.contains("active")) renderProfileMembers(fresh);
+          if (isGroupConv(fresh) && $("thread-presence")) {
+            var mnames = (fresh.members || []).map(function (m) { return m.name || m.username || "?"; });
+            $("thread-presence").textContent = mnames.length ? mnames.slice(0, 4).join(", ") + (mnames.length > 4 ? ", +" + (mnames.length - 4) : "") : (fresh.bio || "Group");
+          }
+        }
+      }
       renderChats();
     });
   }
@@ -2740,6 +2759,10 @@
     // Sender's DP (server field actorAvatar; null when the sender has no
     // DP): the service worker shows it as the notification icon.
     if (n.actorAvatar) payload.icon = n.actorAvatar;
+    // Avatar URLs may be relative (/uploads/...) — absolutize against the
+    // API origin so the icon actually loads in the worker / Notification.
+    if (payload.icon && payload.icon.charAt(0) === "/") { try { payload.icon = new URL(payload.icon, location.origin).href; } catch (e) {} }
+    if (payload.icon) payload.actorAvatar = payload.icon;
     try {
       if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage(payload);
     } catch (e) {}
@@ -2747,6 +2770,7 @@
       if ("Notification" in window && Notification.permission === "granted" && !navigator.serviceWorker.controller) {
         var opts = { body: payload.body, tag: payload.tag };
         if (n.actorAvatar) opts.icon = n.actorAvatar;
+        if (opts.icon && opts.icon.charAt(0) === "/") { try { opts.icon = new URL(opts.icon, location.origin).href; } catch (e) {} }
         var nn = new Notification(payload.title, opts);
         // Tap the notification -> Chat V2 HOME (chat list), never a chat.
         nn.onclick = function () { try { window.focus(); } catch (e) {} goHome(); try { nn.close(); } catch (e) {} };

@@ -7,6 +7,8 @@ import android.app.RemoteInput;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -15,6 +17,9 @@ import android.os.IBinder;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -247,8 +252,11 @@ public class NotifyService extends Service {
                 .setContentIntent(openPi)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_CALL)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .addAction(new Notification.Action.Builder(null, "Accept", acceptPi).build())
+                .setPriority(Notification.PRIORITY_HIGH);
+        // Caller DP as the large icon (2026-12-06).
+        Bitmap callerIcon = downloadAvatar(c.optString("callerAvatar", ""));
+        if (callerIcon != null) b.setLargeIcon(callerIcon);
+        b.addAction(new Notification.Action.Builder(null, "Accept", acceptPi).build())
                 .addAction(new Notification.Action.Builder(null, "Decline", declinePi).build());
         NotificationManager nm =
                 (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -261,8 +269,40 @@ public class NotifyService extends Service {
         if (from.isEmpty()) from = n.optString("actorName", "A4CHAND V2");
         String body = n.optString("body", "");
         if (body.isEmpty()) body = "New message";
+        // Sender DP (2026-12-06): the notification shows WHO messaged.
+        String avatar = n.optString("actorAvatar", "");
         postNotification(PanelApp.CHANNEL_MSGS, convId,
-                String.valueOf(n.optLong("id", 0)), from, body, true, null);
+                String.valueOf(n.optLong("id", 0)), from, body, true, null, avatar);
+    }
+
+    /**
+     * Download a sender DP for use as the notification large icon.
+     * Runs on the poll HandlerThread (already off the main thread), so a
+     * short network fetch here is safe. Relative URLs (/uploads/...) are
+     * resolved against the backend origin. Any failure returns null and
+     * the notification falls back to the app icon — never throws.
+     */
+    private Bitmap downloadAvatar(String avatarUrl) {
+        if (avatarUrl == null || avatarUrl.isEmpty()) return null;
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            String url = avatarUrl;
+            if (url.startsWith("/")) url = Config.BACKEND_URL + url;
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setInstanceFollowRedirects(true);
+            conn.connect();
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+            in = conn.getInputStream();
+            return BitmapFactory.decodeStream(in);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try { if (in != null) in.close(); } catch (Exception ignored) { }
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /**
@@ -310,7 +350,8 @@ public class NotifyService extends Service {
             openUrl = Config.BACKEND_URL + "/auto-editor-storage?campaign=" + n.optLong("refId", 0);
         }
         postNotification(channel, chatId,
-                String.valueOf(n.optLong("id", 0)), title, body, withActions, openUrl);
+                String.valueOf(n.optLong("id", 0)), title, body, withActions, openUrl,
+                n.optString("actorAvatar", ""));
     }
 
     /**
@@ -325,7 +366,8 @@ public class NotifyService extends Service {
     }
 
     private void postNotification(String channel, String chatId, String notifId,
-                                  String title, String body, boolean withActions, String openUrl) {
+                                  String title, String body, boolean withActions, String openUrl,
+                                  String avatarUrl) {
         final int notifyId = notifyIdFor(title, body, chatId);
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -350,6 +392,12 @@ public class NotifyService extends Service {
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(openPi)
                 .setAutoCancel(true);
+
+        // Sender DP as the large icon (2026-12-06): shows WHO messaged in
+        // the phone bar. Null when the sender has no DP or the fetch
+        // failed — the small app icon remains.
+        Bitmap largeIcon = downloadAvatar(avatarUrl);
+        if (largeIcon != null) b.setLargeIcon(largeIcon);
 
         if (withActions && chatId != null && !chatId.isEmpty()) {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT

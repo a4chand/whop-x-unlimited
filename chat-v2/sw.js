@@ -38,8 +38,8 @@ function showNotif(item) {
   var opts = {
     body: item.body || "New message",
     tag: item.tag || ("a4cv2-" + String(item.id || Date.now())),
-    icon: item.icon || "./icon.png", // sender's DP when the page passed one, else the app icon
-    badge: "./icon.png",
+    icon: item.icon || "../icon-192.png", // sender's DP when the page passed one, else the app icon
+    badge: "../icon-192.png",
     data: { url: item.url || "./index.html", conversationId: item.conversationId || null, id: item.id },
     actions: [
       { action: "open", title: "Open" },
@@ -146,7 +146,7 @@ self.addEventListener("notificationclick", function (e) {
         return self.registration.showNotification("A4CHAND V2", {
           body: "Reply could not be sent — open Chat V2 and resend.",
           tag: "a4cv2-reply-failed",
-          icon: "./icon.png"
+          icon: "../icon-192.png"
         }).catch(function () {});
       };
       e.waitUntil(

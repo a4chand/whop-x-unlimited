@@ -296,7 +296,7 @@ check("(e) presence: last_seen within seconds + online", r.status === 200 && r.j
 r = await req("GET", `/api/chat-v2/presence/${admin.user.id}`, u1.token);
 check("(e) presence: no heartbeat -> offline", r.status === 200 && r.json?.isOnline === false, `got ${JSON.stringify(r.json)}`);
 
-// ---------- (f) group + @tag narrows fan-out ----------
+// ---------- (f) group + @tag fan-out (ALL members; tags are highlight-only) ----------
 r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Test Group", usernames: ["Test User 1", "Test User 2"] });
 check("(f) group create 201", r.status === 201 && r.json?.type === "group", `got ${r.status} ${r.text.slice(0, 200)}`);
 const groupId = r.json?.id;
@@ -309,7 +309,9 @@ check("(f) group send: both members notified", countKind(n1, "chat_v2_message", 
 r = await req("POST", `/api/chat-v2/conversations/${groupId}/messages`, admin.token, { body: "Hi @Test User 2, this is for you" });
 check("(f) @tag send 201", r.status === 201, `got ${r.status}`);
 n1 = await notifs(u1.token); n2 = await notifs(u2.token);
-check("(f) @tag: ONLY tagged member notified", countKind(n1, "chat_v2_message", groupId) === before1 + 1 && countKind(n2, "chat_v2_message", groupId) === before2 + 2, `u1=${countKind(n1, "chat_v2_message", groupId)} u2=${countKind(n2, "chat_v2_message", groupId)}`);
+// (2026-12-06, user order): @tags are a highlight only — a tagged group
+// message still notifies EVERY member, never just the tagged one.
+check("(f) @tag: ALL members still notified", countKind(n1, "chat_v2_message", groupId) === before1 + 2 && countKind(n2, "chat_v2_message", groupId) === before2 + 2, `u1=${countKind(n1, "chat_v2_message", groupId)} u2=${countKind(n2, "chat_v2_message", groupId)}`);
 
 // ---------- (g) notification-bar reply ----------
 n1 = await notifs(u1.token);
