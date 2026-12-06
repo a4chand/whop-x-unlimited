@@ -1295,14 +1295,23 @@
         var freshPeer = msgs.filter(function (m) { return !prevIds[String(m.id)] && String(m.senderId) !== String(me && me.id); });
         state.popMsgIds = {};
         if (hadPrev) freshPeer.forEach(function (m) { state.popMsgIds[String(m.id)] = true; });
-        state.threadMessages = msgs;
+        // Optimistic bubbles (tmp-*) survive the 2s poll: without this the
+        // bubble just sent blinks out until its POST resolves.
+        var pendingTmp = (state.threadMessages || []).filter(function (m) { return String(m.id).indexOf("tmp-") === 0; });
+        // Skip the full DOM rebuild when the server list is unchanged: the
+        // 2s poll was re-creating every bubble (flicker + scroll jump).
+        var sig = msgs.map(function (m) { return String(m.id) + ":" + (m.status || "") + ":" + (m.body || "") + ":" + (m.mediaUrl || ""); }).join("|");
+        var unchanged = sig === state.lastThreadSig;
+        state.lastThreadSig = sig;
+        state.threadMessages = msgs.concat(pendingTmp);
         // Cache view-once URLs on arrival — the next 2s poll comes back
         // with mediaUrl: null (server consumes on first fetch), so the
         // first sighting is the only chance to keep the URL.
         msgs.forEach(function (mm) { if (mm.viewOnce && mm.mediaUrl) voMediaRemember(mm); });
         msgs.forEach(function (mm) { replyCache[String(mm.id)] = mm; });
         if (msgs.length) { var lm = msgs[msgs.length - 1]; lastStatusByConv[String(c.id)] = { status: lm.status || "sent", senderId: lm.senderId }; }
-        renderThread(c);
+        if (!unchanged || pendingTmp.length) renderThread(c);
+        else state.popMsgIds = {};
         if (hadPrev) freshPeer.forEach(function (m) { playReceiveSound(isGroupConv(c) ? "group" : "msg", m.id); });
         // The other side is looking at this thread: mark their messages
         // read as soon as they arrive here, so THEIR double tick turns
@@ -2580,9 +2589,21 @@
   }
 
   // ---------- send message / outbox (net-off queue, per user) ----------
-  function sendMessage(c, payload) {
+  function sendMessage(c, payload, tmpId) {
     return apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages", payload).then(function (j) {
-      if (j) { fetchThread(c); refreshConversations(); return j; }
+      if (j) {
+        // The POST already returns the real shaped message: swap it in
+        // place of the optimistic tmp bubble instead of re-fetching the
+        // whole thread (that round-trip is what made sends feel laggy).
+        if (tmpId && state.openConv && String(state.openConv.id) === String(c.id) && state.threadMessages) {
+          var replaced = false;
+          state.threadMessages.forEach(function (m, i) { if (String(m.id) === String(tmpId)) { state.threadMessages[i] = j; replaced = true; } });
+          if (!replaced && !state.threadMessages.some(function (m) { return String(m.id) === String(j.id); })) state.threadMessages.push(j);
+          animateSentId = j.id;
+          renderThread(c);
+        } else { fetchThread(c); }
+        refreshConversations(); return j;
+      }
       // Network down (or server unreachable): queue to the per-user outbox.
       outbox.push({ convId: c.id, payload: payload, at: Date.now() });
       saveOutbox(outbox);
@@ -2613,7 +2634,7 @@
     renderThread(c);
     clearReply();
     playSendSound();
-    sendMessage(c, { body: text, replyTo: rt || undefined, viewOnce: vo || undefined });
+    sendMessage(c, { body: text, replyTo: rt || undefined, viewOnce: vo || undefined }, tmpId);
   }
   function updateComposerToggle() {
     var hasText = $("composer-input").value.trim().length > 0;
@@ -2751,7 +2772,7 @@
   // iceConnectionState is connected/completed — signalling "answered" is
   // NOT media. Public STUN only (no TURN invented).
   var pc = null, localStream = null, remoteStream = null, activeCall = null, callTimer = null, signalTimer = null;
-  var appliedIce = 0, remoteDescSet = false, remoteDescReady = false, pendingIce = [], incomingShownId = null;
+  var appliedIce = 0, remoteDescSet = false, remoteDescReady = false, pendingIce = [], pendingOutIce = [], incomingShownId = null;
   function renderCalls() {
     var list = $("call-list"); list.innerHTML = "";
     var calls = state.calls;
@@ -2816,9 +2837,12 @@
   function makeCallPc(kind) {
     var peer = new RTCPeerConnection(STUN);
     peer.onicecandidate = function (ev) {
-      if (ev.candidate && activeCall && activeCall.id) {
-        apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/ice", { candidate: ev.candidate });
-      }
+      if (!ev.candidate || !activeCall) return;
+      // The caller's id is only known once the invite resolves; candidates
+      // gathered before that were silently dropped (no media path). Queue
+      // them and flush once the id exists (startCall does the flush).
+      if (activeCall.id) apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/ice", { candidate: ev.candidate });
+      else pendingOutIce.push(ev.candidate);
     };
     // "Connected" ONLY when ICE media is actually flowing — never on
     // signalling "answered" alone (that only means the other side picked up).
@@ -2906,7 +2930,7 @@
       // after it started, before the other side could answer. Only a real
       // decline ends the call; "missed" ends it only once the row is
       // stamped ended (age > 60s), which the ring timer also enforces.
-      if (sig.status === "declined") { endCall(true); return; }
+      if (sig.status === "declined" || sig.status === "ended") { endCall(true); return; }
       if (sig.status === "missed" && (sig.endedAt || (sig.startedAt && Date.now() - new Date(sig.startedAt).getTime() > 60000))) { endCall(true); return; }
       if (activeCall.role === "caller" && sig.answer && !remoteDescSet && pc) {
         remoteDescSet = true; // in-flight marker: never set the remote description twice
@@ -2969,7 +2993,7 @@
     var conv = null;
     state.conversations.forEach(function (c) { if (String(c.id) === String(call.conversationId)) conv = c; });
     activeCall = { conv: conv || { id: call.conversationId }, kind: kind, started: Date.now(), id: call.id, answered: true, role: "callee" };
-    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
+    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; pendingOutIce = []; remoteStream = null;
     if (!window.RTCPeerConnection) {
       showModal("Call", "<p>Calling is not supported in this browser.</p>", "OK");
       endCall(true); return;
@@ -3015,9 +3039,11 @@
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
     var started = Date.now();
     activeCall = { conv: conv, kind: kind, started: started, id: null, answered: false, role: "caller" };
-    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
-    // Invite via the backend with conversationId (not peer name).
-    var invite = apiPost("/api/chat-v2/calls", { conversationId: conv.id, kind: kind }).then(function (j) { return j && (j.id || j.callId); });
+    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; pendingOutIce = []; remoteStream = null;
+    // Invite via the backend with conversationId (not peer name). The id is
+    // stored the moment the invite resolves so ICE candidates gathered
+    // during createOffer are posted, not dropped for want of an id.
+    var invite = apiPost("/api/chat-v2/calls", { conversationId: conv.id, kind: kind }).then(function (j) { var id = j && (j.id || j.callId); if (activeCall) activeCall.id = id || null; return id; });
     var mediaDenied = false;
     var media = (!window.RTCPeerConnection ? Promise.reject(new Error("no rtc"))
       : requestMedia({ audio: true, video: kind === "video" }, kind === "video" ? "Video call" : "Voice call", function () { startCall(conv, kind); }))
@@ -3032,6 +3058,7 @@
       if (!activeCall) return;
       if (mediaDenied) { endCall(true); return; } // settings sheet already shown by requestMedia
       activeCall.id = res[0] || null;
+      if (activeCall.id && pendingOutIce.length) { var q = pendingOutIce; pendingOutIce = []; q.forEach(function (cand) { apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/ice", { candidate: cand }); }); }
       if (res[1] && activeCall.id) apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/offer", { sdp: res[1].sdp, type: res[1].type });
       if (!activeCall.id) { showModal("Call", "<p>Could not start the call — the server did not answer.</p>", "OK"); endCall(true); return; }
       if (signalTimer) clearInterval(signalTimer);
@@ -3099,7 +3126,12 @@
     if (rv) { try { rv.pause(); } catch (e) {} try { rv.srcObject = null; } catch (e) {} rv.classList.add("hidden"); }
     pendingIce = []; remoteDescReady = false; remoteDescSet = false; appliedIce = 0;
     if (activeCall) {
-      if (activeCall.id) apiPatch("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id), { status: activeCall.answered ? "answered" : (missed ? "missed" : "declined") });
+      // Hangup must reach the other side: an answered call ends as
+      // "ended" (pollSignal ends on it), never "answered" again (which
+      // changed nothing, so the other side's screen never closed).
+      // endedAt is always stamped so a ringing invite also stops ringing
+      // on the callee's side at once instead of lingering ~60s.
+      if (activeCall.id) apiPatch("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id), { status: activeCall.answered ? "ended" : (missed ? "missed" : "declined"), endedAt: new Date().toISOString() });
       activeCall = null;
     }
     incomingCall = null; incomingShownId = null;
@@ -5305,7 +5337,7 @@
       // Ringing incoming call (not yet answered): decline it, don't endCall.
       if (incomingCall && !activeCall) {
         var id = incomingCall.id;
-        apiPatch("/api/chat-v2/calls/" + encodeURIComponent(id), { status: "declined" });
+        apiPatch("/api/chat-v2/calls/" + encodeURIComponent(id), { status: "declined", endedAt: new Date().toISOString() });
         incomingCall = null; incomingShownId = null;
         $("call-overlay").classList.add("hidden");
         fetchCalls();

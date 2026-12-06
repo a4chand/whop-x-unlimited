@@ -76726,8 +76726,8 @@ var chatV2_default = (() => {
         return;
       }
       const status = req.body?.status;
-      if (!["answered", "declined", "missed"].includes(status)) {
-        res.status(400).json({ error: "status must be answered, declined or missed" });
+      if (!["answered", "declined", "missed", "ended"].includes(status)) {
+        res.status(400).json({ error: "status must be answered, declined, missed or ended" });
         return;
       }
       const endedAt = req.body?.endedAt ? new Date(req.body.endedAt) : null;
@@ -77242,6 +77242,11 @@ app_default.listen(port, async (err) => {
     process.exit(1);
   }
   logger.info({ port }, "Server listening");
+  // seedAdmin selects users.phone — on a DB cloned from an older schema
+  // the column does not exist yet (ensureChatV2 adds it, but runs after
+  // seedAdmin), so the admin seed failed and login 500ed. Ensure it
+  // first; harmless when the column already exists.
+  try { await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "phone" text`); } catch {}
   await seedAdmin();
   await ensureEditorsItems();
   await ensureSlotsItems();

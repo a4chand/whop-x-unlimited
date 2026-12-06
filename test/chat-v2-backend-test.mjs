@@ -180,7 +180,7 @@ async function reqDriveSmall(folder, token, blob, filename) {
 
 // ---------- (a) /me: username IS the panel name ----------
 let r = await req("GET", "/api/chat-v2/me", admin.token);
-check("(a) GET /me: username = panel name", r.status === 200 && r.json?.username === "A4CHAND V2 Admin" && r.json?.isMainAdmin === true, `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(a) GET /me: username = panel name", r.status === 200 && r.json?.username === "A4CHAND Admin" && r.json?.isMainAdmin === true, `got ${r.status} ${r.text.slice(0, 160)}`);
 r = await req("GET", "/api/chat-v2/me", null);
 check("(a) GET /me without token: 401", r.status === 401, `got ${r.status}`);
 
@@ -526,7 +526,7 @@ r = await req("POST", "/api/chat-v2/calls", admin.token, { conversationId: dmId,
 check("(w) call invite 201 ringing (video)", r.status === 201 && r.json?.ringing === true && r.json?.kind === "video", `got ${r.status} ${r.text.slice(0, 160)}`);
 const sigCallId = r.json?.id;
 r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
-check("(w) incoming: callee sees the ringing call + caller name", r.status === 200 && r.json?.some((c) => c.id === sigCallId && c.ringing === true && c.callerName === "A4CHAND V2 Admin"), `got ${r.status} ${JSON.stringify(r.json)}`);
+check("(w) incoming: callee sees the ringing call + caller name", r.status === 200 && r.json?.some((c) => c.id === sigCallId && c.ringing === true && c.callerName === "A4CHAND Admin"), `got ${r.status} ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/calls/incoming", u2.token);
 check("(w) incoming: a third user does NOT see it", r.status === 200 && !r.json?.some((c) => c.id === sigCallId), `got ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/calls/incoming", admin.token);
@@ -555,6 +555,18 @@ r = await req("PATCH", `/api/chat-v2/calls/${sigCallId}`, u1.token, { status: "a
 check("(w) callee PATCH answered 200", r.status === 200 && r.json?.status === "answered", `got ${r.status}`);
 r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
 check("(w) incoming: answered call no longer rings", r.status === 200 && !r.json?.some((c) => c.id === sigCallId));
+// (2026-12-05) hangup after answer: PATCH "ended" (+ endedAt) so the other
+// side's poll ends the call instead of the screen staying up forever.
+r = await req("PATCH", `/api/chat-v2/calls/${sigCallId}`, admin.token, { status: "ended", endedAt: new Date().toISOString() });
+check("(w) caller PATCH ended 200 (hangup after answer)", r.status === 200 && r.json?.status === "ended" && !!r.json?.endedAt, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/calls/${sigCallId}/signal`, u1.token);
+check("(w) signal after hangup: status ended, not ringing", r.status === 200 && r.json?.status === "ended" && r.json?.ringing === false, `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
+check("(w) incoming: ended call never rings", r.status === 200 && !r.json?.some((c) => c.id === sigCallId));
+r = await req("PATCH", `/api/chat-v2/calls/${sigCallId}`, admin.token, { status: "bogus" });
+check("(w) PATCH unknown status: 400", r.status === 400, `got ${r.status}`);
+r = await req("PATCH", `/api/chat-v2/calls/${sigCallId}`, u2.token, { status: "ended" });
+check("(w) PATCH ended as non-party: 403", r.status === 403, `got ${r.status}`);
 
 // ---------- (x) presence: offline stamps last-seen at disconnect ----------
 // u1 heartbeat was sent in (e)/(n) but may have aged out; re-heartbeat first.

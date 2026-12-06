@@ -143,7 +143,8 @@ check("404 handling: single-endpoint 404 marks feature unavailable, does not fli
 check("ticks: status sent=single grey, delivered=double grey, read=double BLUE",
   js.includes('m.status') && js.includes('"read"') && js.includes('"delivered"') && js.includes("ticksHtml") &&
   css.includes(".ticks.sent") && css.includes(".ticks.delivered") && css.includes(".ticks.read"));
-check("ticks: re-fetch thread after send so the tick updates", js.includes("fetchThread(c); refreshConversations()"));
+check("ticks: tick updates after send — tmp bubble swapped for the real message (or thread re-fetched when no tmp)",
+  js.includes("state.threadMessages[i] = j") && js.includes("refreshConversations(); return j;") && js.includes("fetchThread(c)"));
 
 // (13) Per-user local keys: outbox key includes the user id; owner change wipes old data.
 check("per-user isolation: outbox key includes user id; owner mismatch wipes a4cv2: keys",
@@ -233,8 +234,8 @@ check("calls: signalling routes exist — offer/answer/ice/signal + incoming pol
   js.includes('/offer", { sdp:') && js.includes('/answer", { sdp:') && js.includes('/ice", { candidate:') &&
   js.includes('/signal")') && js.includes("answerCall") && js.includes("showIncomingCall") &&
   js.includes("call-accept") && js.includes("pollSignal") && js.includes("drainRemoteIce"));
-check("calls: callee answer posts answer + PATCH answered; decline PATCHes declined",
-  js.includes('{ status: "answered" }') && js.includes('{ status: "declined" }'));
+check("calls: callee answer posts answer + PATCH answered; decline PATCHes declined (+ endedAt)",
+  js.includes('{ status: "answered" }') && js.includes('{ status: "declined", endedAt:'));
 check("last-seen: pagehide/beforeunload sends keepalive POST /presence/offline",
   js.includes("/api/chat-v2/presence/offline") && js.includes('addEventListener("pagehide"') && js.includes("keepalive: true") && js.includes("sendOffline"));
 check("last-seen: online shown BLUE (presence text + list dot)",
@@ -298,6 +299,14 @@ check("calls: local video play()ed on both sides",
   js.includes("lv.play()"));
 check("calls: endCall tears down remote stream + audio/video elements",
   js.includes("remoteStream.getTracks()") && js.includes("ra.srcObject = null"));
+check("calls: hangup after answer PATCHes 'ended' + endedAt so the other side auto-ends (pollSignal ends on ended)",
+  js.includes('sig.status === "ended"') && js.includes('activeCall.answered ? "ended"') && js.includes('endedAt: new Date().toISOString()'));
+check("calls: caller ICE gathered before the invite id exists is queued (pendingOutIce) and flushed once the id is set",
+  js.includes("pendingOutIce") && js.includes("pendingOutIce.push(ev.candidate)") && js.includes("pendingOutIce.length"));
+check("messages: sendMessage swaps the POST response in place of the optimistic tmp bubble (no re-fetch lag)",
+  js.includes("function sendMessage(c, payload, tmpId)") && js.includes("state.threadMessages[i] = j") && js.includes("animateSentId = j.id"));
+check("messages: fetchThread keeps optimistic tmp bubbles across polls + skips the full rebuild when the list is unchanged",
+  js.includes('indexOf("tmp-") === 0') && js.includes("lastThreadSig") && js.includes("msgs.concat(pendingTmp)") && js.includes("if (!unchanged || pendingTmp.length) renderThread(c)"));
 check("media: fmtMB helper + MB shown in upload progress (not just %)",
   js.includes("fmtMB") && js.includes("MB / ") && js.includes("· ") && js.includes("setMediaProgress"));
 check("media: preview shows HD size and MP4/Standard size before sending",
