@@ -1166,6 +1166,7 @@
         var st = ls ? ls.status : "sent";
         lastTick = '<span class="prev-ticks ' + (st === "read" ? "read" : st === "delivered" ? "delivered" : "sent") + '">' + (st === "sent" ? "✓" : "✓✓") + "</span>";
       }
+      if (last && last.mediaType === "system") lastTick = ""; // no ticks on a system event
       var prevText = last ? (last.body || "") : (c.lastPreview || "");
       if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "Photo" : last.mediaType === "video" ? "Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
       var prevHtml = lt
@@ -1479,7 +1480,7 @@
         sep.textContent = dd.toDateString() === now.toDateString() ? "Today" : dd.toDateString() === y.toDateString() ? "Yesterday" : MONTHS[dd.getMonth()] + " " + dd.getDate() + ", " + dd.getFullYear();
         body.appendChild(sep);
       }
-      var node = groupMsgRow(c, m, msgNode(c, m));
+      var node = m.mediaType === "system" ? msgNode(c, m) : groupMsgRow(c, m, msgNode(c, m));
       if ((animateSentId && String(m.id) === String(animateSentId)) || (state.popMsgIds && state.popMsgIds[String(m.id)])) node.classList.add("msg-pop");
       body.appendChild(node);
     });
@@ -1838,9 +1839,37 @@
   // Group sender colours (one colour per member, WhatsApp-style).
   var SENDER_COLORS = ["#128c7e", "#7b1fa2", "#c2185b", "#1565c0", "#ef6c00", "#2e7d32", "#6a1b9a", "#00838f"];
   function senderColor(id) { var n = 0; String(id || "").split("").forEach(function (ch) { n = (n * 31 + ch.charCodeAt(0)) % 997; }); return SENDER_COLORS[n % SENDER_COLORS.length]; }
+  // System-message text (2026-12-06): the server stores group membership
+  // events as JSON {sys:"added"|"removed", by, ids, names, text}. Rendered
+  // viewer-aware: "You were added to the group" for the added member,
+  // "You added X" / "You removed X" for the actor, the plain sentence for
+  // everyone else. A non-JSON body (old data) shows as-is.
+  function parseSystemBody(m) {
+    try { var o = JSON.parse(m.body || ""); if (o && (o.sys === "added" || o.sys === "removed")) return o; } catch (e) {}
+    return null;
+  }
+  function systemDisplayText(m) {
+    var o = parseSystemBody(m);
+    if (!o) return m.body || "";
+    var names = (o.names || []).join(", ");
+    if (o.sys === "added") {
+      if (me && o.ids && o.ids.some(function (id) { return String(id) === String(me.id); })) return "You were added to the group";
+      if (me && String(o.by) === String(me.id)) return "You added " + names + " to the group";
+      return o.text || "";
+    }
+    if (me && String(o.by) === String(me.id)) return "You removed " + names + " from the group";
+    return o.text || "";
+  }
   function msgNode(c, m) {
     var mine = me && String(m.senderId) === String(me.id);
     var d = document.createElement("div");
+    // SYSTEM MESSAGES (2026-12-06): group add/remove events — a centered
+    // grey chip, no bubble, no ticks, no long-press, no DP avatar.
+    if ((m.mediaType || "text") === "system") {
+      d.className = "sys-msg";
+      d.innerHTML = '<span class="sys-chip">' + esc(systemDisplayText(m)) + "</span>";
+      return d;
+    }
     d.className = "msg " + (mine ? "out" : "in"); d.dataset.mid = m.id;
     var inner = "";
     var mt = m.mediaType || "text";
@@ -2755,7 +2784,14 @@
     });
   }
   function notifySystem(n) {
-    var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
+    // (2026-12-06) Group messages: title = GROUP name (n.title, set by the
+    // server), body = "Sender: message". DMs/calls: title = sender name.
+    var isGroupNotif = false;
+    if (n.refType === "chat_v2_conversation" && n.refId) {
+      var nConv = (state.conversations || []).filter(function (x) { return String(x.id) === String(n.refId); })[0];
+      isGroupNotif = !!(nConv && isGroupConv(nConv));
+    }
+    var payload = { type: "notify", title: isGroupNotif ? (n.title || "Group") : (n.actorName ? n.actorName : (n.title || "A4CHAND V2")), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
     // Sender's DP (server field actorAvatar; null when the sender has no
     // DP): the service worker shows it as the notification icon.
     if (n.actorAvatar) payload.icon = n.actorAvatar;
@@ -4586,8 +4622,25 @@
     members.forEach(function (m) {
       var row = document.createElement("div"); row.className = "member-row";
       var isMe = me && String(m.id) === String(me.id);
+      var isCreator = c.createdBy != null && String(m.id) === String(c.createdBy);
       var name = isMe ? "You" : (m.name || m.username || "?");
       row.innerHTML = '<div class="avatar">' + (m.dpUrl ? '<img src="' + esc(m.dpUrl) + '" alt="" />' : esc(initials(name))) + '</div><div><strong>' + esc(name) + '</strong>' + (isMe ? '<br /><span class="hint" style="color:var(--wa-green)">Add member tag</span>' : "") + "</div>" + (m.role === "admin" ? '<span class="admin-badge">Group Admin</span>' : "");
+      // (2026-12-06) Remove member: creator/admin only, never self or the
+      // creator. The removed member loses the group and a system message
+      // records it in the thread.
+      if (canAddMembers(c) && !isMe && !isCreator) {
+        var rmBtn = document.createElement("button"); rmBtn.type = "button"; rmBtn.className = "member-remove-btn"; rmBtn.textContent = "Remove";
+        rmBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          showModal("Remove " + (m.username || m.name || "this member") + "?", "<p>They will no longer see or send messages in this group.</p>", "Remove", function () {
+            apiDelete("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/members/" + encodeURIComponent(m.id)).then(function (r) {
+              if (r && r.members) { state.openConv = r; refreshConversations(); renderProfileMembers(r); }
+              else showModal("Could not remove", "<p>Try again.</p>", "OK", function () {});
+            });
+          });
+        });
+        row.appendChild(rmBtn);
+      }
       row.addEventListener("click", function () { if (!isMe && m.username) startChatWith({ username: m.username }); });
       list.appendChild(row);
     });
@@ -4618,8 +4671,12 @@
       if (memberIds[String(p.id)] || memberNames[String(p.username).toLowerCase()]) return;
       var key = String(p.username).toLowerCase();
       if (seen[key]) return; seen[key] = true;
-      out.push({ id: p.id, username: p.username, name: p.name || p.username, dpUrl: p.dpUrl || null });
+      // (2026-12-06) Recent contacts FIRST: last activity = the DM's last
+      // message time, falling back to the conversation's creation time.
+      var lastAt = (conv.lastMessage && conv.lastMessage.createdAt) || conv.createdAt || 0;
+      out.push({ id: p.id, username: p.username, name: p.name || p.username, dpUrl: p.dpUrl || null, lastAt: new Date(lastAt).getTime() || 0 });
     });
+    out.sort(function (a, b) { return b.lastAt - a.lastAt; });
     return out;
   }
   function openAddMembersSheet() {
@@ -4670,7 +4727,12 @@
       av.innerHTML = p.dpUrl ? '<img src="' + esc(p.dpUrl) + '" alt="" />' : esc(initials(p.name || p.username));
       var meta = document.createElement("div");
       meta.innerHTML = "<strong>" + esc(p.name || p.username) + "</strong><br /><span class=\"hint\">@" + esc(p.username) + "</span>";
-      row.appendChild(cb); row.appendChild(av); row.appendChild(meta);
+      // (2026-12-06) One-tap Add per row — no need to tick the checkbox
+      // and scroll to the submit button. The sheet stays open afterwards
+      // so more people can be added in the same visit.
+      var addBtn = document.createElement("button"); addBtn.type = "button"; addBtn.className = "btn-mini"; addBtn.textContent = "Add"; addBtn.disabled = !allowed;
+      addBtn.addEventListener("click", function (e) { e.preventDefault(); addMembersNow([p.username], true); });
+      row.appendChild(cb); row.appendChild(av); row.appendChild(meta); row.appendChild(addBtn);
       list.appendChild(row);
     });
     // Existing members, read-only, below the candidates.
@@ -4684,12 +4746,16 @@
       list.appendChild(row);
     });
   }
-  function submitAddMembers() {
+  // (2026-12-06) Shared add path: the one-tap per-row Add and the
+  // checkbox multi-select both add to the EXISTING group — never a new one.
+  // keepOpen: after a one-tap add the sheet stays open (re-rendered, the
+  // added person now under "Already in group") so more people can be
+  // added; the bulk submit still closes it.
+  function addMembersNow(usernames, keepOpen) {
     var c = state.openConv; if (!c || !isGroupConv(c)) return;
     var note = $("add-members-note");
     if (!canAddMembers(c)) { if (note) note.textContent = "Only the group creator or an admin can add members"; return; }
-    var usernames = Object.keys(addMembersSelected).map(function (k) { return addMembersSelected[k]; });
-    if (!usernames.length) { if (note) note.textContent = "Select at least one person to add."; return; }
+    if (!usernames || !usernames.length) { if (note) note.textContent = "Select at least one person to add."; return; }
     var btn = $("add-members-submit");
     if (btn) { btn.disabled = true; btn.textContent = "Adding…"; }
     if (note) note.textContent = "";
@@ -4704,8 +4770,10 @@
         // a failed refresh left the old list on screen and it looked like
         // nobody had joined, although the server had added them).
         if (r.data && r.data.id) { state.openConv = r.data; renderProfileMembers(r.data); }
+        addMembersSelected = {};
         // Refresh the list, re-sync the open conversation, re-render the
-        // profile members list, then close the sheet.
+        // profile members list, then close the sheet (bulk submit) or
+        // re-render the candidates (one-tap, so more can be added).
         api("/api/chat-v2/conversations").then(function (j) {
           if (j) {
             var arr = Array.isArray(j) ? j : (j.conversations || []);
@@ -4715,13 +4783,18 @@
             var fresh = arr.filter(function (x) { return String(x.id) === String(c.id); })[0];
             if (fresh) { state.openConv = fresh; renderProfileMembers(fresh); }
           }
-          hideSheets();
-        }).catch(function () { hideSheets(); });
+          if (keepOpen) { renderAddMembersList(); if (note) note.textContent = "Added " + usernames.join(", ") + "."; }
+          else hideSheets();
+        }).catch(function () { if (keepOpen) renderAddMembersList(); else hideSheets(); });
         return;
       }
       var msg = (r && r.data && (r.data.error || r.data.message)) || "Could not add members — try again.";
       if (note) note.textContent = msg;
     });
+  }
+  function submitAddMembers() {
+    var usernames = Object.keys(addMembersSelected).map(function (k) { return addMembersSelected[k]; });
+    addMembersNow(usernames, false);
   }
   function setProfileTab(tab) {
     document.querySelectorAll("#profile-tabs [data-ptab]").forEach(function (b) { b.classList.toggle("active", b.dataset.ptab === tab); });
@@ -4764,6 +4837,8 @@
       $("profile-desc-wrap").classList.toggle("hidden", !c.bio);
       $("profile-desc-more").classList.add("hidden");
       renderProfileMembers(c);
+      // (2026-12-06) Delete-group row: creator/admin only.
+      $("gp-delete-group").style.display = canAddMembers(c) ? "" : "none";
       $("gp-created-by").textContent = c.createdAt ? "Created " + fmtDateTime(c.createdAt) : "";
       // Group tabs: Members / Media / Settings.
       $("profile-tabs").classList.remove("hidden");
@@ -5557,6 +5632,17 @@
       var c = state.openConv; if (!c) return;
       showModal("Leave group?", "<p>You will leave this group and stop getting its messages.</p>", "Leave", function () {
         apiDelete("/api/chat-v2/conversations/" + encodeURIComponent(c.id)).then(function () {
+          state.openConv = null; closeProfile(); switchTab("chats"); refreshConversations();
+        });
+      });
+    });
+    // (2026-12-06) Delete group for EVERYONE — creator/admin only (the row
+    // itself is hidden for other members in openProfile).
+    $("gp-delete-group").addEventListener("click", function () {
+      var c = state.openConv;
+      if (!c || !isGroupConv(c) || !canAddMembers(c)) return;
+      showModal("Delete group?", "<p>This deletes the group for EVERYONE — every member loses it and all its messages are gone. This cannot be undone.</p>", "Delete group", function () {
+        apiDelete("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "?forEveryone=1").then(function () {
           state.openConv = null; closeProfile(); switchTab("chats"); refreshConversations();
         });
       });

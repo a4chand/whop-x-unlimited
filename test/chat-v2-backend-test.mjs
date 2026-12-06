@@ -965,6 +965,108 @@ await req("PATCH", "/api/chat-v2/settings", u2.token, { theme: "dark" });
   } // end: Drive-upload block present
 }
 
+// ---------- (ag) add members writes a system message the new member sees ----------
+// (2026-12-06) The added member must AUTOMATICALLY see the group + a system
+// message ("you were added") when they open it — not just a phone notification.
+r = await req("POST", "/api/auth/register", null, { email: "user6@test.local", password: "testpass123", name: "Test User 6" });
+check("(ag) register user6 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const u6 = await login("user6@test.local");
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Sys Group", usernames: ["Test User 1", "Test User 2"] });
+check("(ag) sys group create 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const sysGroupId = r.json?.id;
+r = await req("POST", `/api/chat-v2/conversations/${sysGroupId}/members`, admin.token, { usernames: ["Test User 6"] });
+check("(ag) creator adds user6 200", r.status === 200 && r.json?.members?.some((m) => m.id === u6.user.id), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/conversations/${sysGroupId}/messages`, u6.token);
+const sysMsgU6 = (r.json?.messages || []).find((m) => m.mediaType === "system");
+let sysParsed = null; try { sysParsed = JSON.parse(sysMsgU6?.body || ""); } catch {}
+check("(ag) new member sees a system message in the thread", r.status === 200 && !!sysMsgU6 && sysParsed?.sys === "added" && sysParsed?.ids?.includes(u6.user.id) && /added Test User 6/.test(sysParsed?.text || ""), `got ${r.status} ${JSON.stringify(sysMsgU6)}`);
+r = await req("GET", "/api/chat-v2/conversations", u6.token);
+const sysShape = r.json?.find((c) => c.id === sysGroupId);
+check("(ag) new member's list shows the group, preview is plain text (no JSON)", !!sysShape && typeof sysShape.lastMessage?.body === "string" && !sysShape.lastMessage.body.startsWith("{") && /added Test User 6/.test(sysShape.lastMessage.body), `got ${JSON.stringify(sysShape?.lastMessage)}`);
+r = await req("GET", `/api/chat-v2/conversations/${sysGroupId}/messages`, u1.token);
+check("(ag) existing member sees the same system message", (r.json?.messages || []).some((m) => m.mediaType === "system" && /added Test User 6/.test(m.body || "")), `got ${JSON.stringify((r.json?.messages || []).map((m) => m.mediaType))}`);
+r = await req("GET", "/api/chat-v2/unread", u6.token);
+check("(ag) system message counts as unread for the new member", (r.json?.conversations || []).some((c) => c.conversationId === sysGroupId && c.unreadCount >= 1), `got ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${sysGroupId}/messages`, u6.token, { body: "Hacked system", mediaType: "system" });
+const hacked = await req("GET", `/api/chat-v2/conversations/${sysGroupId}/messages`, admin.token);
+check("(ag) users cannot send a system message (coerced to text)", r.status === 201 && !(hacked.json?.messages || []).some((m) => m.mediaType === "system" && m.body === "Hacked system"), `got ${r.status} ${JSON.stringify((hacked.json?.messages || []).slice(-2))}`);
+
+// ---------- (ah) remove member: access cut + system message + notification ----------
+// Sys Group members now: admin, u1, u2, u6.
+const removedNotifBefore = countKind(await notifs(u1.token), "chat_v2_members_removed", sysGroupId);
+r = await req("DELETE", `/api/chat-v2/conversations/${sysGroupId}/members/${u6.user.id}`, admin.token);
+check("(ah) creator removes user6 200 + member gone", r.status === 200 && r.json?.members?.every((m) => m.id !== u6.user.id), `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/chat-v2/conversations", u6.token);
+check("(ah) removed member no longer sees the group", r.status === 200 && !r.json?.some((c) => c.id === sysGroupId), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("GET", `/api/chat-v2/conversations/${sysGroupId}/messages`, u6.token);
+check("(ah) removed member cannot read the thread (403)", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${sysGroupId}/messages`, u6.token, { body: "I am out" });
+check("(ah) removed member cannot send (403)", r.status === 403, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${sysGroupId}/messages`, u1.token);
+const sysRemoved = (r.json?.messages || []).find((m) => m.mediaType === "system" && /removed Test User 6/.test(m.body || ""));
+check("(ah) remaining members see a system message for the removal", !!sysRemoved, `got ${JSON.stringify((r.json?.messages || []).filter((m) => m.mediaType === "system"))}`);
+check("(ah) removal notifies a remaining member", countKind(await notifs(u1.token), "chat_v2_members_removed", sysGroupId) === removedNotifBefore + 1);
+check("(ah) removal does NOT notify the removed member", countKind(await notifs(u6.token), "chat_v2_members_removed", sysGroupId) === 0);
+r = await req("DELETE", `/api/chat-v2/conversations/${sysGroupId}/members/${u2.user.id}`, u1.token);
+check("(ah) non-admin remove: 403", r.status === 403, `got ${r.status}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${sysGroupId}/members/${admin.user.id}`, admin.token);
+check("(ah) remove the creator: 400", r.status === 400, `got ${r.status}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${sysGroupId}/members/${u6.user.id}`, admin.token);
+check("(ah) remove a non-member: 404", r.status === 404, `got ${r.status}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${dmId}/members/${u2.user.id}`, admin.token);
+check("(ah) remove from a DM: 404", r.status === 404, `got ${r.status}`);
+
+// ---------- (ai) group message notifications: group name on top, sender + message below, sender DP ----------
+// Set a DP on the admin first so the icon assertion is real (cleared after).
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "https://example.com/dp-group.png" });
+check("(ai) set admin DP 200", r.status === 200 && r.json?.dpUrl === "https://example.com/dp-group.png", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Notif Group", usernames: ["Test User 1", "Test User 2"] });
+check("(ai) notif group create 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const notifGroupId = r.json?.id;
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "dm name check" });
+n1 = await notifs(u1.token);
+const dmNotifAi = n1.notifications.find((n) => n.kind === "chat_v2_message" && n.refId === dmId && n.body === "dm name check");
+const senderName = dmNotifAi?.title;
+check("(ai) DM notification title is the sender name", !!dmNotifAi && !!senderName, `got ${JSON.stringify(dmNotifAi)}`);
+await req("POST", `/api/chat-v2/conversations/${notifGroupId}/messages`, admin.token, { body: "group body check" });
+n1 = await notifs(u1.token);
+const grpNotif = n1.notifications.find((n) => n.kind === "chat_v2_message" && n.refId === notifGroupId && n.body === `${senderName}: group body check`);
+check("(ai) group notification title = GROUP name, body = sender + message", !!grpNotif && grpNotif.title === "Notif Group", `got ${JSON.stringify(grpNotif)}`);
+check("(ai) group notification icon = SENDER's DP (not the app icon)", !!grpNotif && grpNotif.actorAvatar === "https://example.com/dp-group.png", `got ${JSON.stringify(grpNotif?.actorAvatar)}`);
+const pendAi = await req("GET", "/api/notifications/pending", u1.token);
+const grpPend = (pendAi.json?.pending || []).find((n) => n.kind === "chat_v2_message" && n.refId === notifGroupId && n.body === `${senderName}: group body check`);
+check("(ai) pending queue carries the same group title + sender DP", !!grpPend && grpPend.title === "Notif Group" && grpPend.actorAvatar === "https://example.com/dp-group.png", `got ${JSON.stringify(grpPend)}`);
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "" });
+check("(ai) clear admin DP 200 (cleanup)", r.status === 200 && r.json?.dpUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
+
+// ---------- (aj) delete group for everyone ----------
+// Notif Group members: admin, u1, u2.
+r = await req("DELETE", `/api/chat-v2/conversations/${notifGroupId}?forEveryone=1`, u1.token);
+check("(aj) non-admin delete-for-everyone: 403", r.status === 403, `got ${r.status}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${dmId}?forEveryone=1`, admin.token);
+check("(aj) delete-for-everyone on a DM: 400", r.status === 400, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/conversations", u1.token);
+check("(aj) group still listed for a member before the delete", r.status === 200 && r.json?.some((c) => c.id === notifGroupId), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${notifGroupId}?forEveryone=1`, admin.token);
+check("(aj) creator delete-for-everyone 200", r.status === 200 && r.json?.deletedForEveryone === true, `got ${r.status} ${r.text.slice(0, 160)}`);
+for (const [who, tok] of [["admin", admin.token], ["u1", u1.token], ["u2", u2.token]]) {
+  r = await req("GET", "/api/chat-v2/conversations", tok);
+  check(`(aj) group gone from ${who}'s list`, r.status === 200 && !r.json?.some((c) => c.id === notifGroupId), `got ids=${r.json?.map((c) => c.id)}`);
+}
+r = await req("GET", `/api/chat-v2/conversations/${notifGroupId}/messages`, u1.token);
+check("(aj) ex-member cannot open the deleted thread (403/404)", r.status === 403 || r.status === 404, `got ${r.status}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${notifGroupId}?forEveryone=1`, admin.token);
+check("(aj) second delete-for-everyone 404", r.status === 404, `got ${r.status}`);
+// Plain DELETE (leave) still only removes me — the group survives for others.
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Leave Group", usernames: ["Test User 1", "Test User 2"] });
+const leaveGroupId = r.json?.id;
+r = await req("DELETE", `/api/chat-v2/conversations/${leaveGroupId}`, u1.token);
+check("(aj) plain DELETE (leave) 200", r.status === 200 && r.json?.ok === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/conversations", u1.token);
+check("(aj) leaver loses the group", r.status === 200 && !r.json?.some((c) => c.id === leaveGroupId), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(aj) group survives for the creator after a plain leave", r.status === 200 && r.json?.some((c) => c.id === leaveGroupId), `got ids=${r.json?.map((c) => c.id)}`);
+
 // ---------- (l) FCM unconfigured: server logged it once, never threw ----------
 await new Promise((r) => setTimeout(r, 300));
 let log = "";

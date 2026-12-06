@@ -206,6 +206,10 @@ body {
 /* Date separator pill — theme-aware (was inline white bg + grey text,
    which stuck out as a white pill in dark mode). */
 .date-sep { align-self: center; background: #fff; border-radius: 8px; box-shadow: 0 1px 1px rgba(0,0,0,.12); color: #667781; font-size: 12px; padding: 5px 12px; margin: 8px 0; }
+/* System messages (2026-12-06): group add/remove events — a centered grey
+   chip like the date separator, no bubble, no ticks, no long-press. */
+.sys-msg { align-self: center; display: flex; justify-content: center; margin: 6px 0; max-width: 100%; }
+.sys-msg .sys-chip { background: #fff; border-radius: 8px; box-shadow: 0 1px 1px rgba(0,0,0,.12); color: #667781; font-size: 12px; padding: 5px 12px; text-align: center; max-width: 92%; overflow-wrap: break-word; }
 /* Quote block on top of a bubble (sender name + quoted text).
    FIX (2026-12-02): the quoted text used to be single-line nowrap and got
    CUT at the right edge. It now wraps (up to 3 lines) and never clips. */
@@ -248,6 +252,11 @@ body {
 .reply-preview .rp-cancel { background: none; border: none; font-size: 18px; color: var(--muted); cursor: pointer; padding: 4px 6px; }
 .mini-toggle { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; cursor: pointer; }
 .btn-primary { background: var(--wa-teal); color: #fff; border: none; border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+/* Small one-tap Add button on each add-member candidate row (2026-12-06). */
+.btn-mini { background: var(--wa-teal); color: #fff; border: none; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer; margin-left: auto; flex: 0 0 auto; }
+.btn-mini:disabled { opacity: .5; }
+/* Remove button on each group member row (2026-12-06). */
+.member-remove-btn { background: none; border: none; color: #d92d20; font-size: 13px; font-weight: 600; cursor: pointer; margin-left: auto; padding: 6px 4px; flex: 0 0 auto; }
 .btn-primary.round { border-radius: 50%; width: 40px; height: 40px; padding: 0; font-size: 18px; flex: 0 0 auto; }
 .btn-danger { background: var(--red); color: #fff; border: none; border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
 .btn-ghost { background: none; border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 10px 16px; font-size: 14px; cursor: pointer; }
@@ -570,6 +579,7 @@ body.dark .msg.in .voice-play { color: #e9edef; }
 body.dark .msg .view-once { color: #ffd75e; }
 body.dark .msg-media-ph { background: rgba(0,0,0,.35); }
 body.dark .date-sep { background: #182229; color: #8696a0; box-shadow: 0 1px 1px rgba(0,0,0,.4); }
+body.dark .sys-msg .sys-chip { background: #182229; color: #8696a0; box-shadow: 0 1px 1px rgba(0,0,0,.4); }
 body.dark input::placeholder, body.dark textarea::placeholder { color: #8696a0; }
 body.dark .profile-section { border-top-color: #0b141a; }
 body.dark .profile-tabs button { color: #8696a0; }

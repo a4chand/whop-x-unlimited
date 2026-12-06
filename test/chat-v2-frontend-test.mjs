@@ -486,11 +486,11 @@ check("f3: live search box filters by name/username; exact username adds a row f
 check("f3: existing members shown read-only below as 'Already in group'",
   js.includes('"Already in group"') && js.includes("add-members-head"));
 check("f3: Add button POSTs {usernames} to /members; the submit path never opens the create-group sheet",
-  (() => { const body = js.slice(js.indexOf("function submitAddMembers"), js.indexOf("function setProfileTab")); return body.includes("/members") && body.includes("usernames: usernames") && !body.includes("openGroupSheet"); })());
+  (() => { const body = js.slice(js.indexOf("function addMembersNow"), js.indexOf("function setProfileTab")); return body.includes("/members") && body.includes("usernames: usernames") && !body.includes("openGroupSheet"); })());
 check("f3: success refreshes conversations + re-renders profile members, then closes the sheet",
   js.includes("renderProfileMembers(fresh)") && js.includes("state.openConv = fresh"));
-check("f3: POST response applied at once (members visible even if the follow-up refresh fails) + sheet always closes",
-  (() => { const body = js.slice(js.indexOf("function submitAddMembers"), js.indexOf("function setProfileTab")); return body.includes("if (r.data && r.data.id) { state.openConv = r.data; renderProfileMembers(r.data); }") && body.includes("}).catch(function () { hideSheets(); })"); })());
+check("f3: POST response applied at once (members visible even if the follow-up refresh fails) + bulk submit closes the sheet (one-tap re-renders instead)",
+  (() => { const body = js.slice(js.indexOf("function addMembersNow"), js.indexOf("function setProfileTab")); return body.includes("if (r.data && r.data.id) { state.openConv = r.data; renderProfileMembers(r.data); }") && body.includes("else hideSheets();") && body.includes("if (keepOpen) { renderAddMembersList();"); })());
 check("f3: shaped conversation carries createdBy (frontend gate matches the backend creator check)",
   (() => { const srv = read("api-server/index.mjs"); const body = srv.slice(srv.indexOf("async function chatV2ShapeConversation"), srv.indexOf("var CHAT_V2_MEDIA_TYPES")); return body.includes("createdBy: conv.createdBy"); })());
 check("f3: server error message shown in the sheet note (apiRaw, not silent null)",
@@ -552,6 +552,22 @@ check("f7: default stays dark (no choice ever made) + pre-paint script still rea
   js.includes('a.theme || "dark"') && html.includes(":appearance") && html.includes('document.body.classList.add("dark")'));
 check("f7: server settings endpoints exist (GET/PATCH /settings, theme on /me)",
   (() => { const srv = read("api-server/index.mjs"); return srv.includes('router.get("/settings"') && srv.includes('router.patch("/settings"') && srv.includes("chat_v2_settings") && srv.includes("usernameIsPanelName: true, theme"); })());
+
+// ---------- group management (2026-12-06): add/remove/delete + group notifications ----------
+const srvGm = read("api-server/index.mjs");
+check("gm: server inserts a system message on add + remove (mediaType system)", srvGm.includes("chatV2InsertSystemMessage") && srvGm.includes('chatV2InsertSystemMessage(conv.id, me, "added"') && srvGm.includes('chatV2InsertSystemMessage(conv.id, me, "removed"'));
+check("gm: system body is JSON {sys, by, ids, names, text} + list preview strips it to plain text", srvGm.includes("chatV2SystemBody") && srvGm.includes("chatV2SystemDisplayText") && srvGm.includes("chatV2SystemDisplayText(last.body"));
+check("gm: group message notification title = group name, body = sender + message", srvGm.includes("notifTitle") && srvGm.includes('isGroupMsg ? (conversation.title || "Group") : sender.name') && srvGm.includes("`${sender.name}: ${preview}`"));
+check("gm: delete-for-everyone endpoint (?forEveryone=1, groups only, creator/admin)", srvGm.includes('forEveryone === "1"') && srvGm.includes("deletedForEveryone: true") && srvGm.includes("Only groups can be deleted for everyone") && srvGm.includes("Only the group creator or an admin can delete the group for everyone"));
+check("gm: remove member clears pins/favorites + notifies remaining members only", srvGm.includes('kind: "chat_v2_members_removed"'));
+check("gm: frontend renders system messages as a centered grey chip (viewer-aware)", js.includes("systemDisplayText") && js.includes("You were added to the group") && js.includes('"sys-msg"') && js.includes("sys-chip"));
+check("gm: system messages skip the group DP wrapper + list preview has no ticks", js.includes('m.mediaType === "system" ? msgNode(c, m) : groupMsgRow') && js.includes('last.mediaType === "system"') && js.includes("no ticks on a system event"));
+check("gm: picker sorts candidates by last activity (recent contacts first)", js.includes("dmCandidatesForGroup") && js.includes("lastAt") && js.includes("out.sort(function (a, b) { return b.lastAt - a.lastAt; })"));
+check("gm: one-tap Add per picker row (shared add path, sheet stays open)", js.includes("addMembersNow") && js.includes('className = "btn-mini"') && js.includes("addMembersNow([p.username], true)"));
+check("gm: Remove button in group profile (creator/admin only, never self/creator)", js.includes("member-remove-btn") && js.includes("/members/\" + encodeURIComponent(m.id)"));
+check("gm: Delete group row in settings (creator/admin only) + forEveryone call", html.includes('id="gp-delete-group"') && js.includes("gp-delete-group") && js.includes("?forEveryone=1"));
+check("gm: foreground notification title = group name for group messages", js.includes("isGroupNotif") && js.includes('isGroupNotif ? (n.title || "Group")'));
+check("gm: system chip + mini-add + remove-button styles exist (light + dark)", css.includes(".sys-msg") && css.includes(".sys-chip") && css.includes(".btn-mini") && css.includes(".member-remove-btn") && css.includes("body.dark .sys-msg .sys-chip"));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final. Two-peer WebRTC media is covered separately by test/chat-v2-webrtc-test.mjs (headless Chrome under ~/.cache/puppeteer) — see its header for the VM ICE-transport limit.");
