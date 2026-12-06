@@ -1,6 +1,6 @@
 // A4CHAND V2 — Order History video-link search tests (ported from main panel).
 // Extracts the shipped a4normLink / a4videoId / a4matchLink helpers from the
-// LIVE bundle (assets/index-87071d48.js) and runs 16 cases against them, so the
+// LIVE bundle (assets/index-9a8cdb96.js) and runs 16 cases against them, so the
 // test proves what the user will actually run — not a copy of the code.
 // Run: node test/link-match-test.mjs   (exit 0 = all pass)
 import { readFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const bundle = readFileSync(join(root, "assets/index-87071d48.js"), "utf8");
+const bundle = readFileSync(join(root, "assets/index-9a8cdb96.js"), "utf8");
 
 // --- extract the three helpers verbatim from the shipped bundle ---
 const start = bundle.indexOf("function a4normLink");
