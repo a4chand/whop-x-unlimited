@@ -141,7 +141,7 @@ check("(h2) PATCH private->everyone: both users notified", has(n1h2, "draft_orde
 // ---------- (i) GET / read / read-all / cross-user 404 ----------
 const list1 = await notifs(u1.token);
 check("(i) GET: returns notifications + unreadCount", Array.isArray(list1.notifications) && typeof list1.unreadCount === "number" && list1.unreadCount > 0, `unreadCount=${list1.unreadCount}`);
-const shapeOk = list1.notifications.length > 0 && ["id", "actorName", "section", "kind", "title", "body", "itemName", "refType", "refId", "isRead", "createdAt"].every((k) => k in list1.notifications[0]);
+const shapeOk = list1.notifications.length > 0 && ["id", "actorName", "actorAvatar", "section", "kind", "title", "body", "itemName", "refType", "refId", "isRead", "createdAt"].every((k) => k in list1.notifications[0]);
 check("(i) GET: response shape has all fields", shapeOk);
 const unreadOne = list1.notifications.find((n) => !n.isRead);
 if (!unreadOne) { check("(i) read: found an unread notification to read", false); }
@@ -163,6 +163,37 @@ else {
 }
 const afterCross = await notifs(u2.token);
 check("(i) cross-user: user2 notification still unread", afterCross.notifications.some((n) => n.id === u2Unread?.id && !n.isRead));
+
+// ---------- (j) actorAvatar: sender DP rides on fan-out rows ----------
+// Admin has no DP here, so rows carry null; set one, create an editor,
+// and the fan-out row must carry it; clear it again afterwards.
+const edFormJ = new FormData();
+edFormJ.append("title", `NotifyTest NoDP ${TS}`);
+edFormJ.append("platform", "other");
+r = await req("POST", "/api/editors", admin.token, edFormJ, true);
+check("(j) editor create 201", r.status === 201, `got ${r.status} ${r.text.slice(0, 120)}`);
+const noDpEditorId = r.json?.id;
+const n1j0 = await notifs(u1.token);
+const noDpRow = n1j0.notifications.find((n) => n.kind === "editors_upload" && n.refId === noDpEditorId);
+check("(j) actorAvatar null when actor has no DP", !!noDpRow && noDpRow.actorAvatar === null, `got ${JSON.stringify(noDpRow)}`);
+await req("DELETE", `/api/editors/${noDpEditorId}`, admin.token);
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "https://example.com/dp-admin.png" });
+check("(j) set admin DP 200", r.status === 200 && r.json?.dpUrl === "https://example.com/dp-admin.png", `got ${r.status} ${r.text.slice(0, 160)}`);
+const edFormJ2 = new FormData();
+edFormJ2.append("title", `NotifyTest WithDP ${TS}`);
+edFormJ2.append("platform", "other");
+r = await req("POST", "/api/editors", admin.token, edFormJ2, true);
+check("(j) editor create with DP 201", r.status === 201, `got ${r.status} ${r.text.slice(0, 120)}`);
+const dpEditorId = r.json?.id;
+const n1j = await notifs(u1.token);
+const dpRow = n1j.notifications.find((n) => n.kind === "editors_upload" && n.refId === dpEditorId);
+check("(j) actorAvatar is the actor DP on the fan-out row", !!dpRow && dpRow.actorAvatar === "https://example.com/dp-admin.png", `got ${JSON.stringify(dpRow)}`);
+const pendJ = await req("GET", "/api/notifications/pending", u1.token);
+const dpPendRow = (pendJ.json?.pending || []).find((n) => n.kind === "editors_upload" && n.refId === dpEditorId);
+check("(j) pending queue exposes the same actorAvatar", !!dpPendRow && dpPendRow.actorAvatar === "https://example.com/dp-admin.png", `got ${JSON.stringify(dpPendRow)}`);
+await req("DELETE", `/api/editors/${dpEditorId}`, admin.token);
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "" });
+check("(j) clear admin DP 200 (cleanup)", r.status === 200 && r.json?.dpUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

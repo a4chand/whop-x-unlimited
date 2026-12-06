@@ -234,6 +234,10 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
         </div>
         <div id="thread-body" class="thread-body"></div>
         <div id="thread-typing" class="thread-typing hidden"></div>
+        <!-- "New messages" pill (WhatsApp-style): shown only when new
+             messages arrive while the user is scrolled up reading old
+             history; tap scrolls to the bottom. -->
+        <button id="new-msg-pill" class="new-msg-pill hidden" type="button">↓ New messages</button>
         <!-- Upload progress (video/image/document/voice): lives in the
              THREAD, not in the media-preview sheet — the sheet closes the
              moment Send is tapped, which used to hide the progress bar
@@ -558,14 +562,15 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
   <button class="menu-item" data-group-act="export" type="button">⬆️ Export chat</button>
   <button class="menu-item" data-group-act="close" type="button">✕ Close</button>
 </div>
-<!-- Add members (no server endpoint: offers a new group with them added) -->
+<!-- Add members to an existing group (POST /api/chat-v2/conversations/:id/members) -->
 <div id="add-members-sheet" class="sheet hidden">
   <div class="sheet-title">Add members</div>
   <div class="settings-form">
-    <label>Username (exact) <input id="add-member-input" type="text" placeholder="username" /></label>
-    <p class="hint" id="add-member-note">The server has no add-member endpoint, so members can't be added to this group directly. You can create a new group with the same members plus this person.</p>
-    <button id="add-member-create-new" class="btn-primary" type="button">Create new group with this person</button>
-    <button id="add-member-cancel" class="btn-ghost" type="button">Cancel</button>
+    <label>Search <input id="add-members-search" type="text" placeholder="Search name or username…" autocomplete="off" /></label>
+    <div id="add-members-list" class="sheet-list"></div>
+    <p class="hint" id="add-members-note"></p>
+    <button id="add-members-submit" class="btn-primary" type="button">Add to group</button>
+    <button id="add-members-cancel" class="btn-ghost" type="button">Cancel</button>
   </div>
 </div>
 <!-- Status viewer -->

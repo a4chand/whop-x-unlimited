@@ -445,6 +445,101 @@ check("progress: document/audio attach path now reports progress too", js.includ
 check("progress: voice upload progress kept in the recording bar", js.includes("$(\"voice-rec-status\").textContent") && js.includes('fmtMB(loaded) + " / " + fmtMB(total)'));
 check("perm: APK file chooser also offers video capture (not photo-only)", apkMain.includes("ACTION_VIDEO_CAPTURE"));
 
+// (26) 2026-12-05: NO auto-scroll while reading old history (F1).
+check("f1: near-bottom tracked with ~120px threshold on #thread-body",
+  js.includes("THREAD_NEAR_BOTTOM_PX = 120") && js.includes("function isThreadNearBottom(") && js.includes("scrollHeight - body.scrollTop - body.clientHeight"));
+check("f1: scroll listener on #thread-body hides the pill at the bottom",
+  js.includes('threadBodyEl.addEventListener("scroll"') && js.includes("hideNewMsgPill()"));
+check("f1: renderThread auto-scrolls ONLY on first open or near-bottom, else restores scrollTop",
+  js.includes("threadJustOpened || wasNearBottom") && js.includes("prevTop + (body.scrollHeight - prevHeight)") && js.includes("threadJustOpened = true"));
+check("f1: new messages while scrolled up show the pill; tap scrolls to bottom",
+  html.includes('id="new-msg-pill"') && html.includes("New messages") && js.includes("showNewMsgPill()") && js.includes("scrollThreadToBottom()") && css.includes(".new-msg-pill"));
+check("f1: no unconditional scroll-to-bottom left (one scroll lives in scrollThreadToBottom only)",
+  (js.match(/body\.scrollTop = body\.scrollHeight/g) || []).length === 1 && js.includes("function scrollThreadToBottom("));
+check("f1: search-in-chat scrollIntoView untouched", js.includes('el.scrollIntoView({ block: "center" })'));
+check("f1: receive sound + pop animation untouched", js.includes("playReceiveSound") && js.includes("msg-pop"));
+
+// (27) 2026-12-05: most-recent chat on top (F2).
+check("f2: renderChats sorts pinned first, then last activity descending",
+  js.includes("function convLastActivity(") && js.includes("lastMessage.createdAt") && js.includes("convLastActivity(b) - convLastActivity(a)"));
+check("f2: Communities tab order unchanged (renderCommunity has no sort)",
+  (() => { const body = js.slice(js.indexOf("function renderCommunity"), js.indexOf("function fetchCalls")); return !body.includes(".sort("); })());
+
+// (28) 2026-12-05: add members to an existing group (F3).
+check("f3: old new-group stub gone from the sheet (no create-new button/flow)",
+  !html.includes("add-member-create-new") && !html.includes("Create new group with this person") && !js.includes("add-member-create-new") && !js.includes("Create new group with this person"));
+check("f3: sheet keeps its id + open triggers (profile Add members row + group menu)",
+  html.includes('id="add-members-sheet"') && js.includes("openAddMembersSheet()") && js.includes('if (act === "add-members") openAddMembersSheet()'));
+check("f3: picker lists chatted DM peers on open, with DP + name + @username + checkbox",
+  js.includes("function dmCandidatesForGroup(") && js.includes('cb.type = "checkbox"') && html.includes('id="add-members-list"') && js.includes("add-members-list"));
+check("f3: live search box filters by name/username; exact username adds a row for a new person",
+  html.includes('id="add-members-search"') && js.includes("cands.push({ id: null, username: qUser"));
+check("f3: existing members shown read-only below as 'Already in group'",
+  js.includes('"Already in group"') && js.includes("add-members-head"));
+check("f3: Add button POSTs {usernames} to /members; the submit path never opens the create-group sheet",
+  (() => { const body = js.slice(js.indexOf("function submitAddMembers"), js.indexOf("function setProfileTab")); return body.includes("/members") && body.includes("usernames: usernames") && !body.includes("openGroupSheet"); })());
+check("f3: success refreshes conversations + re-renders profile members, then closes the sheet",
+  js.includes("renderProfileMembers(fresh)") && js.includes("state.openConv = fresh"));
+check("f3: server error message shown in the sheet note (apiRaw, not silent null)",
+  js.includes("r.data.error || r.data.message"));
+check("f3: non-creator/non-admin sees disabled Add button + creator/admin note",
+  js.includes("function canAddMembers(") && js.includes('m.role === "admin"') && js.includes("createdBy") && js.includes("Only the group creator or an admin can add members"));
+check("f3: no user-directory fetch (exact username only, no /api/users)",
+  !js.includes("/api/users") && !js.includes("userList"));
+
+// (29) 2026-12-05: DP viewer (F4).
+check("f4: profile avatar clickable only with a DP, opens the existing media viewer as image",
+  js.includes("dp-clickable") && js.includes('openMediaViewer(pair[1], "image"') && css.includes(".dp-clickable") && css.includes("cursor: pointer"));
+check("f4: no-DP initials stay non-clickable", js.includes('el.classList.remove("dp-clickable")') && js.includes("el.onclick = null"));
+
+// (30) 2026-12-05: notification sender avatar (F5, web side only).
+check("f5: foreground poll keeps actorAvatar through the pending map",
+  js.includes("actorAvatar: p.actorAvatar"));
+check("f5: notifySystem passes icon to the service worker and to the fallback Notification (only when present)",
+  js.includes("payload.icon = n.actorAvatar") && js.includes("opts.icon = n.actorAvatar"));
+check("f5: service worker forwards payload.icon to showNotification (default icon kept)",
+  sw.includes("icon: item.icon ||") && sw.includes('"./icon.png"'));
+check("f5: notification tap still lands on Chat V2 home", sw.includes("./index.html") && js.includes("goHome()"));
+
+// (31) 2026-12-05: Chat V2 media goes to the sender's own Drive (F6).
+check("f6: apiUpload routes through Drive (small fast path + resumable session + relay), not the disk endpoint",
+  js.includes("driveUploadFile") && js.includes("/api/drive/upload-small") && js.includes("/api/drive/upload-session") &&
+  js.includes("/api/drive/relay-chunk") && js.includes("DRIVE_SMALL_MAX") && js.includes("DRIVE_CHUNK_SIZE") &&
+  (js.includes('folder: "chatv2"') || js.includes('DRIVE_CHAT_FOLDER = "chatv2"')) && js.includes("/api/chat-v2/drive-verify") &&
+  !/function apiUpload\([^)]*\)\s*\{[^}]*\/api\/chat-v2\/upload/.test(js.slice(js.indexOf("function apiUpload"))) &&
+  js.includes("/api/drive/by-output?chatv2="));
+check("f6: Drive folder is the sender's own (A4CHAND V2 Chat V2) via server folder spec",
+  read("api-server/index.mjs").includes('"A4CHAND V2 Chat V2"') && read("api-server/index.mjs").includes('folder === "chatv2"'));
+check("f6: no-Drive failure is a clear Hinglish Drive-Connect message, never a silent fail",
+  js.includes("Drive Connect page se") && js.includes("drive_not_connected") && js.includes("apiUploadLastError"));
+check("f6: chunked path retries + status query + adaptive chunks + relay-sticky (same pattern as Editors/Slots)",
+  js.includes("driveAskStatus") && js.includes("driveRelayChunk") && js.includes("relaySticky") &&
+  js.includes("DRIVE_MAX_TRIES") && js.includes("DRIVE_BACKOFF_MS") && js.includes("262144"));
+check("f6: cancel handle still offers .abort() (upload-ring Cancel calls job.xhr.abort())",
+  js.includes("cancel = { aborted: false, xhr: null, abort:") && js.includes("job.xhr.abort()"));
+check("f6: server drive-verify + by-output chatv2 branch + media link/delete helpers exist",
+  (() => { const srv = read("api-server/index.mjs"); return srv.includes('router.post("/drive-verify"') && srv.includes("chat_v2_media_files") && srv.includes("verifyDriveSig(\"chatv2\"") && srv.includes("function chatV2LinkDriveMedia") && srv.includes("function chatV2DeleteDriveMediaByUrl") && srv.includes("chatV2DriveMediaIdFromUrl"); })());
+check("f6: delete-for-everyone + profile/group DP replace/remove delete the Drive file (best-effort)",
+  (() => { const srv = read("api-server/index.mjs"); return srv.includes("chatV2DeleteDriveMediaByUrl(msg.mediaUrl)") && srv.includes("chatV2DeleteDriveMediaByUrl(oldDpUrl)") && srv.includes("chatV2DeleteDriveMediaByUrl(conv.dpUrl)"); })());
+check("f6: legacy disk upload endpoint + media serving kept for old media (GET /media/:file)",
+  read("api-server/index.mjs").includes('router.post("/upload"') && read("api-server/index.mjs").includes('router.get("/media/:file"') &&
+  js.includes("LEGACY only") && js.includes("?audio=1"));
+check("f6: 15 MB cap + progress contract kept (XHR progress, MB sent/total, apiUploadLastError)",
+  js.includes("CHATV2_MAX_UPLOAD") && js.includes("the limit is 15 MB") && js.includes("new XMLHttpRequest()") &&
+  js.includes("upload.onprogress") && js.includes("apiUploadLastError"));
+
+// (32) 2026-12-05: theme (Light/Dark) permanently saved (F7).
+check("f7: theme saved server-side (PATCH /api/chat-v2/settings) AND locally (per-user + device key)",
+  js.includes('apiPatch("/api/chat-v2/settings"') && js.includes("DEVICE_APPEARANCE_KEY") &&
+  js.includes('"a4cv2:appearance"') && js.includes("appearanceSet") && js.includes("appearanceGet"));
+check("f7: server theme wins on login and applyAppearance re-runs after me is known (the reopen bug)",
+  js.includes('if (me.theme === "light" || me.theme === "dark")') && js.includes("applyAppearance();") &&
+  (() => { const body = js.slice(js.indexOf('api("/api/chat-v2/me")'), js.indexOf('api("/api/chat-v2/me")') + 1200); return body.includes("appearanceSet") && body.includes("applyAppearance()"); })());
+check("f7: default stays dark (no choice ever made) + pre-paint script still reads saved appearance",
+  js.includes('a.theme || "dark"') && html.includes(":appearance") && html.includes('document.body.classList.add("dark")'));
+check("f7: server settings endpoints exist (GET/PATCH /settings, theme on /me)",
+  (() => { const srv = read("api-server/index.mjs"); return srv.includes('router.get("/settings"') && srv.includes('router.patch("/settings"') && srv.includes("chat_v2_settings") && srv.includes("usernameIsPanelName: true, theme"); })());
+
 console.log(`\n${pass} passed, ${fail} failed`);
 console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final. Two-peer WebRTC media is covered separately by test/chat-v2-webrtc-test.mjs (headless Chrome under ~/.cache/puppeteer) — see its header for the VM ICE-transport limit.");
 process.exit(fail ? 1 : 0);

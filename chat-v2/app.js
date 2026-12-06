@@ -7,7 +7,7 @@
  * profile (Edit Profile), never on anyone else's.
  *
  * BACKEND CONTRACT (api-server /api/chat-v2/* + /api/notifications/*):
- *   GET  /api/chat-v2/me                                  -> {id,username,name,phone,isMainAdmin} (phone: own number only; NO email)
+ *   GET  /api/chat-v2/me                                  -> {id,username,name,phone,isMainAdmin,theme} (phone: own number only; NO email; theme: server-saved Light/Dark, F7)
  *   GET  /api/chat-v2/search?username=|q=                 -> {user:{id,username,name}|null} (username-only; NO email)
  *   POST /api/chat-v2/conversations {username}            -> 201 DM (200 existing); {type:"group",title,usernames,bio,dpUrl} -> 201
  *   GET  /api/chat-v2/conversations                       -> BARE ARRAY of shaped conversations
@@ -33,7 +33,18 @@
  *   GET  /api/chat-v2/calls/:id/signal -> {offer,answer,ice,status,ringing}
  *   POST /api/chat-v2/calls/:id/offer {sdp} (caller); POST .../answer {sdp} (callee)
  *   POST /api/chat-v2/calls/:id/ice {candidate}
- *   POST /api/chat-v2/upload (multipart file) -> 201 {url,filename,mimeType,size}; GET /api/chat-v2/media/:file (?audio=1 serves legacy .webm voice as audio/webm)
+ *   Media upload (F6): the file goes to the SENDER's own Google Drive —
+ *   apiUpload() -> POST /api/drive/upload-small (<=5MB) or a resumable
+ *   session + chunks (POST /api/drive/upload-session, PUT direct to Google,
+ *   POST /api/drive/relay-chunk on stall) -> POST /api/chat-v2/drive-verify
+ *   {driveFileId,driveAccountId,folderId,name,mimeType,size} -> 201 {url}
+ *   where url is a signed /api/drive/by-output?chatv2=<id> URL (folder
+ *   "A4CHAND V2 Chat V2"). POST /api/chat-v2/upload (multipart, Railway disk)
+ *   is LEGACY only — old cached clients + old disk media
+ *   (GET /api/chat-v2/media/:file keeps serving it, ?audio=1 serves legacy
+ *   .webm voice as audio/webm). No Drive connected -> 400
+ *   drive_not_connected, Hinglish ("Drive Connect page se..."), never 502.
+ *   GET  /api/chat-v2/settings -> {theme}; PATCH /api/chat-v2/settings {theme:"light"|"dark"} (F7: theme persists server-side)
  *   POST /api/chat-v2/profile {name?,username?,dpUrl?,phone?} -> saved panel user (name IS username; dpUrl -> avatar_url; phone -> own Phone row)
  *   POST /api/chat-v2/presence/offline -> {ok,isOnline:false,lastSeen} (pagehide, keepalive)
  *   GET  /api/chat-v2/channels; GET /api/chat-v2/channels/:id/messages; POST /api/chat-v2/channels/:id/messages {body,...} (main admin only)
@@ -43,7 +54,10 @@
  *   GET  /api/chat-v2/contacts -> [{peerId,username,name,customName}] (NO email)
  *   POST /api/chat-v2/contacts/:peerId {name}            (rename; empty clears)
  *   POST /api/chat-v2/block {userId}; POST /api/chat-v2/unblock {userId}; GET /api/chat-v2/blocked
+ *   POST /api/chat-v2/conversations/:id/members {usernames:[...]} -> shaped
+ *   conversation (creator or admin only; 403 otherwise)
  *   GET  /api/notifications; GET /api/notifications/pending
+ *   (notification rows carry actorAvatar: the sender's DP URL, null when none)
  *   POST /api/notifications/:id/read; POST /api/notifications/read-all
  *   GET  /api/auth/me for the login gate.
  *
@@ -183,43 +197,278 @@
   function apiPost(path, body) { return api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }); }
   function apiPatch(path, body) { return api(path, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }); }
   function apiDelete(path) { return api(path, { method: "DELETE" }); }
-  // Multipart upload: POST /api/chat-v2/upload (FormData {file}) -> {url,...}.
+  // ---- Chat V2 Drive upload (F6): START ----
+  // Chat V2 media goes to the SENDER's own Google Drive, NEVER Railway disk
+  // (a redeploy wipes the disk and DPs/media vanished). Same pattern as
+  // Editors/Slots: <=5MB = one POST to the panel (fast path — the panel
+  // forwards it to Google in a single call); bigger = a resumable session +
+  // sequential chunks PUT direct to Google, with a panel relay when the
+  // phone->Google path stalls. The browser then hands the ref to
+  // POST /api/chat-v2/drive-verify, which verifies the file really exists
+  // on that Drive and returns the signed by-output URL the message/DP
+  // stores. No Drive connected -> the server answers 400
+  // drive_not_connected with a clear Hinglish message (Drive Connect page),
+  // never a 502, never a silent fail. apiUpload keeps its old shape
+  // ({url,filename,mimeType,size} or null) so every call site works
+  // unchanged; onProgress still gets (loadedBytes, totalBytes) and the
+  // third arg (onXhr) still gets a handle with .abort() for Cancel.
   // Files never ride inside the JSON message body (100kb JSON cap + voice
   // messages with no mediaUrl at all used to 400). Returns null on failure.
-  // XHR (not fetch) so the caller gets REAL upload progress: onProgress
-  // receives (loadedBytes, totalBytes) and the UI shows
-  // "X.X MB / Y.Y MB · Z%" — the old build passed only a 0..1 fraction and
-  // the UI showed "% sent / % left" with no MB anywhere. The last server
-  // error (e.g. "File too large" over the 15 MB limit) is kept on
-  // apiUpload.lastError so the sender sees WHY it failed.
+  // XHR (not fetch) for the byte-moving calls so the caller gets REAL
+  // upload progress: onProgress receives (loadedBytes, totalBytes) and the
+  // UI shows "X.X MB / Y.Y MB · Z%". The last server error (e.g. "File too
+  // large" over the 15 MB limit, or the no-Drive message) is kept on
+  // apiUploadLastError so the sender sees WHY it failed.
   var apiUploadLastError = null;
-  function apiUpload(file, onProgress) {
-    var token = getToken();
-    if (!token) return Promise.resolve(null);
-    return new Promise(function (resolve) {
+  var DRIVE_CHAT_FOLDER = "chatv2";
+  var DRIVE_SMALL_MAX = 5 * 1024 * 1024;
+  var DRIVE_CHUNK_SIZE = 4 * 1024 * 1024;
+  var DRIVE_MAX_TRIES = 6;
+  var DRIVE_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 32000];
+  function driveErr(code, message) { var e = new Error(message || code); e.code = code; return e; }
+  function driveSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  // Small-file fast path (<=5MB): ONE POST to the panel (FormData), the
+  // panel forwards it to Google in a single multipart call. Same fast path
+  // Editors/Slots use — a 0.1MB image uploads in ~1s, never minutes.
+  function driveUploadSmallFile(file, onProgress, cancel) {
+    return new Promise(function (resolve, reject) {
       var fd = new FormData();
+      fd.append("folder", DRIVE_CHAT_FOLDER);
       fd.append("file", file);
       var xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/chat-v2/upload", true);
-      xhr.setRequestHeader("Authorization", "Bearer " + token);
+      if (cancel) cancel.xhr = xhr;
+      xhr.open("POST", "/api/drive/upload-small", true);
+      xhr.setRequestHeader("Authorization", "Bearer " + getToken());
       xhr.withCredentials = true;
+      xhr.timeout = 60000;
       if (xhr.upload && typeof onProgress === "function") {
-        xhr.upload.onprogress = function (ev) {
-          if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded, ev.total);
-        };
+        xhr.upload.onprogress = function (ev) { if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded, ev.total); };
       }
       xhr.onload = function () {
-        if (xhr.status === 401) { showGate(); resolve(null); return; }
-        var j = null;
-        try { j = JSON.parse(xhr.responseText || "null"); } catch (e) {}
-        if (j && j.url) { apiUploadLastError = null; resolve(j); return; }
-        apiUploadLastError = (j && j.error) || ("Upload failed (" + xhr.status + ")");
-        resolve(null);
+        var j = null; try { j = JSON.parse(xhr.responseText || "null"); } catch (e) {}
+        if (xhr.status === 401) { showGate(); reject(driveErr("auth", "Session khatam — dobara login karo")); return; }
+        if (xhr.status === 413) { reject(driveErr("too-large", "File 5MB se badi hai")); return; }
+        if (xhr.status >= 200 && xhr.status < 300 && j && j.driveFileId) { resolve(j); return; }
+        reject(driveErr((j && j.code) || "upload", (j && j.error) || ("Upload failed (" + xhr.status + ")")));
       };
-      xhr.onerror = function () { apiDown = true; setOfflineNote(); apiUploadLastError = "Network error while uploading"; resolve(null); };
-      try { xhr.send(fd); } catch (e) { apiDown = true; setOfflineNote(); apiUploadLastError = "Network error while uploading"; resolve(null); }
+      xhr.onerror = function () { reject(driveErr("net", "Network error while uploading")); };
+      xhr.ontimeout = function () { reject(driveErr("timeout", "Upload timeout — connection slow hai")); };
+      xhr.onabort = function () { reject(driveErr("cancelled", "Upload cancelled")); };
+      try { xhr.send(fd); } catch (e) { reject(driveErr("net", "Network error while uploading")); }
     });
   }
+  // Resumable session: the server creates it on the uploader's Drive
+  // (folder "A4CHAND V2 Chat V2") and returns the session URL + account.
+  function driveCreateSession(file) {
+    return apiRaw("/api/drive/upload-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder: DRIVE_CHAT_FOLDER, name: file.name || "file", mimeType: file.type || "application/octet-stream", size: file.size })
+    }).then(function (r) {
+      if (r.status === 0) throw driveErr("net", "Network error while uploading");
+      if (r.status === 401) { showGate(); throw driveErr("auth", "Session khatam — dobara login karo"); }
+      if (r.status >= 200 && r.status < 300 && r.data && r.data.sessionUrl) return r.data;
+      throw driveErr((r.data && r.data.code) || "session", (r.data && r.data.error) || ("Drive upload session nahi ban saki (" + r.status + ")"));
+    });
+  }
+  // One chunk PUT, direct to Google (the session URL is an opaque
+  // capability — no auth header). XHR so a stall can be timed out and the
+  // chunk retried / relayed instead of hanging forever.
+  function drivePutChunk(sessionUrl, file, start, end, onProgress, cancel) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      if (cancel) cancel.xhr = xhr;
+      xhr.open("PUT", sessionUrl, true);
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("Content-Range", "bytes " + start + "-" + (end - 1) + "/" + file.size);
+      xhr.timeout = 60000;
+      if (xhr.upload && typeof onProgress === "function") {
+        xhr.upload.onprogress = function (ev) { if (ev.lengthComputable) onProgress(start + ev.loaded, file.size); };
+      }
+      xhr.onload = function () {
+        var range = ""; try { range = xhr.getResponseHeader("Range") || ""; } catch (e) {}
+        var text = ""; try { text = xhr.responseText || ""; } catch (e) {}
+        resolve({ status: xhr.status, range: range, text: text });
+      };
+      xhr.onerror = function () { reject(driveErr("net", "Network error while uploading")); };
+      xhr.ontimeout = function () { reject(driveErr("timeout", "Chunk timeout — connection stall ho gaya")); };
+      xhr.onabort = function () { reject(driveErr("cancelled", "Upload cancelled")); };
+      try { xhr.send(file.slice(start, end)); } catch (e) { reject(driveErr("net", "Network error while uploading")); }
+    });
+  }
+  // Status query: PUT with an empty body + "bytes */total" asks Google how
+  // much it already has (308 + Range header) or whether the upload is done
+  // (200 + file resource).
+  function driveAskStatus(sessionUrl, total) {
+    return fetch(sessionUrl, { method: "PUT", headers: { "Content-Type": "application/octet-stream", "Content-Range": "bytes */" + total }, body: "" }).then(function (res) {
+      return res.text().then(function (text) {
+        var file = null; try { file = text ? JSON.parse(text) : null; } catch (e) {}
+        if (res.status === 200) return { done: true, have: total, file: file };
+        if (res.status === 308) {
+          var m = /bytes=0-(\d+)/.exec(res.headers.get("Range") || res.headers.get("range") || "");
+          return { done: false, have: m ? Number(m[1]) + 1 : 0, file: null };
+        }
+        if (res.status === 404 || res.status === 410) throw driveErr("session-gone", "Drive session khatam ho gayi");
+        throw driveErr("status", "Drive status check fail (" + res.status + ")");
+      });
+    }).catch(function (err) { if (err && err.code) throw err; throw driveErr("net", "Network error while uploading"); });
+  }
+  // Relay: the chunk goes panel -> Google instead of phone -> Google (the
+  // panel's connection to Google is stable when the phone's is not).
+  function driveRelayChunk(sessionUrl, file, start, end) {
+    var q = "/api/drive/relay-chunk?session=" + encodeURIComponent(sessionUrl) +
+      "&start=" + start + "&end=" + end + "&total=" + file.size + "&mime=" + encodeURIComponent(file.type || "application/octet-stream");
+    return fetch(q, { method: "POST", headers: { Authorization: "Bearer " + getToken() }, body: file.slice(start, end) }).then(function (res) {
+      return res.text().then(function (text) {
+        var j = null; try { j = JSON.parse(text || "null"); } catch (e) {}
+        if (!res.ok) throw driveErr("relay", (j && j.error) || ("Relay fail (" + res.status + ")"));
+        return { status: (j && j.status) || 0, range: (j && j.range) || "", text: (j && j.body) || "" };
+      });
+    }).catch(function (err) { if (err && err.code) throw err; throw driveErr("net", "Network error while uploading"); });
+  }
+  // Resumable upload: sequential chunks, confirmed-bytes progress only
+  // (never goes backwards). A stalled chunk times out -> relay via the
+  // panel (sticky: the rest of the chunks stay on relay). A failed chunk
+  // halves the chunk size (4MB -> 2MB -> 1MB -> 512KB -> 256KB floor) so a
+  // flaky connection still gets through. 6 tries per chunk, then the real
+  // error surfaces. A status query between retries tells us whether Google
+  // already moved on (a timeout does not always mean "not received").
+  function driveUploadResumable(file, report, cancel) {
+    var chunkSize = DRIVE_CHUNK_SIZE;
+    var relaySticky = false;
+    var noAdvanceStreak = 0;
+    var sessionUrl = null, sessionMeta = null, done = 0, recreates = 0;
+    var isCancelled = function () { return !!(cancel && cancel.aborted); };
+    var createFresh = function () {
+      return driveCreateSession(file).then(function (s) { sessionUrl = s.sessionUrl; sessionMeta = s; });
+    };
+    var finish = function (put) {
+      var f = null; try { f = put.text ? JSON.parse(put.text) : null; } catch (e) {}
+      if (!f || !f.id) throw driveErr("incomplete", "Drive upload complete nahi hua — dobara try karo");
+      report(file.size);
+      return { driveFileId: f.id, driveAccountId: (sessionMeta && sessionMeta.driveAccountId) || null, driveAccountEmail: (sessionMeta && sessionMeta.driveAccountEmail) || "", folderId: (sessionMeta && sessionMeta.folderId) || "", name: file.name || "file", size: file.size, mimeType: file.type || "application/octet-stream" };
+    };
+    var sendChunk = function (attempt) {
+      if (isCancelled()) return Promise.reject(driveErr("cancelled", "Upload cancelled"));
+      var end = Math.min(done + chunkSize, file.size);
+      var doPut;
+      if (relaySticky) {
+        doPut = driveRelayChunk(sessionUrl, file, done, end).catch(function () {
+          relaySticky = false;
+          return drivePutChunk(sessionUrl, file, done, end, function (l) { report(l); }, cancel);
+        });
+      } else {
+        doPut = drivePutChunk(sessionUrl, file, done, end, function (l) { report(l); }, cancel).catch(function (err) {
+          if (err && err.code === "timeout") {
+            return driveRelayChunk(sessionUrl, file, done, end).then(function (rp) { relaySticky = true; return rp; }).catch(function () { throw err; });
+          }
+          throw err;
+        });
+      }
+      return doPut.then(function (put) {
+        if (put.status === 429 || put.status >= 500) throw driveErr("retryable", "Google " + put.status);
+        return put;
+      }).catch(function (err) {
+        if (isCancelled() || (err && err.code === "cancelled")) throw err;
+        if (attempt + 1 >= DRIVE_MAX_TRIES) throw err;
+        // Google aage badha ya nahi? Status query bata deta hai.
+        return driveAskStatus(sessionUrl, file.size).then(function (st) {
+          if (st.done) return finish({ status: 200, text: JSON.stringify(st.file) });
+          if (st.have > done) { done = st.have; chunkSize = DRIVE_CHUNK_SIZE; report(done); return { advanced: true }; }
+          return null;
+        }).catch(function (se) {
+          if (se && se.code === "session-gone") return { gone: true };
+          return null; // status query fail: chunk ko dobara bhejo (chhota chunk)
+        }).then(function (r) {
+          if (r && r.driveFileId) return r; // finished via status query
+          if (r && r.advanced) return r; // Google moved on — next chunk
+          if (r && r.gone) return r; // session gone — recreate it
+          chunkSize = Math.max(262144, Math.floor(chunkSize / 2));
+          return driveSleep(DRIVE_BACKOFF_MS[attempt] || 32000).then(function () { return sendChunk(attempt + 1); });
+        });
+      });
+    };
+    var step = function () {
+      if (isCancelled()) return Promise.reject(driveErr("cancelled", "Upload cancelled"));
+      if (done >= file.size) return Promise.reject(driveErr("incomplete", "Drive upload adhoora reh gaya — dobara try karo"));
+      return sendChunk(0).then(function (r) {
+        if (r && r.driveFileId) return r; // finished via status query
+        if (r && r.advanced) { noAdvanceStreak = 0; return step(); }
+        if (r && r.gone) {
+          if (++recreates > 2) throw driveErr("session", "Drive session baar baar khatam ho rahi hai — dobara try karo");
+          sessionUrl = null; done = 0; chunkSize = DRIVE_CHUNK_SIZE; relaySticky = false; noAdvanceStreak = 0; report(0);
+          return createFresh().then(step);
+        }
+        var put = r;
+        if (put.status === 200 || put.status === 201) return finish(put);
+        if (put.status === 308) {
+          var m = /bytes=0-(\d+)/.exec(put.range || "");
+          var have = m ? Number(m[1]) + 1 : done;
+          if (have > done) { done = have; chunkSize = DRIVE_CHUNK_SIZE; noAdvanceStreak = 0; report(done); return step(); }
+          if (++noAdvanceStreak >= 4) throw driveErr("stalled", "Drive upload aage nahi badh rahi — dobara try karo");
+          chunkSize = Math.max(262144, Math.floor(chunkSize / 2));
+          return step();
+        }
+        throw driveErr("upload", "Google ne chunk reject kar diya (" + put.status + ")");
+      });
+    };
+    return createFresh().then(step);
+  }
+  // Full Drive upload: <=5MB fast path, else the resumable path. A
+  // timeout/network failure on the fast path falls through to resumable
+  // instead of failing the upload; a real server error (no Drive
+  // connected, bad file type) surfaces as-is.
+  function driveUploadFile(file, onProgress, cancel) {
+    var report = function (loaded) { if (typeof onProgress === "function") onProgress(loaded, file.size); };
+    if (!file.size) return Promise.reject(driveErr("empty", "Khaali file upload nahi ho sakti"));
+    var small = null;
+    if (file.size <= DRIVE_SMALL_MAX) {
+      small = driveUploadSmallFile(file, onProgress, cancel).catch(function (smErr) {
+        if (smErr && (smErr.code === "too-large" || smErr.code === "timeout" || smErr.code === "net")) return null; // resumable path
+        throw smErr;
+      });
+    } else {
+      small = Promise.resolve(null);
+    }
+    return small.then(function (sm) {
+      if (sm) return { driveFileId: sm.driveFileId, driveAccountId: sm.driveAccountId, driveAccountEmail: sm.driveAccountEmail || "", folderId: sm.folderId || "", name: file.name || "file", size: file.size, mimeType: file.type || "application/octet-stream" };
+      return driveUploadResumable(file, report, cancel);
+    });
+  }
+  function apiUpload(file, onProgress, onXhr) {
+    var token = getToken();
+    if (!token) return Promise.resolve(null);
+    if (!file || !file.size) { apiUploadLastError = "Khaali file upload nahi ho sakti"; return Promise.resolve(null); }
+    if (file.size > CHATV2_MAX_UPLOAD) { apiUploadLastError = "File too large — the limit is 15 MB."; return Promise.resolve(null); }
+    // Cancel handle: the old code passed the raw XHR; callers only ever
+    // call .abort() on it, so a handle with .abort() keeps the contract.
+    // It aborts the in-flight XHR (small path / chunk PUT) and flags the
+    // chunk loop to stop between chunks.
+    var cancel = { aborted: false, xhr: null, abort: function () { this.aborted = true; if (this.xhr) { try { this.xhr.abort(); } catch (e) {} } } };
+    if (typeof onXhr === "function") { try { onXhr(cancel); } catch (e) {} }
+    return driveUploadFile(file, onProgress, cancel).then(function (up) {
+      // The file is on the uploader's Drive now — verify + record it so the
+      // server can mint the signed URL the message/DP stores.
+      return apiRaw("/api/chat-v2/drive-verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ driveFileId: up.driveFileId, driveAccountId: up.driveAccountId, folderId: up.folderId, name: up.name, mimeType: up.mimeType, size: up.size })
+      }).then(function (r) {
+        if (r.status === 401) { showGate(); apiUploadLastError = "Session khatam — dobara login karo"; return null; }
+        if (r.status >= 200 && r.status < 300 && r.data && r.data.url) {
+          apiUploadLastError = null;
+          return { url: r.data.url, filename: r.data.name || file.name, mimeType: r.data.mimeType || file.type, size: r.data.size || file.size };
+        }
+        apiUploadLastError = (r.data && r.data.error) || ("Upload failed (" + r.status + ")");
+        return null;
+      });
+    }).catch(function (err) {
+      if (err && err.code === "cancelled") { apiUploadLastError = "Upload cancelled"; return null; }
+      apiUploadLastError = (err && err.message) || "Upload failed";
+      return null;
+    });
+  }
+  // ---- Chat V2 Drive upload (F6): END ----
   // Download WITH progress (receiver side): fetch + stream reader so the
   // UI can show "X.X MB / Y.Y MB · Z%" while a photo/video downloads, then
   // returns a Blob. Media GET is no-auth (capability URL), so no token.
@@ -280,6 +529,33 @@
   function lsKey(kind) { return "a4cv2:" + (me && me.id ? me.id : "anon") + ":" + kind; }
   function lsGet(kind) { try { return JSON.parse(localStorage.getItem(lsKey(kind)) || "{}"); } catch (e) { return {}; } }
   function lsSet(kind, v) { try { localStorage.setItem(lsKey(kind), JSON.stringify(v)); } catch (e) {} }
+  // ---------- Appearance (F7): the theme must SURVIVE reopening ----------
+  // The theme used to live ONLY in the per-user localStorage key — but
+  // boot() applies it BEFORE the user is known (me === null), so it always
+  // read the empty "anon" key and Light reverted to Dark on every reopen.
+  // Now the choice is saved in THREE places and resolved in this order:
+  //   1. the server-side per-user setting (GET /me carries `theme`),
+  //   2. the per-user local key a4cv2:<id>:appearance,
+  //   3. the device-level key a4cv2:appearance (readable before login, so
+  //      boot + the pre-paint script in index.html can apply it at once).
+  // Default (no choice ever made) stays dark, exactly as before.
+  var DEVICE_APPEARANCE_KEY = "a4cv2:appearance";
+  function appearanceGet() {
+    var a = {};
+    try { a = JSON.parse(localStorage.getItem(DEVICE_APPEARANCE_KEY) || "{}") || {}; } catch (e) { a = {}; }
+    if (me && me.id) { try { var u = JSON.parse(localStorage.getItem(lsKey("appearance")) || "{}") || {}; if (u && u.theme) a = u; } catch (e) {} }
+    if (!a.theme) {
+      // Last resort (old installs): any per-user key that saved Light.
+      try {
+        for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && /:appearance$/.test(k)) { try { var o = JSON.parse(localStorage.getItem(k) || "{}") || {}; if (o && o.theme === "light") { a = o; break; } } catch (e) {} } }
+      } catch (e) {}
+    }
+    return a || {};
+  }
+  function appearanceSet(a) {
+    try { localStorage.setItem(DEVICE_APPEARANCE_KEY, JSON.stringify(a || {})); } catch (e) {}
+    if (me && me.id) lsSet("appearance", a);
+  }
   // Reactions + starred messages: NO server endpoint exists for either, so
   // they are stored per user on this device and shown on this device only.
   function reactGet(convId, msgId) { var r = lsGet("reactions"); return (r[String(convId)] || {})[String(msgId)] || null; }
@@ -833,6 +1109,9 @@
   function peerOf(c) { return c && c.peer ? c.peer : null; }
   function convPeerId(c) { var p = peerOf(c); return p ? p.id : null; }
   function convUnread(c) { return c.unreadCount != null ? c.unreadCount : (c.unread || 0); }
+  // Last activity for the chat-list sort: last message time, else the
+  // conversation's own createdAt (the shaped conversation has no updatedAt).
+  function convLastActivity(c) { var t = (c.lastMessage && c.lastMessage.createdAt) || c.createdAt; var d = t ? Date.parse(t) : 0; return isNaN(d) ? 0 : d; }
   function isGroupConv(c) { return !!(c && (c.type === "group" || c.isGroup)); }
   function applyCustomNames(list) {
     list.forEach(function (c) {
@@ -853,7 +1132,13 @@
       if (q && displayName(c).toLowerCase().indexOf(q) < 0 && ((peerOf(c) && peerOf(c).username) || c.username || "").toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
-    rows.sort(function (a, b) { return (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0); });
+    // Pinned first, then by last activity descending — a newly sent or
+    // received message moves that chat to the top on the next list poll.
+    rows.sort(function (a, b) {
+      var pin = (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0);
+      if (pin) return pin;
+      return convLastActivity(b) - convLastActivity(a);
+    });
     $("chat-list-empty").classList.toggle("hidden", rows.length > 0);
     var totalUnread = 0, totalFav = 0;
     state.conversations.forEach(function (c) { totalUnread += convUnread(c); if (c.isFavorite) totalFav++; });
@@ -941,6 +1226,8 @@
 
   function openChat(c) {
     state.openConv = c;
+    threadJustOpened = true; // first render after open scrolls to bottom
+    hideNewMsgPill();
     clearSelection();
     pushViewState("thread"); // BACK NAVIGATION: opening a chat is one back step (back -> home)
     $("view-profile").classList.remove("active");
@@ -967,6 +1254,7 @@
     // unwinds this thread's state (and any stale state beneath it) so the
     // next back press leaves Chat V2 for the panel.
     publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll();
+    hideNewMsgPill();
     if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; }
     switchTab("chats"); renderChats();
   }
@@ -1135,6 +1423,25 @@
       el.classList.remove("hidden");
     });
   }
+  // ---------- thread scroll: NO auto-scroll while reading old history ----------
+  // renderThread() used to yank the user to the bottom on every 2s poll
+  // re-render. Now it auto-scrolls ONLY when (a) the chat was just opened
+  // (first render after openChat) or (b) the user was already at/near the
+  // bottom before the re-render. Otherwise the exact scroll position is
+  // preserved, and new peer messages surface as a "↓ New messages" pill.
+  var threadJustOpened = false;
+  var THREAD_NEAR_BOTTOM_PX = 120;
+  function isThreadNearBottom() {
+    var body = $("thread-body"); if (!body) return true;
+    return body.scrollHeight - body.scrollTop - body.clientHeight <= THREAD_NEAR_BOTTOM_PX;
+  }
+  function scrollThreadToBottom() {
+    var body = $("thread-body"); if (!body) return;
+    // Instant scroll: CSS smooth-scroll would make every 2s poll re-render glide.
+    var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto"; body.scrollTop = body.scrollHeight; body.style.scrollBehavior = prevSb;
+  }
+  function showNewMsgPill() { var p = $("new-msg-pill"); if (p) p.classList.remove("hidden"); }
+  function hideNewMsgPill() { var p = $("new-msg-pill"); if (p) p.classList.add("hidden"); }
   function renderThread(c) {
     var body = $("thread-body");
     // Do NOT rebuild the thread while a voice note or video is playing:
@@ -1145,6 +1452,11 @@
     var playing = false;
     body.querySelectorAll("audio, video").forEach(function (el) { if (!el.paused && !el.ended) playing = true; });
     if (playing) return;
+    // Capture the scroll state BEFORE rebuilding innerHTML.
+    var wasNearBottom = isThreadNearBottom();
+    var prevTop = body.scrollTop, prevHeight = body.scrollHeight;
+    var hadNewPeer = !!(state.popMsgIds && Object.keys(state.popMsgIds).length);
+    var hadNewOwn = !!animateSentId;
     body.innerHTML = "";
     var lastDay = null;
     state.threadMessages.forEach(function (m) {
@@ -1167,8 +1479,19 @@
     // real bytes by updateUploadRing).
     (state.uploads || []).forEach(function (job) { body.appendChild(uploadBubbleNode(job)); });
     animateSentId = null; state.popMsgIds = {};
-    // Instant scroll to bottom: CSS smooth-scroll would make every 2s poll re-render glide.
-    var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto"; body.scrollTop = body.scrollHeight; body.style.scrollBehavior = prevSb;
+    if (threadJustOpened || wasNearBottom) {
+      threadJustOpened = false;
+      scrollThreadToBottom();
+      hideNewMsgPill();
+    } else {
+      // Scrolled up reading old history: keep the exact spot. New
+      // messages appended below grow scrollHeight — compensate for that
+      // growth so the messages on screen do not move.
+      var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto";
+      body.scrollTop = prevTop + (body.scrollHeight - prevHeight);
+      body.style.scrollBehavior = prevSb;
+      if (hadNewPeer || hadNewOwn) showNewMsgPill();
+    }
     applySelectionClasses();
     // Swap any emoji icons inside re-rendered thread controls (play/download).
     iconizeUI(["#thread-body .voice-play", "#thread-body .play-badge", "#thread-body .msg-dl-btn", "#thread-body .msg-media-ph"]);
@@ -2323,7 +2646,7 @@
   // delivery acks fast. FULLY CLOSED app = only Firebase push (FCM) can
   // wake the phone, and FCM is NOT configured (see FCM-SETUP.md).
   var NOTIF_POLL_MS = 1000, notifTimer = null;
-  function mapPendingNotif(p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; }
+  function mapPendingNotif(p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", actorAvatar: p.actorAvatar || null, createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; }
   function pollNotifsFast() {
     if (!me || document.hidden) return; // backgrounded: SW path handles it
     api("/api/notifications").then(function (j) {
@@ -2393,12 +2716,17 @@
   }
   function notifySystem(n) {
     var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
+    // Sender's DP (server field actorAvatar; null when the sender has no
+    // DP): the service worker shows it as the notification icon.
+    if (n.actorAvatar) payload.icon = n.actorAvatar;
     try {
       if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage(payload);
     } catch (e) {}
     try {
       if ("Notification" in window && Notification.permission === "granted" && !navigator.serviceWorker.controller) {
-        var nn = new Notification(payload.title, { body: payload.body, tag: payload.tag });
+        var opts = { body: payload.body, tag: payload.tag };
+        if (n.actorAvatar) opts.icon = n.actorAvatar;
+        var nn = new Notification(payload.title, opts);
         // Tap the notification -> Chat V2 HOME (chat list), never a chat.
         nn.onclick = function () { try { window.focus(); } catch (e) {} goHome(); try { nn.close(); } catch (e) {} };
       }
@@ -4197,7 +4525,7 @@
     $("gp-members-count").textContent = members.length + " members";
     var add = document.createElement("div"); add.className = "member-row";
     add.innerHTML = '<div class="avatar" style="background:var(--wa-green);color:#fff">' + svgIcon("plus") + '</div><strong>Add members</strong>';
-    add.addEventListener("click", function () { showSheet($("add-members-sheet")); });
+    add.addEventListener("click", function () { openAddMembersSheet(); });
     list.appendChild(add);
     members.forEach(function (m) {
       var row = document.createElement("div"); row.className = "member-row";
@@ -4206,6 +4534,131 @@
       row.innerHTML = '<div class="avatar">' + (m.dpUrl ? '<img src="' + esc(m.dpUrl) + '" alt="" />' : esc(initials(name))) + '</div><div><strong>' + esc(name) + '</strong>' + (isMe ? '<br /><span class="hint" style="color:var(--wa-green)">Add member tag</span>' : "") + "</div>" + (m.role === "admin" ? '<span class="admin-badge">Group Admin</span>' : "");
       row.addEventListener("click", function () { if (!isMe && m.username) startChatWith({ username: m.username }); });
       list.appendChild(row);
+    });
+  }
+  // ---------- add members to an existing group ----------
+  // Picker lists people already chatted with (1:1 DM peers) — NOT a user
+  // directory: exact-username search only finds someone new. POSTs to
+  // POST /api/chat-v2/conversations/:id/members {usernames:[...]}.
+  // This flow NEVER opens the create-group sheet or creates a group.
+  var addMembersSelected = {};
+  function canAddMembers(c) {
+    if (!c || !me) return false;
+    // The shaped conversation carries createdBy; the server also marks
+    // the group creator as an admin member, so the role check covers
+    // the creator even when createdBy is absent from the shape.
+    if (c.createdBy != null && String(c.createdBy) === String(me.id)) return true;
+    return (c.members || []).some(function (m) { return String(m.id) === String(me.id) && m.role === "admin"; });
+  }
+  function dmCandidatesForGroup(c) {
+    var memberIds = {}, memberNames = {};
+    (c.members || []).forEach(function (m) { memberIds[String(m.id)] = true; if (m.username) memberNames[String(m.username).toLowerCase()] = true; });
+    var seen = {};
+    var out = [];
+    (state.conversations || []).forEach(function (conv) {
+      if (isGroupConv(conv)) return;
+      var p = peerOf(conv); if (!p || !p.username) return;
+      if (me && String(p.id) === String(me.id)) return;
+      if (memberIds[String(p.id)] || memberNames[String(p.username).toLowerCase()]) return;
+      var key = String(p.username).toLowerCase();
+      if (seen[key]) return; seen[key] = true;
+      out.push({ id: p.id, username: p.username, name: p.name || p.username, dpUrl: p.dpUrl || null });
+    });
+    return out;
+  }
+  function openAddMembersSheet() {
+    var c = state.openConv; if (!c || !isGroupConv(c)) return;
+    addMembersSelected = {};
+    var s = $("add-members-search"); if (s) s.value = "";
+    var note = $("add-members-note"); if (note) note.textContent = "";
+    renderAddMembersList();
+    showSheet($("add-members-sheet"));
+  }
+  function renderAddMembersList() {
+    var c = state.openConv; if (!c) return;
+    var list = $("add-members-list"); if (!list) return;
+    var allowed = canAddMembers(c);
+    var q = ($("add-members-search") && $("add-members-search").value || "").trim().toLowerCase();
+    var qUser = q.replace(/^@/, "");
+    var cands = dmCandidatesForGroup(c).filter(function (p) {
+      if (!q) return true;
+      return (p.name || "").toLowerCase().indexOf(q) >= 0 || (p.username || "").toLowerCase().indexOf(q) >= 0;
+    });
+    list.innerHTML = "";
+    var note = $("add-members-note");
+    if (!allowed && note) note.textContent = "Only the group creator or an admin can add members";
+    var submit = $("add-members-submit");
+    if (submit) submit.disabled = !allowed;
+    // Exact-username row: typed text that exactly matches a username
+    // nobody here has chatted with yet is still addable (no directory,
+    // no browsing — exact username only, and never yourself).
+    if (qUser && !(me && me.username && String(me.username).toLowerCase() === qUser) &&
+        !cands.some(function (p) { return String(p.username).toLowerCase() === qUser; }) &&
+        !(c.members || []).some(function (m) { return String(m.username || "").toLowerCase() === qUser; })) {
+      cands.push({ id: null, username: qUser, name: qUser, dpUrl: null });
+    }
+    if (!cands.length) {
+      var empty = document.createElement("p"); empty.className = "hint";
+      empty.textContent = q ? "No chats match that name or username." : "No one to add — start a chat with someone first.";
+      list.appendChild(empty);
+    }
+    cands.forEach(function (p) {
+      var row = document.createElement("label"); row.className = "member-row add-member-row";
+      var cb = document.createElement("input"); cb.type = "checkbox"; cb.disabled = !allowed;
+      cb.checked = !!addMembersSelected[String(p.username).toLowerCase()];
+      cb.addEventListener("change", function () {
+        if (cb.checked) addMembersSelected[String(p.username).toLowerCase()] = p.username;
+        else delete addMembersSelected[String(p.username).toLowerCase()];
+      });
+      var av = document.createElement("div"); av.className = "avatar";
+      av.innerHTML = p.dpUrl ? '<img src="' + esc(p.dpUrl) + '" alt="" />' : esc(initials(p.name || p.username));
+      var meta = document.createElement("div");
+      meta.innerHTML = "<strong>" + esc(p.name || p.username) + "</strong><br /><span class=\"hint\">@" + esc(p.username) + "</span>";
+      row.appendChild(cb); row.appendChild(av); row.appendChild(meta);
+      list.appendChild(row);
+    });
+    // Existing members, read-only, below the candidates.
+    var head = document.createElement("div"); head.className = "add-members-head"; head.textContent = "Already in group";
+    list.appendChild(head);
+    (c.members || []).forEach(function (m) {
+      var row = document.createElement("div"); row.className = "member-row";
+      var isMe = me && String(m.id) === String(me.id);
+      var name = isMe ? "You" : (m.name || m.username || "?");
+      row.innerHTML = '<div class="avatar">' + (m.dpUrl ? '<img src="' + esc(m.dpUrl) + '" alt="" />' : esc(initials(name))) + '</div><div><strong>' + esc(name) + "</strong><br /><span class=\"hint\">@" + esc(m.username || "") + "</span></div>" + (m.role === "admin" ? '<span class="admin-badge">Group Admin</span>' : "");
+      list.appendChild(row);
+    });
+  }
+  function submitAddMembers() {
+    var c = state.openConv; if (!c || !isGroupConv(c)) return;
+    var note = $("add-members-note");
+    if (!canAddMembers(c)) { if (note) note.textContent = "Only the group creator or an admin can add members"; return; }
+    var usernames = Object.keys(addMembersSelected).map(function (k) { return addMembersSelected[k]; });
+    if (!usernames.length) { if (note) note.textContent = "Select at least one person to add."; return; }
+    var btn = $("add-members-submit");
+    if (btn) { btn.disabled = true; btn.textContent = "Adding…"; }
+    if (note) note.textContent = "";
+    // apiRaw (not apiPost) so the server's own error message surfaces
+    // (403 not creator/admin, 404 unknown username, …) instead of null.
+    apiRaw("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/members", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ usernames: usernames }) }).then(function (r) {
+      if (btn) { btn.disabled = false; btn.textContent = "Add to group"; }
+      if (r && r.status >= 200 && r.status < 300) {
+        // Refresh the list, re-sync the open conversation, re-render the
+        // profile members list, then close the sheet.
+        api("/api/chat-v2/conversations").then(function (j) {
+          if (j) {
+            var arr = Array.isArray(j) ? j : (j.conversations || []);
+            applyCustomNames(arr);
+            state.conversations = arr;
+            renderChats();
+            var fresh = arr.filter(function (x) { return String(x.id) === String(c.id); })[0];
+            if (fresh) { state.openConv = fresh; renderProfileMembers(fresh); }
+          }
+          hideSheets();
+        });
+        return;
+      }
+      var msg = (r && r.data && (r.data.error || r.data.message)) || "Could not add members — try again.";
+      if (note) note.textContent = msg;
     });
   }
   function setProfileTab(tab) {
@@ -4223,6 +4676,21 @@
     var avHtml = dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(displayName(c)));
     $("profile-avatar").innerHTML = avHtml;
     $("profile-avatar-sm").innerHTML = avHtml;
+    // DP viewer: a real DP opens full-screen in the existing media viewer
+    // (tap-to-close); initials (no DP) are not clickable.
+    var dpName = displayName(c);
+    [["profile-avatar", dp], ["profile-avatar-sm", dp]].forEach(function (pair) {
+      var el = $(pair[0]); if (!el) return;
+      if (pair[1]) {
+        el.classList.add("dp-clickable");
+        el.title = "Tap to view photo";
+        el.onclick = function () { openMediaViewer(pair[1], "image", "", dpName, { sender: dpName, when: null }); };
+      } else {
+        el.classList.remove("dp-clickable");
+        el.title = "";
+        el.onclick = null;
+      }
+    });
     $("profile-name").textContent = displayName(c);
     $("profile-name-sm").textContent = displayName(c);
     if (grp) {
@@ -4500,7 +4968,7 @@
     triggerBlobDownload(new Blob([lines.join("\n")], { type: "text/plain" }), "a4chand-chat-history.txt");
   }
   function openAppearanceSheet() {
-    var a = lsGet("appearance") || {};
+    var a = appearanceGet();
     $("app-theme").value = a.theme || "dark"; // dark is the default theme
     $("chat-tint").value = a.tint || "default";
     $("font-size-range").value = String(a.fontSize || 16);
@@ -4508,7 +4976,7 @@
     showSheet($("appearance-sheet"));
   }
   function applyAppearance() {
-    var a = lsGet("appearance") || {};
+    var a = appearanceGet();
     // DARK is the default theme (WhatsApp dark, 2026-12-02). Light is still
     // available in Settings > Appearance — it only applies when chosen.
     var theme = a.theme || "dark";
@@ -4524,9 +4992,12 @@
   }
   function saveAppearance() {
     var a = { theme: $("app-theme").value, tint: $("chat-tint").value, fontSize: Number($("font-size-range").value || 16) };
-    lsSet("appearance", a);
+    appearanceSet(a);
     $("font-size-val").textContent = a.fontSize + "px";
     applyAppearance();
+    // Server-side too (best-effort): the choice must survive re-login and
+    // another device. A failed save never blocks the local change.
+    apiPatch("/api/chat-v2/settings", { theme: a.theme });
   }
   function openNotificationsSheet() {
     var t = lsGet("tones") || {};
@@ -4975,7 +5446,7 @@
       openGroupSheet();
       if (pid && pid.username) $("group-users").value = pid.username;
     });
-    $("profile-add-groups").addEventListener("click", function () { showModal("Add to groups", "<p>The server has no add-to-group endpoint — create a new group with this person from the group sheet instead.</p>", "OK"); });
+    $("profile-add-groups").addEventListener("click", function () { showModal("Add to groups", "<p>Open the group, tap its profile, then Add members.</p>", "OK"); });
     $("profile-remove-fav").addEventListener("click", function () {
       var c = state.openConv; if (!c) return;
       apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/favorite", { favorite: false }).then(function () { refreshConversations(); });
@@ -5040,24 +5511,15 @@
       b.addEventListener("click", function () {
         var act = b.dataset.groupAct;
         hideSheets();
-        if (act === "add-members") showSheet($("add-members-sheet"));
+        if (act === "add-members") openAddMembersSheet();
         else if (act === "edit-name" || act === "edit-desc") openRenameSheet();
         else if (act === "similar") createSimilarGroup();
         else if (act === "export") exportChat();
       });
     });
-    $("add-member-create-new").addEventListener("click", function () {
-      var u = $("add-member-input").value.trim();
-      if (!u) { $("add-member-note").textContent = "Type the exact username first."; return; }
-      var c = state.openConv; if (!c) return;
-      hideSheets();
-      openGroupSheet();
-      $("group-name").value = c.title || "Group";
-      $("group-bio").value = c.bio || "";
-      $("group-users").value = (c.members || []).filter(function (m) { return !(me && String(m.id) === String(me.id)); }).map(function (m) { return m.username || ""; }).filter(Boolean).concat([u]).join("\n");
-      $("group-note").textContent = "New group with the same members plus @" + u + ".";
-    });
-    $("add-member-cancel").addEventListener("click", hideSheets);
+    $("add-members-search").addEventListener("input", renderAddMembersList);
+    $("add-members-submit").addEventListener("click", submitAddMembers);
+    $("add-members-cancel").addEventListener("click", hideSheets);
     // Settings page + own profile
     $("settings-back").addEventListener("click", function () { switchTab("chats"); });
     $("settings-hero").addEventListener("click", openOwnProfile);
@@ -5122,6 +5584,12 @@
     $("lang-en").addEventListener("click", function () { setLang("en"); });
     $("lang-hinglish").addEventListener("click", function () { setLang("hinglish"); });
     $("help-close").addEventListener("click", hideSheets);
+    // No auto-scroll while reading old history: track near-bottom live;
+    // scrolling back to the bottom hides the "New messages" pill.
+    var threadBodyEl = $("thread-body");
+    if (threadBodyEl) threadBodyEl.addEventListener("scroll", function () { if (isThreadNearBottom()) hideNewMsgPill(); }, { passive: true });
+    var newMsgPill = $("new-msg-pill");
+    if (newMsgPill) newMsgPill.addEventListener("click", function () { scrollThreadToBottom(); hideNewMsgPill(); });
     // Fix pack 2026-12-02: arm every sheet (X / backdrop / swipe-down / back)
     // and swap all emoji UI icons for WhatsApp-style outline SVGs.
     armSheets();
@@ -5179,6 +5647,13 @@
       api("/api/chat-v2/me").then(function (m2) {
         me = m2 || authUser;
         me.username = me.username || me.name || "";
+        // F7: the server-side theme (if any) wins over the device copy, then
+        // re-apply — boot() applied the theme before `me` was known, so the
+        // per-user choice was never read until now.
+        if (me.theme === "light" || me.theme === "dark") {
+          var srvA = appearanceGet(); srvA.theme = me.theme; appearanceSet(srvA);
+        }
+        applyAppearance();
         outbox = loadOutbox(); // per-user key; wipes the previous account's outbox
         $("main").classList.remove("hidden");
         buildPanelMenu(); // re-build now that me is known (Channels: main admin only)

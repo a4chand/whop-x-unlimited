@@ -70958,6 +70958,7 @@ var panelNotificationsTable = pgTable("panel_notifications", {
   recipientUserId: integer("recipient_user_id").notNull(),
   actorUserId: integer("actor_user_id"),
   actorName: text("actor_name").notNull().default(""),
+  actorAvatar: text("actor_avatar"),
   section: text("section").notNull(),
   kind: text("kind").notNull(),
   title: text("title").notNull(),
@@ -72796,6 +72797,19 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
     }
     const actorId = actorUser?.id;
     const actorName = actorUser?.name || actorUser?.email || "";
+    // Sender DP for the notification (Feature 5): the actor's panel
+    // avatar. actorUser is usually the full users row (req.user), so
+    // avatarUrl is there; otherwise look it up by id. Never throws —
+    // a missing avatar just means no DP on the notification.
+    let actorAvatar = null;
+    try {
+      if (actorUser?.avatarUrl) actorAvatar = String(actorUser.avatarUrl);
+      else if (actorUser?.id) {
+        const [actorRow] = await db.select({ avatarUrl: usersTable.avatarUrl }).from(usersTable).where(eq(usersTable.id, Number(actorUser.id))).limit(1);
+        if (actorRow?.avatarUrl) actorAvatar = String(actorRow.avatarUrl);
+      }
+    } catch {
+    }
     const targets = [...new Set(ids.map(Number).filter((n) => Number.isSafeInteger(n) && n !== actorId))];
     if (targets.length === 0) return;
     const pushed = [];
@@ -72805,6 +72819,7 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
           recipientUserId: recipientId,
           actorUserId: actorId ?? null,
           actorName,
+          actorAvatar: actorAvatar ?? null,
           section,
           kind,
           title,
@@ -72827,7 +72842,7 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
     // surface when the app next opens. No route, handler or table changed.
     if (pushed.length > 0) {
       try {
-        await chatV2PushToUsers(pushed, { title, body, section, kind, refType, refId });
+        await chatV2PushToUsers(pushed, { title, body, section, kind, refType, refId, avatarUrl: actorAvatar || "" });
       } catch {
       }
     }
@@ -72843,6 +72858,7 @@ async function ensurePanelNotifications() {
           "recipient_user_id" integer NOT NULL,
           "actor_user_id" integer,
           "actor_name" text DEFAULT '' NOT NULL,
+          "actor_avatar" text,
           "section" text NOT NULL,
           "kind" text NOT NULL,
           "title" text NOT NULL,
@@ -72854,6 +72870,7 @@ async function ensurePanelNotifications() {
           "is_read" boolean DEFAULT false NOT NULL,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    await db.execute(sql`ALTER TABLE "panel_notifications" ADD COLUMN IF NOT EXISTS "actor_avatar" text`);
   } catch (err) {
     logger.error({ err }, "Failed to ensure panel_notifications table");
   }
@@ -74161,6 +74178,17 @@ async function deleteCampaignDriveFiles(userId, editorCampaignId) {
   }
   return { deleted, failed };
 }
+// Folder specs for /api/drive/upload-session + /api/drive/upload-small.
+// Editors/Slots keep their existing folders and mime rules; Chat V2 media
+// (2026-12-05, F6) goes to its own "A4CHAND V2 Chat V2" folder in the
+// SENDER's Drive, with the same media/document types the chat upload
+// filter allows (image/video/audio + pdf/doc/docx/xls/xlsx/txt).
+function driveFolderSpec(folder) {
+  if (folder === "editors") return { folderName: "A4CHAND V2 Editors", mimeOk: (mime, ext) => mime.startsWith("image/") || mime.startsWith("video/") || mime === "application/vnd.android.package-archive" || mime === "application/octet-stream" || ext === "apk" };
+  if (folder === "slots") return { folderName: "A4CHAND V2 Slots", mimeOk: (mime, ext) => mime.startsWith("image/") || ["png", "jpg", "jpeg", "svg", "webp", "gif"].includes(ext) };
+  if (folder === "chatv2") return { folderName: "A4CHAND V2 Chat V2", mimeOk: (mime, ext) => mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/") || ["pdf", "doc", "docx", "xls", "xlsx", "txt"].includes(ext) };
+  return null;
+}
 var drive_default = (() => {
   var router = (0, import_express9.Router)();
   router.get("/status", requireAuth, async (req, res) => {
@@ -74207,8 +74235,9 @@ var drive_default = (() => {
   router.post("/upload-session", requireAuth, async (req, res) => {
     try {
       const body = req.body || {};
-      const folder = body.folder === "slots" ? "slots" : body.folder === "editors" ? "editors" : null;
-      if (!folder) { res.status(400).json({ error: "folder chahiye (editors ya slots)" }); return; }
+      const folder = String(body.folder || "");
+      const folderSpec = driveFolderSpec(folder);
+      if (!folderSpec) { res.status(400).json({ error: "folder chahiye (editors, slots ya chatv2)" }); return; }
       const rawName = String(body.name || "file").replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 150) || "file";
       const mimeType = String(body.mimeType || "application/octet-stream");
       const size = Number(body.size);
@@ -74216,9 +74245,7 @@ var drive_default = (() => {
       // Mime check (browser kabhi kabhi APK ke liye khaali/octet-stream bhejta
       // hai — extension se bhi allow karo).
       const ext = (rawName.split(".").pop() || "").toLowerCase();
-      const mimeOk = folder === "editors"
-        ? mimeType.startsWith("image/") || mimeType.startsWith("video/") || mimeType === "application/vnd.android.package-archive" || mimeType === "application/octet-stream" || ext === "apk"
-        : mimeType.startsWith("image/") || ["png", "jpg", "jpeg", "svg", "webp", "gif"].includes(ext);
+      const mimeOk = folderSpec.mimeOk(mimeType, ext);
       if (!mimeOk) { res.status(400).json({ error: `Is file type ki upload allowed nahi hai (${mimeType || ext})` }); return; }
       const cfg = driveClientConfig();
       if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
@@ -74227,7 +74254,7 @@ var drive_default = (() => {
         res.status(400).json({ error: "Pehle Google Drive connect karo — Drive Connect page se apni Drive connect karo, phir upload karo.", code: "drive_not_connected" });
         return;
       }
-      const folderName = folder === "editors" ? "A4CHAND V2 Editors" : "A4CHAND V2 Slots";
+      const folderName = folderSpec.folderName;
       let lastErr = null;
       // Har Drive ki failure ki wajah alag se rakho — user ko saaf batana hai
       // ke KAUNSI Drive full hai / kis ka token fail hua (generic error nahi).
@@ -74302,17 +74329,16 @@ var drive_default = (() => {
           res.status(400).json({ error: err.message || "Upload fail ho gayi" });
           return;
         }
-        const folder = (req.body && req.body.folder) === "slots" ? "slots" : (req.body && req.body.folder) === "editors" ? "editors" : null;
-        if (!folder) { res.status(400).json({ error: "folder chahiye (editors ya slots)" }); return; }
+        const folder = String((req.body && req.body.folder) || "");
+        const folderSpec = driveFolderSpec(folder);
+        if (!folderSpec) { res.status(400).json({ error: "folder chahiye (editors, slots ya chatv2)" }); return; }
         const file = req.file;
         if (!file || !file.buffer || !file.buffer.length) { res.status(400).json({ error: "file is required" }); return; }
         const rawName = String(file.originalname || "file").replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 150) || "file";
         const mimeType = String(file.mimetype || "application/octet-stream");
         const size = file.buffer.length;
         const ext = (rawName.split(".").pop() || "").toLowerCase();
-        const mimeOk = folder === "editors"
-          ? mimeType.startsWith("image/") || mimeType.startsWith("video/") || mimeType === "application/vnd.android.package-archive" || mimeType === "application/octet-stream" || ext === "apk"
-          : mimeType.startsWith("image/") || ["png", "jpg", "jpeg", "svg", "webp", "gif"].includes(ext);
+        const mimeOk = folderSpec.mimeOk(mimeType, ext);
         if (!mimeOk) { res.status(400).json({ error: `Is file type ki upload allowed nahi hai (${mimeType || ext})` }); return; }
         const cfg = driveClientConfig();
         if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
@@ -74321,7 +74347,7 @@ var drive_default = (() => {
           res.status(400).json({ error: "Pehle Google Drive connect karo — Drive Connect page se apni Drive connect karo, phir upload karo.", code: "drive_not_connected" });
           return;
         }
-        const folderName = folder === "editors" ? "A4CHAND V2 Editors" : "A4CHAND V2 Slots";
+        const folderName = folderSpec.folderName;
         const fmtMB2 = (n) => (Number(n) / 1048576).toFixed(1) + " MB";
         let lastErr = null;
         const driveFailures = [];
@@ -74558,6 +74584,48 @@ var drive_default = (() => {
         res.end();
         return;
       }
+      // Signed Chat V2 media (2026-12-05, F6): a chat photo / voice / video /
+      // DP lives on the SENDER's Drive; the URL is an HMAC-signed capability
+      // (same pattern as Editors/Slots) so <img>/<video>/<audio> tags and
+      // plain downloads work with no session. Only a row the server itself
+      // recorded is ever served — no arbitrary Drive file id from the query.
+      const chatId = Number(q.chatv2);
+      if (Number.isSafeInteger(chatId) && chatId > 0) {
+        const field = String(q.field || "");
+        const sig = String(q.sig || "");
+        if (field !== "file" || !verifyDriveSig("chatv2", chatId, field, sig)) { res.status(401).json({ error: "Unauthorized" }); return; }
+        let mediaRow = null;
+        try {
+          const mr = await db.execute(sql`SELECT "id", "user_id", "drive_file_id", "drive_account_id", "drive_account_email", "name", "mime_type" FROM "chat_v2_media_files" WHERE "id" = ${chatId} LIMIT 1`);
+          mediaRow = (mr.rows && mr.rows[0]) || null;
+        } catch (err) { logger.warn({ err }, "Chat V2 by-output lookup failed"); }
+        if (!mediaRow || !mediaRow.drive_file_id) { res.status(404).json({ error: "File Drive par nahi hai" }); return; }
+        // Jis Drive account par file upload hui thi, usi se download karo.
+        let chatToken = null;
+        try {
+          if (mediaRow.drive_account_id) {
+            const acct = await getDriveAccountRow(Number(mediaRow.drive_account_id), Number(mediaRow.user_id));
+            if (acct) chatToken = await getDriveAccessTokenForAccount(acct);
+          }
+          if (!chatToken && mediaRow.drive_account_email) {
+            const accts = await getDriveAccounts(Number(mediaRow.user_id));
+            const acct = accts.find((a) => (a.drive_email || "") === mediaRow.drive_account_email);
+            if (acct) chatToken = await getDriveAccessTokenForAccount(acct);
+          }
+          if (!chatToken) chatToken = await getDriveAccessToken(Number(mediaRow.user_id));
+        } catch (tokErr) { logger.warn({ err: tokErr }, "Chat V2 by-output token failed"); }
+        if (!chatToken) { res.status(503).json({ error: "Drive not connected" }); return; }
+        const gres = await driveLib.downloadFileResponse(chatToken, String(mediaRow.drive_file_id), req.headers.range || null);
+        if (!gres.ok) { res.status(gres.status === 404 ? 404 : 502).json({ error: "Drive download failed" }); return; }
+        const outHeaders = { "content-type": mediaRow.mime_type || "application/octet-stream", "accept-ranges": "bytes", "cache-control": "private, max-age=0" };
+        if (q.download === "1") outHeaders["content-disposition"] = `attachment; filename="${String(mediaRow.name || `chat-${chatId}`).replace(/"/g, "")}"`;
+        if (gres.headers.get("content-length")) outHeaders["content-length"] = gres.headers.get("content-length");
+        if (gres.headers.get("content-range")) outHeaders["content-range"] = gres.headers.get("content-range");
+        res.writeHead(gres.status, outHeaders);
+        if (gres.body) { for await (const chunk of gres.body) { if (!res.writableEnded) res.write(Buffer.from(chunk)); } }
+        res.end();
+        return;
+      }
       const secret = process.env.SESSION_SECRET || "";
       const given = String(req.headers["x-drive-internal"] || "");
       const ok = secret && given.length === secret.length && timingSafeEqual(Buffer.from(given), Buffer.from(secret));
@@ -74620,6 +74688,7 @@ var notifications_default = (() => {
     return {
       id: row.id,
       actorName: row.actorName || "",
+      actorAvatar: row.actorAvatar ?? null,
       section: row.section,
       kind: row.kind,
       title: row.title,
@@ -74822,6 +74891,32 @@ var chatV2PinsTable = pgTable("chat_v2_pins", {
   conversationId: integer("conversation_id").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
+// Chat V2 media on the uploader's own Drive (2026-12-05, F6): one row per
+// file the browser uploaded to Drive. kind starts 'unlinked' (the upload
+// finished but nothing stores the URL yet); the send / profile / group /
+// channel / status endpoint that stores the URL links it (kind + ref_id),
+// so delete-for-everyone / DP removal can find the Drive file again.
+var chatV2MediaFilesTable = pgTable("chat_v2_media_files", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  kind: text("kind").notNull().default("unlinked"),
+  refId: integer("ref_id"),
+  driveFileId: text("drive_file_id").notNull(),
+  driveAccountId: integer("drive_account_id"),
+  driveAccountEmail: text("drive_account_email").notNull().default(""),
+  folderId: text("folder_id").notNull().default(""),
+  name: text("name").notNull().default(""),
+  mimeType: text("mime_type").notNull().default(""),
+  sizeBytes: bigint("size_bytes", { mode: "number" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+// Per-user Chat V2 settings (2026-12-05, F7): the theme choice, persisted
+// server-side so it survives re-login and another device.
+var chatV2SettingsTable = pgTable("chat_v2_settings", {
+  userId: integer("user_id").primaryKey(),
+  theme: text("theme").notNull().default("dark"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
 async function ensureChatV2() {
   try {
     await db.execute(sql`
@@ -74983,6 +75078,28 @@ async function ensureChatV2() {
           "created_at" timestamp with time zone DEFAULT now() NOT NULL,
           UNIQUE ("user_id", "conversation_id")
         )`);
+    // Chat V2 media on Drive (2026-12-05, F6) + per-user settings (F7).
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_media_files" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "kind" text DEFAULT 'unlinked' NOT NULL,
+          "ref_id" integer,
+          "drive_file_id" text NOT NULL,
+          "drive_account_id" integer,
+          "drive_account_email" text DEFAULT '' NOT NULL,
+          "folder_id" text DEFAULT '' NOT NULL,
+          "name" text DEFAULT '' NOT NULL,
+          "mime_type" text DEFAULT '' NOT NULL,
+          "size_bytes" bigint,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_settings" (
+          "user_id" integer PRIMARY KEY NOT NULL,
+          "theme" text DEFAULT 'dark' NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
     const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, MAIN_ADMIN_EMAIL)).limit(1);
         const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "WHOP X Channel")).limit(1);
     if (existingChannel) {
@@ -75065,6 +75182,7 @@ async function chatV2PushToUsers(targets, payload) {
         const data = {
           title: String(payload.title || "A4CHAND V2"),
           body: String(payload.body || ""),
+          avatar_url: String(payload.avatarUrl || ""),
           section: String(payload.section || "chat-v2"),
           kind: String(payload.kind || ""),
           ref_type: String(payload.refType || ""),
@@ -75095,6 +75213,50 @@ function chatV2PublicUser(u) {
   // any Chat V2 endpoint, and no phone either — the phone is self-only
   // (GET /me adds it for the logged-in user only).
   return { id: u.id, username: u.name, name: u.name, role: u.role, dpUrl: u.avatarUrl || null };
+}
+// ---------- Chat V2 media on Drive (2026-12-05, F6) ----------
+// A mediaUrl / dpUrl that is a signed /api/drive/by-output?chatv2=<id> URL
+// points at one chat_v2_media_files row (the file lives on the uploader's
+// own Drive). Parse the row id back out of the URL so send / profile /
+// group-edit can link the row to its message/user/group, and so delete can
+// find the Drive file again. Anything else (legacy disk
+// /api/chat-v2/media/*, an external https:// DP) returns null and is left
+// exactly as it was.
+function chatV2DriveMediaIdFromUrl(url) {
+  try {
+    const u = new URL(String(url || ""), "http://x");
+    if (!u.pathname.endsWith("/by-output")) return null;
+    const id = Number(u.searchParams.get("chatv2"));
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  } catch { return null; }
+}
+// Link an uploaded-but-unlinked Drive row to the thing that now uses it.
+// Best-effort: a failed link must never fail the send/save itself.
+async function chatV2LinkDriveMedia(mediaId, userId, kind, refId) {
+  if (!mediaId || !userId) return;
+  try {
+    await db.execute(sql`UPDATE "chat_v2_media_files" SET "kind" = ${kind}, "ref_id" = ${refId} WHERE "id" = ${mediaId} AND "user_id" = ${userId}`);
+  } catch (err) {
+    logger.warn({ err, mediaId, kind }, "Chat V2 Drive media link failed (best-effort)");
+  }
+}
+// Delete the Drive file behind a chatv2 URL + its row. Best-effort, never
+// throws: the panel delete must succeed even if Drive cleanup fails.
+// Returns true when there was nothing to delete or Drive confirmed it.
+async function chatV2DeleteDriveMediaByUrl(url) {
+  const mediaId = chatV2DriveMediaIdFromUrl(url);
+  if (!mediaId) return true;
+  try {
+    const r = await db.execute(sql`SELECT "user_id", "drive_file_id", "drive_account_email" FROM "chat_v2_media_files" WHERE "id" = ${mediaId} LIMIT 1`);
+    const row = (r.rows && r.rows[0]) || null;
+    if (!row || !row.drive_file_id) return true;
+    const ok = await deleteDriveFileBestEffort(Number(row.user_id), String(row.drive_file_id), row.drive_account_email || "");
+    await db.execute(sql`DELETE FROM "chat_v2_media_files" WHERE "id" = ${mediaId}`);
+    return ok;
+  } catch (err) {
+    logger.warn({ err, mediaId }, "Chat V2 Drive media delete failed (best-effort)");
+    return false;
+  }
 }
 async function chatV2FindUserByUsernameExact(username) {
   // Username-only (2026-12-03): the panel name IS the username. Email and
@@ -75333,6 +75495,9 @@ async function chatV2SendMessage(conversation, sender, input) {
     editedAt: null,
     replyTo
   }).returning();
+  // F6: a Drive mediaUrl links its chat_v2_media_files row to this message,
+  // so delete-for-everyone can find (and free) the Drive file later.
+  if (mediaUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(mediaUrl), sender.id, "message", row.id);
   const members = await chatV2ConversationMembers(conversation.id);
   const memberIds = members.map((m) => m.userId);
   const tagged = await chatV2ResolveMentions(body, memberIds, sender.id);
@@ -75434,6 +75599,8 @@ async function chatV2PostChannelMessage(req, res) {
       return;
     }
     const [row] = await db.insert(chatV2ChannelMessagesTable).values({ channelId, senderId: user.id, body, mediaType, mediaUrl: mediaUrl || null }).returning();
+    // F6: a Drive mediaUrl links its row to this channel message.
+    if (mediaUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(mediaUrl), user.id, "channel_message", row.id);
     const preview = body ? body.slice(0, 200) : CHAT_V2_MEDIA_LABEL[mediaType] || "Message";
     await notifyPanelUsers({
       actorUser: user,
@@ -75480,7 +75647,39 @@ var chatV2_default = (() => {
   router.get("/me", requireAuth, async (req, res) => {
     const u = req.user;
     // Phone is self-only: returned here (own profile) and nowhere else.
-    res.json({ ...chatV2PublicUser(u), phone: u.phone || null, isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true });
+    // Theme (F7): the server-side saved choice rides on /me so the app can
+    // apply it the moment the user is known, with no extra round trip.
+    let theme = "dark";
+    try {
+      const [s] = await db.select().from(chatV2SettingsTable).where(eq(chatV2SettingsTable.userId, u.id)).limit(1);
+      if (s?.theme === "light") theme = "light";
+    } catch { /* theme stays dark on a read failure */ }
+    res.json({ ...chatV2PublicUser(u), phone: u.phone || null, isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true, theme });
+  });
+  // GET /settings — my Chat V2 appearance (theme). Dark is the default when
+  // no choice was ever saved (F7).
+  router.get("/settings", requireAuth, async (req, res) => {
+    try {
+      const [s] = await db.select().from(chatV2SettingsTable).where(eq(chatV2SettingsTable.userId, req.user.id)).limit(1);
+      res.json({ theme: s?.theme === "light" ? "light" : "dark" });
+    } catch (err) {
+      logger.error({ err }, "Chat V2 settings read failed");
+      res.status(500).json({ error: "Could not load settings" });
+    }
+  });
+  // PATCH /settings {theme:"light"|"dark"} — persist the user's theme choice
+  // server-side so it survives re-login and another device (F7). The theme
+  // only ever changes here (or in the app's Settings sheet, which calls it).
+  router.patch("/settings", requireAuth, async (req, res) => {
+    try {
+      const theme = req.body?.theme === "light" ? "light" : req.body?.theme === "dark" ? "dark" : null;
+      if (!theme) { res.status(400).json({ error: "theme must be light or dark" }); return; }
+      await db.execute(sql`INSERT INTO "chat_v2_settings" ("user_id", "theme", "updated_at") VALUES (${req.user.id}, ${theme}, now()) ON CONFLICT ("user_id") DO UPDATE SET "theme" = ${theme}, "updated_at" = now()`);
+      res.json({ theme });
+    } catch (err) {
+      logger.error({ err }, "Chat V2 settings save failed");
+      res.status(500).json({ error: "Could not save settings" });
+    }
   });
   // GET /search?username= (also ?q=) — EXACT username match only (panel
   // users.name), case-insensitive. At most ONE match; unknown or partial
@@ -75579,6 +75778,8 @@ var chatV2_default = (() => {
       const bio = typeof req.body?.bio === "string" ? req.body.bio.trim() : null;
       const dpUrl = typeof req.body?.dpUrl === "string" ? req.body.dpUrl.trim() : null;
       const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "group", title, bio: bio || null, dpUrl: dpUrl || null, createdBy: me.id }).returning();
+      // F6: a Drive group DP links its row to this group.
+      if (dpUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(dpUrl), me.id, "group_dp", conv.id);
       await db.insert(chatV2ConversationMembersTable).values(memberIds.map((id) => ({ conversationId: conv.id, userId: id, role: id === me.id ? "admin" : "member" })));
       res.status(201).json(await chatV2ShapeConversation(conv, me));
     } catch (err) {
@@ -75982,6 +76183,10 @@ var chatV2_default = (() => {
           return;
         }
         await db.update(chatV2MessagesTable).set({ deletedForEveryone: true }).where(eq(chatV2MessagesTable.id, id));
+        // F6: delete-for-everyone on a Drive media message also deletes the
+        // file from the sender's Drive (best-effort — the message delete
+        // itself never fails because of Drive).
+        if (msg.mediaUrl) await chatV2DeleteDriveMediaByUrl(msg.mediaUrl);
       } else {
         const mine = Array.isArray(msg.isDeletedForMe) ? msg.isDeletedForMe : [];
         if (!mine.includes(me.id)) {
@@ -76284,10 +76489,93 @@ var chatV2_default = (() => {
         return;
       }
       const [updated] = await db.update(chatV2ConversationsTable).set(patch).where(eq(chatV2ConversationsTable.id, convId)).returning();
+      // F6: Drive group-DP bookkeeping — a replaced/removed Drive DP is
+      // deleted from Drive (best-effort, frees storage); a new Drive DP
+      // links to this group. Legacy disk/external DPs are untouched.
+      if (patch.dpUrl !== undefined) {
+        if (conv.dpUrl && conv.dpUrl !== (updated.dpUrl || null)) await chatV2DeleteDriveMediaByUrl(conv.dpUrl);
+        if (updated.dpUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(updated.dpUrl), me.id, "group_dp", convId);
+      }
       res.json(await chatV2ShapeConversation(updated, me));
     } catch (err) {
       logger.error({ err }, "Failed to edit Chat V2 conversation");
       res.status(500).json({ error: "Could not edit conversation" });
+    }
+  });
+  // POST /conversations/:id/members {usernames:[...]} — add members to a
+  // group. Same permission rule as PATCH: the group creator, or a member
+  // with role "admin". Unknown usernames -> 400 listing them and NOTHING
+  // is added. Already-members are skipped silently (idempotent, no
+  // duplicate row). Never creates a conversation.
+  router.post("/conversations/:id/members", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      if (conv.type !== "group") {
+        res.status(400).json({ error: "Only groups can have members added" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const mine = members.find((m) => m.userId === me.id);
+      if (!mine) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (conv.createdBy !== me.id && mine.role !== "admin") {
+        res.status(403).json({ error: "Only the group creator or an admin can add members" });
+        return;
+      }
+      const usernames = Array.isArray(req.body?.usernames) ? req.body.usernames : null;
+      if (!usernames || usernames.length < 1 || usernames.some((n) => typeof n !== "string" || !n.trim())) {
+        res.status(400).json({ error: "usernames must be a non-empty array of usernames" });
+        return;
+      }
+      const resolved = [];
+      const unknown = [];
+      for (const name of usernames) {
+        const user = await chatV2FindUserByUsernameExact(String(name));
+        if (!user) unknown.push(String(name).trim());
+        else if (!resolved.some((u) => u.id === user.id)) resolved.push(user);
+      }
+      if (unknown.length) {
+        res.status(400).json({ error: `Unknown username(s): ${[...new Set(unknown)].join(", ")}` });
+        return;
+      }
+      const existingIds = new Set(members.map((m) => m.userId));
+      const fresh = resolved.filter((u) => !existingIds.has(u.id));
+      if (fresh.length) {
+        await db.insert(chatV2ConversationMembersTable).values(fresh.map((u) => ({ conversationId: conv.id, userId: u.id, role: "member" })));
+        // Best-effort fan-out (never breaks the add): the group hears
+        // who was added, including the new members themselves.
+        try {
+          await notifyPanelUsers({
+            actorUser: me,
+            section: "chat-v2",
+            kind: "chat_v2_members_added",
+            title: conv.title || "Group",
+            body: `${me.name} added ${fresh.map((u) => u.name).join(", ")} to the group`,
+            itemName: conv.title || "Group",
+            refType: "chat_v2_conversation",
+            refId: conv.id,
+            dedupeKey: `chat_v2_members_added:${conv.id}:${Date.now()}`,
+            recipientIds: [...existingIds, ...fresh.map((u) => u.id)]
+          });
+        } catch {
+        }
+      }
+      res.json(await chatV2ShapeConversation(conv, me));
+    } catch (err) {
+      logger.error({ err }, "Failed to add Chat V2 group members");
+      res.status(500).json({ error: "Could not add members" });
     }
   });
   // GET /unread — Chat V2 unread counts ONLY (per-conversation + total).
@@ -76332,6 +76620,8 @@ var chatV2_default = (() => {
       }
       const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
       const [row] = await db.insert(chatV2StatusTable).values({ userId: user.id, mediaUrl: mediaUrl || null, caption, expiresAt }).returning();
+      // F6: a Drive mediaUrl links its row to this status.
+      if (mediaUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(mediaUrl), user.id, "status", row.id);
       res.status(201).json({ id: row.id, userId: row.userId, username: user.name, mediaUrl: row.mediaUrl || null, caption: row.caption, expiresAt: row.expiresAt, createdAt: row.createdAt });
     } catch (err) {
       logger.error({ err }, "Failed to post Chat V2 status");
@@ -76629,6 +76919,64 @@ var chatV2_default = (() => {
       }
     });
   });
+  // POST /drive-verify — the browser finished a Drive upload (small fast
+  // path or resumable chunks, direct to the uploader's own Drive) and hands
+  // the server the ref. The server VERIFIES the file really exists on that
+  // Drive (verifyDriveUploadRef — files.get with the drive.file scope only
+  // ever sees files this app created), records it in chat_v2_media_files,
+  // and returns a signed by-output URL the message/DP can store. The row
+  // starts kind='unlinked'; the send/profile/group endpoint that stores the
+  // URL links it to its message/user/group. No Drive connected -> the same
+  // clear Hinglish message the Editors/Slots uploads give (400, code
+  // drive_not_connected on the session/small step; here the verify throws
+  // the same words), never a 502.
+  router.post("/drive-verify", requireAuth, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const driveFileId = String(body.driveFileId || "").trim();
+      const driveAccountId = Number(body.driveAccountId);
+      if (!driveFileId || !Number.isSafeInteger(driveAccountId) || driveAccountId <= 0) {
+        res.status(400).json({ error: "driveFileId aur driveAccountId chahiye" });
+        return;
+      }
+      const verified = await verifyDriveUploadRef(req.user.id, {
+        driveFileId,
+        driveAccountId,
+        // folderId intentionally NOT passed: the session/small endpoints
+        // chose the folder server-side, so a wrong-folder file cannot arise
+        // from our own flow.
+        name: String(body.name || "file").slice(0, 150),
+        mimeType: String(body.mimeType || "application/octet-stream"),
+        size: Number(body.size) || null,
+      });
+      if (!verified) { res.status(400).json({ error: "Drive par file nahi mili — upload complete nahi hua, dobara upload karo" }); return; }
+      const name = verified.name || String(body.name || "file").slice(0, 150);
+      const mimeType = verified.mimeType || String(body.mimeType || "application/octet-stream");
+      const size = verified.size != null ? verified.size : (Number(body.size) || null);
+      const [row] = await db.insert(chatV2MediaFilesTable).values({
+        userId: req.user.id,
+        kind: "unlinked",
+        refId: null,
+        driveFileId: verified.fileId,
+        driveAccountId,
+        driveAccountEmail: verified.accountEmail || "",
+        folderId: String(body.folderId || ""),
+        name,
+        mimeType,
+        sizeBytes: size,
+      }).returning();
+      const url = driveStreamUrl("chatv2", row.id, "file");
+      res.status(201).json({ url, mediaId: row.id, driveFileId: verified.fileId, driveAccountId, driveAccountEmail: verified.accountEmail || "", name, mimeType, size });
+    } catch (err) {
+      logger.error({ err }, "Chat V2 drive-verify failed");
+      const msg = String(err?.message || "");
+      if (/Drive account nahi mila|Drive token refresh nahi hua|Drive par file nahi mili/.test(msg)) {
+        res.status(400).json({ error: msg });
+        return;
+      }
+      res.status(500).json({ error: "Drive file verify nahi ho saki" });
+    }
+  });
   var CHAT_V2_MEDIA_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".weba": "audio/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".pdf": "application/pdf", ".txt": "text/plain" };
   // GET /media/:file — NO auth on purpose: <img>/<video>/<audio> tags in a
   // chat thread cannot send an Authorization header, so with requireAuth
@@ -76681,8 +77029,22 @@ var chatV2_default = (() => {
     if (dpUrl) patch.avatarUrl = dpUrl;
     else if (body?.dpUrl === "") patch.avatarUrl = null;
     if (phone !== undefined) patch.phone = phone || null;
+    // F6: replacing/removing a Drive DP must free its Drive file, and a new
+    // Drive DP must link to this user. Only when the DP is actually changing.
+    const dpChanging = body?.dpUrl !== undefined;
+    let oldDpUrl = null;
+    if (dpChanging) {
+      try {
+        const [before] = await db.select({ avatarUrl: usersTable.avatarUrl }).from(usersTable).where(eq(usersTable.id, user.id));
+        oldDpUrl = before?.avatarUrl || null;
+      } catch { /* old-DP lookup failure never blocks the save */ }
+    }
     const [updated] = await db.update(usersTable).set(patch).where(eq(usersTable.id, user.id)).returning();
     if (!updated) throw chatV2HttpError(404, "User not found");
+    if (dpChanging) {
+      if (oldDpUrl && oldDpUrl !== (updated.avatarUrl || null)) await chatV2DeleteDriveMediaByUrl(oldDpUrl);
+      if (updated.avatarUrl) await chatV2LinkDriveMedia(chatV2DriveMediaIdFromUrl(updated.avatarUrl), user.id, "profile_dp", user.id);
+    }
     return { ...chatV2PublicUser(updated), phone: updated.phone || null, dpUrl: updated.avatarUrl || null, isMainAdmin: isMainAdminUser(updated) };
   }
   async function chatV2ProfileRoute(req, res) {

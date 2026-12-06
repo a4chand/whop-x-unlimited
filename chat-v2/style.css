@@ -768,3 +768,18 @@ button, .icon-btn, .chip, .tab, .chat-row, .profile-row { transition: background
    "1" — off by default, teal when the send will be one-time. */
 .cam-vo-btn { flex: 0 0 auto; background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.35); border-radius: 20px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .cam-vo-btn.on { background: var(--wa-teal); border-color: var(--wa-teal); }
+
+/* ===== 2026-12-05: no auto-scroll while reading old history (F1) ===== */
+/* WhatsApp-style "↓ New messages" pill: floats above the composer while
+   the user is scrolled up; tap scrolls to the bottom. */
+.new-msg-pill { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(112px + var(--safe-b, 0px)); z-index: 6; background: var(--wa-green, #25d366); color: #fff; border: none; border-radius: 20px; padding: 8px 16px; font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,.3); white-space: nowrap; }
+.new-msg-pill:active { transform: translateX(-50%) scale(.96); }
+
+/* ===== 2026-12-05: profile DP viewer (F4) ===== */
+#profile-avatar.dp-clickable, #profile-avatar-sm.dp-clickable { cursor: pointer; }
+
+/* ===== 2026-12-05: add members picker (F3) ===== */
+.add-members-head { font-size: 13px; font-weight: 700; color: var(--muted); padding: 12px 0 4px; }
+.add-member-row { cursor: pointer; }
+.add-member-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--wa-green, #25d366); flex: 0 0 auto; }
+.btn-primary:disabled { opacity: .5; }

@@ -9,10 +9,13 @@
 // Run: cd ~/workspace/zip-to-app/panel-repo && node test/chat-v2-backend-test.mjs
 // Needs: local Postgres 16 + passwordless `sudo -n -u postgres` (as in this VM).
 import { spawn, execSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHmac } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import http from "node:http";
+import https from "node:https";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = process.env.CHATV2_TEST_PORT || "5003";
@@ -62,6 +65,18 @@ try {
 }
 
 // ---------- (0b) spawn the API server (no FCM env on purpose) ----------
+// Mock Google (drive-upload-mock-google.mjs) backs the Drive-media sections
+// (ad/af): the server points its Drive client at it via env, so no test
+// phones home. u1 gets a drive_accounts row below; u2 stays Drive-less to
+// prove the no-Drive 400.
+const MOCK_PORT = process.env.CHATV2_MOCK_PORT || "19104";
+const MOCK = `http://127.0.0.1:${MOCK_PORT}`;
+let mock = null;
+try {
+  mock = spawn("node", ["test/drive-upload-mock-google.mjs"], { cwd: REPO, env: { ...process.env, MOCK_PORT }, stdio: ["ignore", "pipe", "pipe"] });
+  mock.stdout.pipe(fs.createWriteStream("/tmp/chatv2-backend-test-mock.log", { flags: "w" }));
+  mock.stderr.pipe(fs.createWriteStream("/tmp/chatv2-backend-test-mock.log", { flags: "a" }));
+} catch (err) { console.error("FATAL: could not spawn mock Google:", err.message); process.exit(2); }
 const logStream = fs.createWriteStream(LOG, { flags: "w" });
 child = spawn("node", ["api-server/index.mjs"], {
   cwd: REPO,
@@ -70,6 +85,11 @@ child = spawn("node", ["api-server/index.mjs"], {
     DATABASE_URL: `postgresql://${ROLE}:${PASSWORD}@127.0.0.1:5432/${DB}`,
     PORT,
     SESSION_SECRET: "chatv2-test-secret",
+    GOOGLE_DRIVE_CLIENT_ID: "test-client-id",
+    GOOGLE_DRIVE_CLIENT_SECRET: "test-client-secret",
+    GOOGLE_TOKEN_URL: `${MOCK}/token`,
+    GOOGLE_DRIVE_API_BASE: `${MOCK}/drive/v3`,
+    GOOGLE_DRIVE_UPLOAD_BASE: `${MOCK}/upload/drive/v3`,
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -78,6 +98,7 @@ child.stderr.pipe(logStream);
 const uploadedFiles = []; // chat-v2 media files created by section (y); removed in cleanup
 const cleanup = () => {
   try { child.kill("SIGTERM"); } catch {}
+  try { mock.kill("SIGTERM"); } catch {}
   for (const f of uploadedFiles) { try { fs.unlinkSync(path.join(REPO, "uploads", "chat-v2", f)); } catch {} }
   try { sh(`sudo -n -u postgres dropdb --if-exists ${DB}`); } catch {}
   try { sh(`sudo -n -u postgres dropuser --if-exists ${ROLE}`); } catch {}
@@ -140,6 +161,22 @@ const admin = await login("aymen4chand@gmail.com");
 const u1 = await login("user1@test.local");
 const u2 = await login("user2@test.local");
 console.log(`logged in: admin id=${admin.user.id}, user1 id=${u1.user.id}, user2 id=${u2.user.id}`);
+// Drive account for u1 only (mock Google tokens): u2 stays Drive-less to
+// prove the no-Drive 400. ensureDriveTables ran at server boot, so the
+// table exists on the fresh test DB.
+const farFuture = new Date(Date.now() + 3600e3 * 24).toISOString();
+psql(DB, `INSERT INTO "drive_accounts" ("user_id","drive_email","refresh_token","access_token","access_token_expires_at","label","is_default","created_at","updated_at") VALUES (${u1.user.id},'test@example.com','mock-refresh','mock-access','${farFuture}','test@example.com',true,now(),now())`);
+async function mockLog() { const j = await (await fetch(`${MOCK}/__log`)).json(); return j.log; }
+async function mockSetMode(m) { await fetch(`${MOCK}/__control`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: m }) }); await fetch(`${MOCK}/__reset`, { method: "POST" }); }
+async function reqDriveSmall(folder, token, blob, filename) {
+  const fd = new FormData();
+  fd.append("folder", folder);
+  fd.append("file", blob, filename);
+  const res = await fetch(BASE + "/api/drive/upload-small", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: fd });
+  const text = await res.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, text };
+}
 
 // ---------- (a) /me: username IS the panel name ----------
 let r = await req("GET", "/api/chat-v2/me", admin.token);
@@ -646,6 +683,260 @@ r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, admin.token);
 check("(ab) typing cleared after none", r.status === 200 && r.json?.typing?.length === 0, `got ${JSON.stringify(r.json)}`);
 r = await req("POST", "/api/chat-v2/conversations/999999/typing", u1.token, { state: "typing" });
 check("(ab) POST typing to unknown conversation: 404", r.status === 404, `got ${r.status}`);
+
+
+// ---------- (ac) group members add + notification actorAvatar ----------
+// Fresh users for the add tests (registered in-test; approved=false is
+// fine — chat endpoints do not gate on approval).
+r = await req("POST", "/api/auth/register", null, { email: "user3@test.local", password: "testpass123", name: "Test User 3" });
+check("(ac) register user3 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const u3 = await login("user3@test.local");
+r = await req("POST", "/api/auth/register", null, { email: "user4@test.local", password: "testpass123", name: "Test User 4" });
+check("(ac) register user4 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const u4 = await login("user4@test.local");
+const groupMembers = async (token) => {
+  const list = await req("GET", "/api/chat-v2/conversations", token);
+  return list.json?.find((c) => c.id === groupId)?.members || [];
+};
+const membersBefore = await groupMembers(admin.token);
+const addedNotifBefore = countKind(await notifs(u1.token), "chat_v2_members_added", groupId);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 3"] });
+check("(ac) creator adds a new member 200 + member role", r.status === 200 && r.json?.members?.some((m) => m.id === u3.user.id && m.role === "member") && r.json?.members?.length === membersBefore.length + 1, `got ${r.status} ${r.text.slice(0, 200)}`);
+check("(ac) add notifies an existing member", countKind(await notifs(u1.token), "chat_v2_members_added", groupId) === addedNotifBefore + 1);
+check("(ac) add notifies the new member too", countKind(await notifs(u3.token), "chat_v2_members_added", groupId) === 1);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 3"] });
+check("(ac) re-add same member is idempotent 200, no duplicate row", r.status === 200 && (await groupMembers(admin.token)).length === membersBefore.length + 1, `got ${r.status}`);
+check("(ac) re-add sends no second notification", countKind(await notifs(u1.token), "chat_v2_members_added", groupId) === addedNotifBefore + 1);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, u1.token, { usernames: ["Test User 4"] });
+check("(ac) non-creator member add: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, u4.token, { usernames: ["Test User 3"] });
+check("(ac) non-member add: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 4", "Ghost User"] });
+check("(ac) unknown username: 400 listing it", r.status === 400 && /Unknown username\(s\): Ghost User/.test(r.json?.error || ""), `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(ac) unknown username: NOTHING added (atomic)", !(await groupMembers(admin.token)).some((m) => m.id === u4.user.id));
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 4"] });
+check("(ac) creator adds user4 200", r.status === 200 && r.json?.members?.some((m) => m.id === u4.user.id), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/members`, admin.token, { usernames: ["Test User 3"] });
+check("(ac) add members to a DM: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/conversations/999999/members", admin.token, { usernames: ["Test User 3"] });
+check("(ac) add members to unknown conversation: 404", r.status === 404, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, {});
+check("(ac) missing usernames: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: [] });
+check("(ac) empty usernames: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: "Test User 3" });
+check("(ac) non-array usernames: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: [123] });
+check("(ac) non-string username: 400", r.status === 400, `got ${r.status}`);
+
+// actorAvatar: sender DP rides on the notification row + pending queue.
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "Avatar null check" });
+n1 = await notifs(u1.token);
+const noDpNotif = n1.notifications.find((n) => n.kind === "chat_v2_message" && n.refId === dmId && n.body === "Avatar null check");
+check("(ac) actorAvatar null when sender has no DP", !!noDpNotif && noDpNotif.actorAvatar === null, `got ${JSON.stringify(noDpNotif)}`);
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "https://example.com/dp-admin.png" });
+check("(ac) set admin DP 200", r.status === 200 && r.json?.dpUrl === "https://example.com/dp-admin.png", `got ${r.status} ${r.text.slice(0, 160)}`);
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "Avatar set check" });
+n1 = await notifs(u1.token);
+const dpNotif = n1.notifications.find((n) => n.kind === "chat_v2_message" && n.refId === dmId && n.body === "Avatar set check");
+check("(ac) actorAvatar is the sender DP on the inbox row", !!dpNotif && dpNotif.actorAvatar === "https://example.com/dp-admin.png", `got ${JSON.stringify(dpNotif)}`);
+const pendAc = await req("GET", "/api/notifications/pending", u1.token);
+const dpPend = (pendAc.json?.pending || []).find((n) => n.kind === "chat_v2_message" && n.refId === dmId && n.body === "Avatar set check");
+check("(ac) pending queue exposes the same actorAvatar", !!dpPend && dpPend.actorAvatar === "https://example.com/dp-admin.png", `got ${JSON.stringify(dpPend)}`);
+r = await req("POST", "/api/chat-v2/profile", admin.token, { username: "A4CHAND Admin", dpUrl: "" });
+check("(ac) clear admin DP 200 (cleanup)", r.status === 200 && r.json?.dpUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
+
+// ---------- (ad) Chat V2 media on the sender's own Drive (F6) ----------
+// Full flow against mock Google: small upload -> drive-verify -> send ->
+// peer streams the bytes from Drive -> delete-for-everyone frees Drive.
+await mockSetMode("normal");
+r = await reqDriveSmall("chatv2", u2.token, new Blob([pngBytes], { type: "image/png" }), "nodrive.png");
+check("(ad) upload-small chatv2 WITHOUT Drive: 400 drive_not_connected + Hinglish", r.status === 400 && r.json?.code === "drive_not_connected" && /Drive Connect/.test(r.json?.error || ""), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", "/api/drive/upload-session", u2.token, { folder: "chatv2", name: "nodrive.png", mimeType: "image/png", size: 1024 });
+check("(ad) upload-session chatv2 WITHOUT Drive: 400 drive_not_connected", r.status === 400 && r.json?.code === "drive_not_connected", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await reqDriveSmall("chatv2", u1.token, new Blob(["MZ"], { type: "application/x-msdownload" }), "evil.exe");
+check("(ad) upload-small chatv2 .exe rejected 400 (mime guard)", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await reqDriveSmall("chatv2", u1.token, new Blob([pngBytes], { type: "image/png" }), "drive-pic.png");
+check("(ad) upload-small chatv2 WITH Drive: 200 + driveFileId", r.status === 200 && !!r.json?.driveFileId, `got ${r.status} ${r.text.slice(0, 200)}`);
+const drivePic = r.json;
+r = await req("POST", "/api/drive/upload-session", u1.token, { folder: "chatv2", name: "big.png", mimeType: "image/png", size: 6 * 1024 * 1024 });
+check("(ad) upload-session chatv2 WITH Drive: 200 + sessionUrl + A4CHAND V2 Chat V2 folder", r.status === 200 && !!r.json?.sessionUrl && r.json?.folderName === "A4CHAND V2 Chat V2", `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("POST", "/api/chat-v2/drive-verify", u1.token, { driveFileId: drivePic.driveFileId, driveAccountId: drivePic.driveAccountId, folderId: drivePic.folderId, name: "drive-pic.png", mimeType: "image/png", size: pngBytes.length });
+check("(ad) drive-verify: 201 + signed by-output URL", r.status === 201 && typeof r.json?.url === "string" && r.json.url.startsWith("/api/drive/by-output?chatv2=") && !!r.json?.mediaId, `got ${r.status} ${r.text.slice(0, 200)}`);
+const drivePicUrl = r.json?.url;
+r = await req("POST", "/api/chat-v2/drive-verify", u1.token, { driveFileId: "file-does-not-exist", driveAccountId: drivePic.driveAccountId, name: "ghost.png", mimeType: "image/png", size: 10 });
+check("(ad) drive-verify bogus file id: 400", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("POST", "/api/chat-v2/drive-verify", u1.token, { driveFileId: drivePic.driveFileId, name: "x.png", mimeType: "image/png", size: 10 });
+check("(ad) drive-verify without driveAccountId: 400", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("POST", "/api/chat-v2/drive-verify", u2.token, { driveFileId: drivePic.driveFileId, driveAccountId: 999999, name: "x.png", mimeType: "image/png", size: 10 });
+check("(ad) drive-verify with another user's account id: 400", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "drive pic", mediaType: "image", mediaUrl: drivePicUrl });
+check("(ad) send Drive picture message 201", r.status === 201 && r.json?.mediaUrl === drivePicUrl, `got ${r.status} ${r.text.slice(0, 200)}`);
+const driveMsgId = r.json?.id;
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(ad) peer thread shows the Drive mediaUrl", r.status === 200 && r.json?.messages?.some((m) => m.mediaType === "image" && m.mediaUrl === drivePicUrl), `got ${r.status}`);
+r = await reqRaw(drivePicUrl, null);
+check("(ad) GET by-output URL without token: 200 + image/png + mock Drive bytes", r.status === 200 && (r.type || "").includes("image/png") && r.text === `mock-drive-bytes:${drivePic.driveFileId}`, `got ${r.status} ${r.type} ${r.text.slice(0, 60)}`);
+const badSigUrl = drivePicUrl.replace(/sig=[0-9a-f]+/, "sig=00000000000000000000000000000000");
+r = await reqRaw(badSigUrl, null);
+check("(ad) by-output with tampered sig: 401", r.status === 401, `got ${r.status}`);
+const ghostSig = createHmac("sha256", "chatv2-test-secret").update("chatv2:999999:file").digest("hex").slice(0, 32);
+r = await reqRaw(`/api/drive/by-output?chatv2=999999&field=file&sig=${ghostSig}`, null);
+check("(ad) by-output unknown media id (valid sig): 404", r.status === 404, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/messages/${driveMsgId}/delete`, u1.token, { mode: "for-everyone" });
+check("(ad) delete-for-everyone Drive message: 200", r.status === 200 && r.json?.mode === "for-everyone", `got ${r.status} ${r.text.slice(0, 120)}`);
+let ml = await mockLog();
+check("(ad) delete-for-everyone also deleted the file from Drive (mock saw files-delete)", ml.some((e) => e.kind === "files-delete" && e.detail === drivePic.driveFileId), ml.map((e) => e.kind + ":" + e.detail).join(","));
+r = await reqRaw(drivePicUrl, null);
+check("(ad) by-output after delete: 404 (row gone)", r.status === 404, `got ${r.status}`);
+// Profile DP via Drive: set it, then clear it — the clear must free Drive.
+r = await reqDriveSmall("chatv2", u1.token, new Blob([pngBytes], { type: "image/png" }), "drive-dp.png");
+const driveDp = r.json;
+r = await req("POST", "/api/chat-v2/drive-verify", u1.token, { driveFileId: driveDp.driveFileId, driveAccountId: driveDp.driveAccountId, folderId: driveDp.folderId, name: "drive-dp.png", mimeType: "image/png", size: pngBytes.length });
+check("(ad) drive-verify for DP: 201", r.status === 201 && !!r.json?.url, `got ${r.status} ${r.text.slice(0, 160)}`);
+const driveDpUrl = r.json?.url;
+r = await req("POST", "/api/chat-v2/profile", u1.token, { username: "Test User 1", dpUrl: driveDpUrl });
+check("(ad) profile DP set to Drive URL: 200", r.status === 200 && r.json?.dpUrl === driveDpUrl, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/me", u1.token);
+check("(ad) /me shows the Drive DP", r.status === 200 && r.json?.dpUrl === driveDpUrl, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", "/api/chat-v2/profile", u1.token, { username: "Test User 1", dpUrl: "" });
+check("(ad) profile DP cleared: 200", r.status === 200 && r.json?.dpUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
+ml = await mockLog();
+check("(ad) clearing the DP also deleted the Drive file (mock saw files-delete)", ml.some((e) => e.kind === "files-delete" && e.detail === driveDp.driveFileId), ml.map((e) => e.kind + ":" + e.detail).join(","));
+// Group DP via Drive: create with it, then remove it via PATCH.
+r = await reqDriveSmall("chatv2", u1.token, new Blob([pngBytes], { type: "image/png" }), "group-dp.png");
+const driveGdp = r.json;
+r = await req("POST", "/api/chat-v2/drive-verify", u1.token, { driveFileId: driveGdp.driveFileId, driveAccountId: driveGdp.driveAccountId, folderId: driveGdp.folderId, name: "group-dp.png", mimeType: "image/png", size: pngBytes.length });
+const driveGdpUrl = r.json?.url;
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Drive DP Group", usernames: ["Test User 1"], dpUrl: driveGdpUrl });
+check("(ad) group created with Drive DP: 201", r.status === 201 && r.json?.dpUrl === driveGdpUrl, `got ${r.status} ${r.text.slice(0, 200)}`);
+const driveGroupId = r.json?.id;
+r = await req("PATCH", `/api/chat-v2/conversations/${driveGroupId}`, admin.token, { dpUrl: "" });
+check("(ad) group DP removed via PATCH: 200 + dpUrl null", r.status === 200 && (r.json?.dpUrl === null || r.json?.dpUrl === undefined), `got ${r.status} ${r.text.slice(0, 200)}`);
+ml = await mockLog();
+check("(ad) removing the group DP also deleted the Drive file", ml.some((e) => e.kind === "files-delete" && e.detail === driveGdp.driveFileId), ml.map((e) => e.kind + ":" + e.detail).join(","));
+
+// ---------- (ae) Theme persists server-side (F7) ----------
+r = await req("GET", "/api/chat-v2/settings", u1.token);
+check("(ae) GET /settings default: dark (no choice ever made)", r.status === 200 && r.json?.theme === "dark", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/me", u1.token);
+check("(ae) GET /me default theme: dark", r.status === 200 && r.json?.theme === "dark", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("PATCH", "/api/chat-v2/settings", u1.token, { theme: "light" });
+check("(ae) PATCH /settings light: 200", r.status === 200 && r.json?.theme === "light", `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/settings", u1.token);
+check("(ae) GET /settings after save: light", r.status === 200 && r.json?.theme === "light", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/me", u1.token);
+check("(ae) GET /me carries the saved light theme", r.status === 200 && r.json?.theme === "light", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("PATCH", "/api/chat-v2/settings", u1.token, { theme: "blue" });
+check("(ae) PATCH /settings invalid theme: 400", r.status === 400, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/settings", u2.token);
+check("(ae) per-user isolation: u2 still defaults dark", r.status === 200 && r.json?.theme === "dark", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("PATCH", "/api/chat-v2/settings", u2.token, { theme: "light" });
+check("(ae) u2 saves light independently: 200", r.status === 200 && r.json?.theme === "light", `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/settings", u1.token);
+check("(ae) u1 still light after u2's save", r.status === 200 && r.json?.theme === "light", `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/settings", null);
+check("(ae) GET /settings without token: 401", r.status === 401, `got ${r.status}`);
+r = await req("PATCH", "/api/chat-v2/settings", null, { theme: "light" });
+check("(ae) PATCH /settings without token: 401", r.status === 401, `got ${r.status}`);
+await req("PATCH", "/api/chat-v2/settings", u1.token, { theme: "dark" });
+await req("PATCH", "/api/chat-v2/settings", u2.token, { theme: "dark" });
+
+// ---------- (af) The REAL app.js Drive-upload code, run in a VM (F6) ----------
+// Extract the Drive-upload block from chat-v2/app.js (same markers as the
+// speed test uses for the bundle) and run it against the live test API +
+// mock Google: small path (<=5MB) and chunked path (>5MB), plus the
+// no-Drive failure. This proves the browser code itself — not just the
+// endpoints — does the Drive flow.
+{
+  const appJs = fs.readFileSync(path.join(REPO, "chat-v2/app.js"), "utf8");
+  const bStart = appJs.indexOf("// ---- Chat V2 Drive upload (F6): START ----");
+  const bEnd = appJs.indexOf("// ---- Chat V2 Drive upload (F6): END ----");
+  check("(af) app.js contains the extractable Drive-upload block", bStart >= 0 && bEnd > bStart, `start=${bStart} end=${bEnd}`);
+  if (bStart >= 0 && bEnd > bStart) {
+  const block = appJs.slice(bStart, bEnd);
+  class FakeXHR {
+    constructor() { this.headers = {}; this.upload = {}; this.status = 0; this.responseText = ""; this._respHeaders = {}; this._aborted = false; this._req = null; }
+    open(method, url) { this._method = method; this._url = url; }
+    setRequestHeader(k, v) { this.headers[k] = v; }
+    getResponseHeader(k) { return this._respHeaders[k.toLowerCase()] || ""; }
+    abort() { this._aborted = true; try { this._req && this._req.destroy(); } catch {} if (this.onabort) this.onabort(); }
+    async send(body) {
+      const u = new URL(this._url, BASE);
+      const lib = u.protocol === "https:" ? https : http;
+      let buf, contentType = null;
+      if (!body) buf = null;
+      else if (typeof FormData !== "undefined" && body instanceof FormData) { const rr = new Response(body); buf = Buffer.from(await rr.arrayBuffer()); contentType = rr.headers.get("content-type"); }
+      else buf = Buffer.from(await body.arrayBuffer());
+      const headers = { ...this.headers };
+      if (contentType) headers["Content-Type"] = contentType;
+      if (buf) headers["Content-Length"] = buf.length;
+      const req = lib.request({ method: this._method, hostname: u.hostname, port: u.port, path: u.pathname + u.search, headers }, (res) => {
+        this.status = res.statusCode;
+        for (const [k, v] of Object.entries(res.headers)) this._respHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : (v || "");
+        const chunks = [];
+        res.on("data", c => chunks.push(c));
+        res.on("end", () => { this.responseText = Buffer.concat(chunks).toString("utf8"); if (this.onload) this.onload(); });
+      });
+      this._req = req;
+      req.on("error", (e) => { if (this._aborted) return; if (this.onerror) this.onerror(); });
+      if (buf) {
+        const total = buf.length; let sent = 0;
+        const CH = 65536;
+        const writeSlice = () => {
+          if (this._aborted) return;
+          if (sent >= total) { req.end(); return; }
+          const end = Math.min(sent + CH, total);
+          req.write(buf.subarray(sent, end));
+          sent = end;
+          try { this.upload.onprogress && this.upload.onprogress({ lengthComputable: true, loaded: sent, total }); } catch {}
+          setImmediate(writeSlice);
+        };
+        writeSlice();
+      } else req.end();
+    }
+  }
+  const tokenBox = { t: u1.token };
+  const ctx = {
+    console, setTimeout, clearTimeout, FormData,
+    fetch: (url, opts) => fetch(typeof url === "string" && url.startsWith("/") ? BASE + url : url, opts),
+    XMLHttpRequest: FakeXHR,
+    getToken: () => tokenBox.t,
+    showGate: () => {},
+    apiRaw: async (p, opts = {}) => {
+      const url = p.startsWith("/") ? BASE + p : p;
+      const res = await fetch(url, { method: opts.method || "GET", headers: { Authorization: `Bearer ${tokenBox.t}`, ...(opts.headers || {}) }, body: opts.body });
+      const text = await res.text();
+      let j = null; try { j = text ? JSON.parse(text) : null; } catch { j = text; }
+      return { status: res.status, data: j };
+    },
+    CHATV2_MAX_UPLOAD: 15 * 1024 * 1024,
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + "\nthis.__cv2 = { apiUpload, getLastError: function () { return apiUploadLastError; } };", ctx);
+  const { apiUpload: vmUpload, getLastError } = ctx.__cv2;
+  await mockSetMode("normal");
+  const smallFile = new File([new Uint8Array(102400)], "vm-small.png", { type: "image/png" });
+  const up1 = await vmUpload(smallFile);
+  check("(af) VM apiUpload 0.1MB (small path): signed by-output URL", !!up1 && typeof up1.url === "string" && up1.url.startsWith("/api/drive/by-output?chatv2="), `got ${JSON.stringify(up1)} lastErr=${getLastError()}`);
+  if (up1) {
+    r = await reqRaw(up1.url, null);
+    check("(af) VM small upload streams from Drive (200 + mock bytes)", r.status === 200 && r.text.startsWith("mock-drive-bytes:file-"), `got ${r.status} ${r.text.slice(0, 60)}`);
+  }
+  const bigFile = new File([new Uint8Array(6 * 1024 * 1024)], "vm-big.png", { type: "image/png" });
+  const up2 = await vmUpload(bigFile);
+  check("(af) VM apiUpload 6MB (chunked resumable path): signed by-output URL", !!up2 && typeof up2.url === "string" && up2.url.startsWith("/api/drive/by-output?chatv2="), `got ${JSON.stringify(up2)} lastErr=${getLastError()}`);
+  if (up2) {
+    r = await reqRaw(up2.url, null);
+    check("(af) VM chunked upload streams from Drive (200 + mock bytes)", r.status === 200 && r.text.startsWith("mock-drive-bytes:file-"), `got ${r.status} ${r.text.slice(0, 60)}`);
+  }
+  tokenBox.t = u2.token; // Drive-less user
+  const up3 = await vmUpload(smallFile);
+  check("(af) VM apiUpload WITHOUT Drive: null + Hinglish Drive-Connect error", up3 === null && /Drive Connect/.test(getLastError() || ""), `got ${JSON.stringify(up3)} lastErr=${getLastError()}`);
+  tokenBox.t = u1.token;
+  } // end: Drive-upload block present
+}
 
 // ---------- (l) FCM unconfigured: server logged it once, never threw ----------
 await new Promise((r) => setTimeout(r, 300));

@@ -55,10 +55,19 @@ const server = http.createServer((req, res) => {
         const f = files.get(id);
         logReq("files-get", id);
         if (!f) return send(res, 404, { error: { message: "not found" } });
+        if (u.searchParams.get("alt") === "media") {
+          // Download: deterministic bytes for this file id (the panel's
+          // by-output stream test asserts the bytes round-trip).
+          logReq("files-download", id);
+          const body = Buffer.from("mock-drive-bytes:" + id);
+          res.writeHead(200, { "Content-Type": f.mimeType || "application/octet-stream", "Content-Length": body.length });
+          return res.end(body);
+        }
         return send(res, 200, { id, name: f.name, size: String(f.size), mimeType: f.mimeType, parents: ["folder-x"] });
       }
       if (u.pathname.startsWith("/drive/v3/files/") && req.method === "DELETE") {
         const id = decodeURIComponent(u.pathname.split("/").pop());
+        logReq("files-delete", id);
         files.delete(id);
         return send(res, 204, "");
       }
@@ -73,7 +82,12 @@ const server = http.createServer((req, res) => {
       if (u.pathname === "/upload/drive/v3/files" && u.searchParams.get("uploadType") === "multipart" && req.method === "POST") {
         const id = "file-" + Math.random().toString(36).slice(2, 8);
         const name = (body.toString("latin1").match(/"name"\s*:\s*"([^"]+)"/) || [])[1] || "file";
-        files.set(id, { name, size: body.length, mimeType: "application/octet-stream" });
+        // The file part's Content-Type is the last one in the multipart body
+        // (the first is the JSON metadata part) — store the real mime, not
+        // a hardcoded octet-stream, so by-output serves the right type.
+        const ctMatches = [...body.toString("latin1").matchAll(/Content-Type:\s*([^\r\n;]+)/g)].map(m => m[1].trim());
+        const fileMime = ctMatches[ctMatches.length - 1] || "application/octet-stream";
+        files.set(id, { name, size: body.length, mimeType: fileMime });
         logReq("multipart-upload", `${name} bytes=${body.length}`);
         return send(res, 200, { id, name, size: String(body.length), webViewLink: "https://drive.google.com/file/d/" + id + "/view", webContentLink: "" });
       }

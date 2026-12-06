@@ -38,7 +38,7 @@ function showNotif(item) {
   var opts = {
     body: item.body || "New message",
     tag: item.tag || ("a4cv2-" + String(item.id || Date.now())),
-    icon: "./icon.png",
+    icon: item.icon || "./icon.png", // sender's DP when the page passed one, else the app icon
     badge: "./icon.png",
     data: { url: item.url || "./index.html", conversationId: item.conversationId || null, id: item.id },
     actions: [
@@ -61,7 +61,7 @@ self.addEventListener("activate", function (e) {
 self.addEventListener("message", function (e) {
   var d = e.data || {};
   if (d.type === "notify") {
-    PENDING.push({ id: d.tag, title: d.title, body: d.body, tag: d.tag, conversationId: d.conversationId, url: d.url, at: Date.now() });
+    PENDING.push({ id: d.tag, title: d.title, body: d.body, tag: d.tag, conversationId: d.conversationId, url: d.url, icon: d.icon || null, at: Date.now() });
     e.waitUntil(showNotif(d));
   } else if (d.type === "get-pending") {
     var items = PENDING.slice();
@@ -80,6 +80,7 @@ self.addEventListener("push", function (e) {
     tag: "a4cv2-" + String(data.id || Date.now()),
     conversationId: data.conversationId || data.refId || null,
     url: "./index.html",
+    icon: data.actorAvatar || data.icon || null,
     id: data.id
   };
   PENDING.push(item);
@@ -101,6 +102,7 @@ self.addEventListener("periodicsync", function (e) {
             tag: "a4cv2-" + String(p.id || p.refId),
             conversationId: p.refId || null,
             url: "./index.html",
+            icon: p.actorAvatar || null,
             id: p.id
           };
           PENDING.push(item);
