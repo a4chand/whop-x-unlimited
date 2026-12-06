@@ -28,16 +28,24 @@
     <script src="/notifications-bell.js" defer></script>
     <link rel="stylesheet" crossorigin href="/assets/index-73fe32dc.css">
     <style>
-      /* A4CHAND V2 mobile-fit hotfix (2026-12-06): panel shell root uses
-         w-screen (100vw, overshoots by the scrollbar gutter) and the closed
-         mobile drawer sits off-canvas at x=-300, which made every page
-         sideways-scrollable with cards cut off on phones. Clip horizontal
-         overflow at the shell instead of letting it scroll. No colours,
-         layout or spacing changed. */
+      /* A4CHAND V2 mobile-fit hotfix v2 (2026-12-06): v1 only clipped
+         html/body, but the real sideways scroller is the app shell's
+         <main class="flex-1 overflow-y-auto"> — overflow-y:auto forces
+         overflow-x to auto, so any child wider than the screen made the
+         whole page swipe sideways while the header stayed put. v2 clips
+         main itself, and on phones lets grid/flex children shrink below
+         their content width (the classic grid-blowout fix) so cards fit
+         instead of being cut off. No colours, layout or spacing changed. */
       html, body { overflow-x: clip !important; }
       #root { overflow-x: clip; }
       .w-screen { width: 100% !important; }
       img, video, canvas { max-width: 100%; }
+      main { overflow-x: hidden !important; }
+      @media (max-width: 767px) {
+        main .grid > * { min-width: 0 !important; }
+        main .flex > * { min-width: 0 !important; }
+        main input, main select, main textarea { max-width: 100% !important; }
+      }
     </style>
   </head>
   <body>
