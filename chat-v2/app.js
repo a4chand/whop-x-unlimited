@@ -4642,6 +4642,12 @@
     apiRaw("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/members", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ usernames: usernames }) }).then(function (r) {
       if (btn) { btn.disabled = false; btn.textContent = "Add to group"; }
       if (r && r.status >= 200 && r.status < 300) {
+        // The POST response already carries the shaped conversation WITH
+        // the new members — apply it at once, so the member list visibly
+        // updates even if the follow-up list refresh fails (before this,
+        // a failed refresh left the old list on screen and it looked like
+        // nobody had joined, although the server had added them).
+        if (r.data && r.data.id) { state.openConv = r.data; renderProfileMembers(r.data); }
         // Refresh the list, re-sync the open conversation, re-render the
         // profile members list, then close the sheet.
         api("/api/chat-v2/conversations").then(function (j) {
@@ -4654,7 +4660,7 @@
             if (fresh) { state.openConv = fresh; renderProfileMembers(fresh); }
           }
           hideSheets();
-        });
+        }).catch(function () { hideSheets(); });
         return;
       }
       var msg = (r && r.data && (r.data.error || r.data.message)) || "Could not add members — try again.";

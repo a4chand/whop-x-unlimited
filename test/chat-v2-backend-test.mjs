@@ -716,6 +716,19 @@ check("(ac) unknown username: 400 listing it", r.status === 400 && /Unknown user
 check("(ac) unknown username: NOTHING added (atomic)", !(await groupMembers(admin.token)).some((m) => m.id === u4.user.id));
 r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 4"] });
 check("(ac) creator adds user4 200", r.status === 200 && r.json?.members?.some((m) => m.id === u4.user.id), `got ${r.status} ${r.text.slice(0, 160)}`);
+// (2026-12-05) shape carries createdBy + legacy creator repair: a group
+// whose creator row still says role "member" used to lock the creator out
+// of Add Members on the frontend gate (shape had no createdBy), even
+// though the backend allowed them. The creator must be promotable.
+const shapeList = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(ac) shaped group carries createdBy = creator id", shapeList.json?.find((c) => c.id === groupId)?.createdBy === admin.user.id, `got ${JSON.stringify(shapeList.json?.find((c) => c.id === groupId)?.createdBy)}`);
+r = await req("POST", "/api/auth/register", null, { email: "user5@test.local", password: "testpass123", name: "Test User 5" });
+check("(ac) register user5 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const u5 = await login("user5@test.local");
+psql(DB, `UPDATE "chat_v2_conversation_members" SET "role"='member' WHERE "conversation_id"=${groupId} AND "user_id"=${admin.user.id}`);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/members`, admin.token, { usernames: ["Test User 5"] });
+check("(ac) legacy creator (role member) can still add: 200", r.status === 200 && r.json?.members?.some((m) => m.id === u5.user.id), `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(ac) legacy creator row auto-promoted back to admin", (await groupMembers(admin.token)).some((m) => m.id === admin.user.id && m.role === "admin"));
 r = await req("POST", `/api/chat-v2/conversations/${dmId}/members`, admin.token, { usernames: ["Test User 3"] });
 check("(ac) add members to a DM: 400", r.status === 400, `got ${r.status}`);
 r = await req("POST", "/api/chat-v2/conversations/999999/members", admin.token, { usernames: ["Test User 3"] });

@@ -75443,6 +75443,11 @@ async function chatV2ShapeConversation(conv, me) {
     title: conv.title || null,
     bio: conv.bio || null,
     dpUrl: conv.dpUrl || null,
+    // createdBy rides the shape (2026-12-05): the frontend's canAddMembers
+    // gate reads it, and the creator check must not depend on the member
+    // row's role alone (legacy groups may carry role "member" for the
+    // creator — see the auto-promote in POST /members).
+    createdBy: conv.createdBy != null ? conv.createdBy : null,
     peer,
     members: members.map((m) => ({ ...(chatV2PublicUser(userById.get(m.userId)) || { id: m.userId, username: "", name: "" }), role: m.role })),
     lastMessage: last ? { id: last.id, body: last.body || "", mediaType: last.mediaType, senderId: last.senderId, senderName: userById.get(last.senderId)?.name || "", createdAt: last.createdAt } : null,
@@ -76529,6 +76534,15 @@ var chatV2_default = (() => {
       if (!mine) {
         res.status(403).json({ error: "Not a member of this conversation" });
         return;
+      }
+      // Legacy repair (2026-12-05): a group whose creator row still carries
+      // role "member" (created before the creator was marked admin) wrongly
+      // locked the creator out of Add Members on the frontend gate, and the
+      // admin badge never showed for them. The creator IS allowed to add
+      // members — promote the row once instead of 403ing them.
+      if (conv.createdBy === me.id && mine.role !== "admin") {
+        await db.update(chatV2ConversationMembersTable).set({ role: "admin" }).where(and(eq(chatV2ConversationMembersTable.conversationId, conv.id), eq(chatV2ConversationMembersTable.userId, me.id)));
+        mine.role = "admin";
       }
       if (conv.createdBy !== me.id && mine.role !== "admin") {
         res.status(403).json({ error: "Only the group creator or an admin can add members" });

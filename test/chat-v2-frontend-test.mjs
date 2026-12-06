@@ -480,6 +480,10 @@ check("f3: Add button POSTs {usernames} to /members; the submit path never opens
   (() => { const body = js.slice(js.indexOf("function submitAddMembers"), js.indexOf("function setProfileTab")); return body.includes("/members") && body.includes("usernames: usernames") && !body.includes("openGroupSheet"); })());
 check("f3: success refreshes conversations + re-renders profile members, then closes the sheet",
   js.includes("renderProfileMembers(fresh)") && js.includes("state.openConv = fresh"));
+check("f3: POST response applied at once (members visible even if the follow-up refresh fails) + sheet always closes",
+  (() => { const body = js.slice(js.indexOf("function submitAddMembers"), js.indexOf("function setProfileTab")); return body.includes("if (r.data && r.data.id) { state.openConv = r.data; renderProfileMembers(r.data); }") && body.includes("}).catch(function () { hideSheets(); })"); })());
+check("f3: shaped conversation carries createdBy (frontend gate matches the backend creator check)",
+  (() => { const srv = read("api-server/index.mjs"); const body = srv.slice(srv.indexOf("async function chatV2ShapeConversation"), srv.indexOf("var CHAT_V2_MEDIA_TYPES")); return body.includes("createdBy: conv.createdBy"); })());
 check("f3: server error message shown in the sheet note (apiRaw, not silent null)",
   js.includes("r.data.error || r.data.message"));
 check("f3: non-creator/non-admin sees disabled Add button + creator/admin note",
