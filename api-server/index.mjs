@@ -71944,6 +71944,48 @@ router4.get("/:id", requireAuth, async (req, res) => {
   }
   res.json(campaign);
 });
+// Bulk delete history campaigns (Orders History page: select-all / tick-select / long-press).
+// Same ownership rule as the single delete above: admin may delete any campaign,
+// a normal user only their own. Deletes the campaign, its slots AND its history
+// rows so no orphans remain. If any requested campaign belongs to someone else,
+// nothing is deleted (403). Accepts {campaignIds:[...]} or {ids:[...]}.
+async function bulkDeleteCampaigns(req, res) {
+  const platform = getAppPlatform(req);
+  const user = req.user;
+  const rawIds = Array.isArray(req.body?.campaignIds) ? req.body.campaignIds : Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const campaignIds = [...new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isSafeInteger(v) && v > 0))].slice(0, 500);
+  if (campaignIds.length === 0) {
+    res.status(400).json({ error: "campaignIds required" });
+    return;
+  }
+  const campaigns = await db.select().from(campaignsTable).where(and(
+    eq(campaignsTable.platform, platform),
+    inArray(campaignsTable.id, campaignIds)
+  ));
+  if (campaigns.length === 0) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
+  if (user.role !== "admin" && campaigns.some((c) => c.userId !== user.id)) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
+  const allowedIds = campaigns.map((c) => c.id);
+  await db.delete(historyTable).where(and(
+    eq(historyTable.platform, platform),
+    inArray(historyTable.campaignId, allowedIds)
+  ));
+  await db.delete(orderSlotsTable).where(and(
+    eq(orderSlotsTable.platform, platform),
+    inArray(orderSlotsTable.campaignId, allowedIds)
+  ));
+  await db.delete(campaignsTable).where(and(
+    eq(campaignsTable.platform, platform),
+    inArray(campaignsTable.id, allowedIds)
+  ));
+  res.json({ success: true, deleted: allowedIds.length });
+}
+router4.post("/bulk-delete", requireAuth, bulkDeleteCampaigns);
 router4.delete("/:id", requireAuth, async (req, res) => {
   const platform = getAppPlatform(req);
   const user = req.user;
@@ -77336,6 +77378,9 @@ router9.use("/drive", drive_default);
 router9.use("/notifications", notifications_default);
 router9.use("/chat-v2", chatV2_default);
 router9.use("/channels", channels_default);
+// History bulk delete alias: the Orders History page calls /api/history/bulk-delete;
+// same handler as POST /api/orders/bulk-delete above.
+router9.post("/history/bulk-delete", requireAuth, bulkDeleteCampaigns);
 var routes_default = router9;
 
 // src/app.ts
