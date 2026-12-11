@@ -73734,6 +73734,9 @@ function startAutoEditorWatcher() {
 // page -> "Connect Google Drive" -> sign in as aymen4chand@gmail.com -> Allow.
 // ---------------------------------------------------------------------------
 import * as driveLib from "./drive-lib.mjs";
+// Day-trader endpoints (paper only, long only) — same-origin /api/trading/*,
+// mounted on router9 below. trading.mjs is plain ESM, zero npm deps.
+import { mountTradingRoutes } from "./trading.mjs";
 const DRIVE_ROOT_FOLDER = "A4CHAND Auto Editor";
 const driveOAuthStates = new Map();
 const driveRefreshInflight = new Map();
@@ -77381,6 +77384,8 @@ router9.use("/channels", channels_default);
 // History bulk delete alias: the Orders History page calls /api/history/bulk-delete;
 // same handler as POST /api/orders/bulk-delete above.
 router9.post("/history/bulk-delete", requireAuth, bulkDeleteCampaigns);
+// Day-trader endpoints (paper only, long only): /api/trading/*, behind requireAuth.
+mountTradingRoutes(router9, requireAuth);
 var routes_default = router9;
 
 // src/app.ts
