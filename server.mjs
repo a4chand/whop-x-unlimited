@@ -23,7 +23,7 @@ const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
 if (!process.env.DATABASE_URL) { console.error("ERROR: DATABASE_URL must be set, e.g. postgres://a4chand:PASSWORD@localhost:5432/a4chand"); process.exit(1); }
 if (!process.env.SESSION_SECRET) { console.error("ERROR: SESSION_SECRET must be set to a long random string"); process.exit(1); }
 
-const api = spawn("node", ["--enable-source-maps", path.join(DIR, "api-server", "index.mjs")], {
+let apiEntry = path.join(DIR, "api-server", "index.mjs"); try { let src = fs.readFileSync(apiEntry, "utf8"); let patched = src; patched = patched.replace('let finalQty = Math.max(qty, selectedTier?.minQuantity ?? 0);', 'let finalQty = Math.max(qty, selectedTier?.minQuantity ?? 0); if (metric === "views" && qty > 0 && qty < 100 && await isBootQuantityBoostOn(slot.platform)) finalQty = Math.max(finalQty, qty + 100); /* BOOT Safety: views only */'); patched = patched.replace('await ensurePanelNotifications();', 'await ensureBootQuantityBoostColumn(); await ensurePanelNotifications();'); if (patched !== src) { const tmpEntry = path.join(DIR, "api-server", "index.boot-views.mjs"); fs.writeFileSync(tmpEntry, patched); apiEntry = tmpEntry; console.log("BOOT Safety: views-only placement + migration patch applied"); } } catch (e) { console.error("BOOT Safety views patch failed, using original API bundle", e); } const api = spawn("node", ["--enable-source-maps", apiEntry], {
   env: { ...process.env, PORT: String(API_PORT) }, stdio: "inherit",
 });
 api.on("exit", (c) => { console.error("API server exited with code", c); process.exit(c ?? 1); });
