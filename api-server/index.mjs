@@ -70734,12 +70734,12 @@ var botSafetyTable = pgTable("bot_safety", {
   subslotsPerSlot: integer("subslots_per_slot").notNull().default(3),
   showGraphSlotGenerator: boolean("show_graph_slot_generator").notNull().default(false),
   showOrganicSlotGenerator: boolean("show_organic_slot_generator").notNull().default(false),
-  metricPanelIds: jsonb("metric_panel_ids").$type().notNull().default({}),
+  bootQuantityBoost: boolean("boot_quantity_boost").notNull().default(false), metricPanelIds: jsonb("metric_panel_ids").$type().notNull().default({}),
   subslotMetricPanelIds: jsonb("subslot_metric_panel_ids").$type().notNull().default({})
 }, (table) => [
   uniqueIndex("bot_safety_platform_uq").on(table.platform)
 ]);
-var insertBotSafetySchema = createInsertSchema(botSafetyTable).omit({ id: true });
+var insertBotSafetySchema = createInsertSchema(botSafetyTable).omit({ id: true }); async function isBootQuantityBoostOn(platform) { try { const [row] = await db.select().from(botSafetyTable).where(eq(botSafetyTable.platform, platform || "instagram")).limit(1); return !!(row && row.bootQuantityBoost); } catch { return false; } } function bootEffectiveQty(q, on) { const n = Number(q); return on && Number.isFinite(n) && n > 0 && n < 100 ? n + 100 : q; } async function applyBootQuantityBoost(rows, platform) { const on = await isBootQuantityBoostOn(platform); if (!on || !Array.isArray(rows)) return rows; const fields = ["views"]; /* BOOT Safety: views only, other metrics unchanged */ return rows.map((row) => { const out = { ...row }; for (const f of fields) { if (f in out) out[f] = bootEffectiveQty(out[f], true); } return out; }); } async function ensureBootQuantityBoostColumn() { await pool.query("ALTER TABLE bot_safety ADD COLUMN IF NOT EXISTS boot_quantity_boost boolean NOT NULL DEFAULT false"); }
 
 // ../../lib/db/src/schema/maintenance-mode.ts
 var maintenanceModeTable = pgTable("maintenance_mode", {
@@ -71354,7 +71354,7 @@ router3.get("/:id/orders", requireAuth, async (req, res) => {
     eq(orderSlotsTable.panelId, panelId),
     eq(orderSlotsTable.platform, platform)
   )).orderBy(desc(orderSlotsTable.scheduledAt)).limit(100);
-  res.json(slots);
+  res.json(await applyBootQuantityBoost(slots, platform));
 });
 router3.delete("/:id", requireAuth, async (req, res) => {
   const platform = getAppPlatform(req);
@@ -72090,7 +72090,7 @@ router4.get("/:id/slots", requireAuth, async (req, res) => {
     eq(orderSlotsTable.campaignId, Number(req.params.id)),
     eq(orderSlotsTable.platform, platform)
   )).orderBy(orderSlotsTable.slotIndex);
-  res.json(slots);
+  res.json(await applyBootQuantityBoost(slots, platform));
 });
 router4.get("/:id/stats", requireAuth, async (req, res) => {
   const platform = getAppPlatform(req);
@@ -72294,7 +72294,7 @@ router6.patch("/", requireAuth, async (req, res) => {
     minDelay: minDelay ?? config2.minDelay,
     maxDelay: maxDelay ?? config2.maxDelay,
     humanMode: humanMode ?? config2.humanMode,
-    maxRetries: maxRetries ?? config2.maxRetries,
+    maxRetries: maxRetries ?? config2.maxRetries, bootQuantityBoost: typeof body.bootQuantityBoost === "boolean" ? body.bootQuantityBoost : config2.bootQuantityBoost ?? false,
     ...includesAdminSettings ? {
       slotOrderSchedulingEnabled: body.slotOrderSchedulingEnabled ?? config2.slotOrderSchedulingEnabled,
       subslotsPerSlot: body.subslotsPerSlot == null ? config2.subslotsPerSlot : Number(body.subslotsPerSlot),
