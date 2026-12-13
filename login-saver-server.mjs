@@ -836,6 +836,15 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     // "enqueueModel is not a function" / error #412 on contentrewards.com).
     // The runtime shim rewrites those URLs when actually used
     // (fetch/XHR/script-src/img-src/anchor/form), keeping bytes faithful.
+    // Instagram authorize/login: keep the attempt as light as possible
+    // (one explicit click = minimal upstream hits). Preload/prefetch/
+    // preconnect hints only fan out extra requests to the rate-limited
+    // host and are not needed for the Approve button; the real scripts
+    // still load normally and static assets are cached server-side.
+    if (isIgHost(current.hostname) &&
+        /^\/(oauth\/authorize|accounts\/login|accounts\/onetap)/.test(current.pathname)) {
+      out = out.replace(/<link\b[^>]*\brel\s*=\s*["']?(?:preload|prefetch|preconnect|dns-prefetch|modulepreload)["']?[^>]*>/gi, "");
+    }
     // Drop any CSP meta that would block framing/inline behaviour.
     out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
     // Shim injection is done once by the streaming layer (first segment).
@@ -1305,40 +1314,35 @@ try{if(C.returnBanner){var showBanner=function(){try{
     return Math.ceil((igGate.cooldownUntil - now) / 1000);
   }
   function explicitProbeMs() {
-    return Math.max(1000, Number(process.env.LOGIN_SAVER_IG_EXPLICIT_PROBE_MS || 45000));
+    return Math.max(1000, Number(process.env.LOGIN_SAVER_IG_EXPLICIT_PROBE_MS || 8000));
   }
   function igCooldownRemaining() {
     return Math.max(0, Math.ceil((igGate.cooldownUntil - Date.now()) / 1000));
   }
   const inFlightAssets = new Map(); // url -> Promise, dedupe identical GETs
 
+  // Short no-timer message (user demand 2026-12-13: "time aana hi nahi
+  // chahiye, time ko bilkul khatam kar do, bas link open ho jana
+  // chahiye"). No countdown, no auto-retry, no visible timing — just a
+  // brief Hinglish note, one "Dobara try karo" button (explicit click
+  // goes straight to the authorize document) and, for Instagram, the
+  // honest Chrome/APK fallback. Anti-hammering stays server-side and
+  // silent (see explicit probe spacing in proxyRequest).
   function rateLimitPage(status, secs, opts = {}) {
     return `<!doctype html><html lang="ur"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Thodi der ruko</title></head>
+<title>Instagram abhi nahi khula</title></head>
 <body style="font-family:system-ui,sans-serif;background:#050505;color:#f5f5f5;margin:0;padding:32px 20px;text-align:center">
 <div style="max-width:420px;margin:8vh auto">
-<h2 style="font-size:24px;margin:0 0 12px">Thodi der ruko bhai ⏳</h2>
-<p style="color:#ccc;line-height:1.6">Website ne abhi zyada requests ki wajah se thodi der ke liye rok lagayi hai (error ${status}).<br>
-Ghabrana nahi — tumhara login aur connect wala kaam save hai, kuch kharab nahi hua.</p>
-${opts.cooldown ? `<p style="color:#ccc;line-height:1.6">Rok khatam hone tak panel Instagram ko bilkul request nahi bhejega, taaki rok aur lambi na ho. Time pura hote hi ye page khud ek dafa try karega.</p>` : ""}
-${opts.ig ? `<p style="color:#999;line-height:1.6;font-size:14px">Agar ye baar baar aaye to ek dafa <b>Chrome</b> mein contentrewards.com khol kar wahi account login karo aur Settings &gt; Connects se Instagram connect kar lo. Connection account par save hota hai, is liye panel mein bhi connected dikhega. Panel wala connect bhi rok khatam hote hi khud try karega.</p>` : ""}
-<p id="cd" style="font-size:18px;font-weight:700;color:#00ff88"></p>
-<button id="retry" style="background:#00ff88;color:#000;font-weight:800;font-size:17px;border:0;border-radius:12px;padding:14px 28px;cursor:pointer">Dobara try karo</button>
-<p style="color:#888;font-size:13px;margin-top:16px">Baar baar click mat karo, is se rok aur lambi ho jati hai.</p>
+<h2 style="font-size:24px;margin:0 0 12px">Instagram abhi nahi khula</h2>
+<p style="color:#ccc;line-height:1.6">${opts.ig
+      ? "Instagram ne panel ke server ko abhi rok diya hai, is liye authorize wala page nahi khula. Tumhara login aur connect wala kaam save hai, kuch kharab nahi hua."
+      : `Website ne abhi rok lagayi hai (error ${status}). Tumhara login save hai, kuch kharab nahi hua.`}</p>
+<button id="retry" style="background:#00ff88;color:#000;font-weight:800;font-size:17px;border:0;border-radius:12px;padding:14px 28px;cursor:pointer;margin-top:8px">Dobara try karo</button>
+${opts.ig ? `<p style="color:#999;line-height:1.6;font-size:14px;margin-top:20px">Agar phir bhi na khule to sab se tez tareeqa ye hai: <b>Chrome</b> mein contentrewards.com khol kar wahi account login karo aur Settings &gt; Connects se Instagram connect kar lo — connection account par save hota hai, panel mein bhi connected dikhega. Ya mobile app (APK) mein saved Instagram entry kholo, wo phone ke apne internet se khulti hai.</p>` : ""}
 </div>
 <script>
-var secs=${secs}, key="__ls_rl_"+location.pathname;
-var tries=0; try{tries=parseInt(sessionStorage.getItem(key)||"0",10)||0;}catch(e){}
-var cd=document.getElementById("cd"), btn=document.getElementById("retry");
-function go(){try{sessionStorage.setItem(key,String(tries+1));}catch(e){} var u=new URL(location.href);u.searchParams.set("__ls_explicit","1");location.href=u.toString();}
-btn.onclick=go;
-if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
- cd.textContent=left+" second mein khud dobara try hoga…";
- var iv=setInterval(function(){left--;
-   if(left<=0){clearInterval(iv);go();}
-   else cd.textContent=left+" second mein khud dobara try hoga…";},1000);
-}else{cd.textContent="Ab button dabao, ek hi dafa.";}
+document.getElementById("retry").onclick=function(){var u=new URL(location.href);u.searchParams.set("__ls_explicit","1");location.href=u.toString();};
 </script></body></html>`;
   }
 
@@ -1360,20 +1364,22 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
     if (ig && !cacheHit && !isIgCdn(target.hostname)) {
       const remaining = igCooldownRemaining();
       // Explicit user attempt (just picked a saved account, or pressed
-      // "Dobara try karo"): allow ONE authorize document probe if the
-      // last 429 / last probe was a while ago, instead of making him
-      // stare at a long countdown. Still zero hammering: at most one
-      // probe per 45s, and a fresh 429 re-arms the cooldown.
+      // "Dobara try karo") goes STRAIGHT to the authorize document —
+      // no timing/countdown page in between (user demand). The only
+      // guard is silent server-side anti-hammering: explicit document
+      // probes are spaced a few seconds apart so rapid clicking cannot
+      // keep Instagram's limit alive; that spacing is never shown as a
+      // timer.
       const nowMs = Date.now();
       const explicitProbe = opts.explicit && isDocument && remaining > 0 &&
-        nowMs - igGate.last429At >= explicitProbeMs() && nowMs - igGate.lastProbeAt >= explicitProbeMs();
+        nowMs - igGate.lastProbeAt >= explicitProbeMs();
       if (explicitProbe) igGate.lastProbeAt = nowMs;
       if (remaining > 0 && !explicitProbe) {
         // Cooldown: do NOT hit Instagram. Clicking/reloading here can
         // never extend Instagram's limit.
         req.resume();
         if (isDocument) {
-          const page = rateLimitPage(429, (opts.explicit && isDocument ? Math.min(remaining, Math.max(5, Math.ceil((explicitProbeMs() - (Date.now() - igGate.last429At)) / 1000))) : remaining) + 2, { cooldown: true, ig: true });
+          const page = rateLimitPage(429, 0, { ig: true });
           res.writeHead(200, {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
@@ -1394,11 +1400,11 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
       if (isDocument && igGate.probe) {
         // One probe at a time after a cooldown; others wait locally.
         req.resume();
-        const page = rateLimitPage(429, 8, { cooldown: true, ig: true });
+        const page = rateLimitPage(429, 0, { ig: true });
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
-          "retry-after": "8",
+          "retry-after": "5",
           "content-length": Buffer.byteLength(page),
         });
         res.end(page);
@@ -1437,8 +1443,11 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
         if (isDocument && igGate.consec429 > 0 &&
             (igCooldownRemaining() === 0 || opts.explicit)) {
           igGate.probe = true; myProbe = true;
-          if (opts.explicit) igGate.lastProbeAt = Date.now();
         }
+        // Record every explicit document attempt so the silent spacing
+        // above also covers the first attempt that discovers the 429
+        // (otherwise an immediate reload would probe again at once).
+        if (opts.explicit && isDocument) igGate.lastProbeAt = Date.now();
         release = await igAcquire(priority, spacing);
       }
       await proxyRequestInner(req, res, entry, target, sig, returnBanner);
@@ -1556,11 +1565,8 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
           }
           if (isDocument && [429, 502, 503, 504].includes(pres.statusCode)) {
             pres.resume(); // drain + discard upstream error body
-            const secs = pres.statusCode === 429 && igTarget
-              ? igCooldownRemaining() + 2
-              : retryAfterSeconds(pres.headers);
-            const page = rateLimitPage(pres.statusCode, secs,
-              { cooldown: pres.statusCode === 429 && igTarget, ig: igTarget });
+            const secs = retryAfterSeconds(pres.headers);
+            const page = rateLimitPage(pres.statusCode, 0, { ig: igTarget });
             res.writeHead(200, {
               "content-type": "text/html; charset=utf-8",
               "cache-control": "no-store",
@@ -1784,6 +1790,7 @@ button:hover{background:#222}a{color:#7dd3fc}</style></head><body>
 aur Approve wahi aa jayega. Login dobara nahi karna parega.</p>
 ${buttons}
 <p><a href="${escHtml(skip)}">Saved account ke baghair continue karo (yahan login karna parega)</a></p>
+<script>document.querySelectorAll("form").forEach(function(f){f.addEventListener("submit",function(){var b=f.querySelector("button");if(b){b.disabled=true;b.textContent="Authorize khul raha hai\u2026";}});});</script>
 </body></html>`;
   }
 
