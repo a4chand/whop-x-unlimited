@@ -1087,6 +1087,7 @@ try{if(C.returnBanner){var showBanner=function(){try{
     delete headers.authorization; // panel credential never leaves
     delete headers.cookie; // replaced with this entry's jar only
     headers["accept-encoding"] = "gzip, deflate, br"; // decoded below for rewriting
+    if (!headers["accept-language"]) headers["accept-language"] = "en-US,en;q=0.9";
     headers.host = target.host;
     const jar = jarCookieHeader(entry.cookies, target);
     if (jar) headers.cookie = jar;
@@ -1112,10 +1113,65 @@ try{if(C.returnBanner){var showBanner=function(){try{
     return headers;
   }
 
+
+  // Instagram (and friends) rate-limit the panel server's shared egress IP
+  // with HTTP 429, often with an empty body — forwarding that as-is makes
+  // Chrome show its raw "This page isn't working / HTTP ERROR 429" page
+  // inside the panel and the connect/Approve flow dies. Never forward a
+  // document 429/502/503/504: render a friendly in-panel Hinglish retry
+  // page instead. Reloading it re-hits the same signed proxy URL, so the
+  // entry session + connect-flow state are preserved and Approve can
+  // still complete. Auto-retry respects Retry-After, max 2 times, then
+  // only the manual button (hammering makes the limit longer).
+  function retryAfterSeconds(headers) {
+    const raw = String(headers["retry-after"] || "").trim();
+    let secs = parseInt(raw, 10);
+    if (!Number.isFinite(secs) && raw) {
+      const t = Date.parse(raw);
+      if (Number.isFinite(t)) secs = Math.round((t - Date.now()) / 1000);
+    }
+    if (!Number.isFinite(secs) || secs <= 0) secs = 30;
+    return Math.min(300, Math.max(10, secs));
+  }
+  function rateLimitPage(status, secs) {
+    return `<!doctype html><html lang="ur"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thodi der ruko</title></head>
+<body style="font-family:system-ui,sans-serif;background:#050505;color:#f5f5f5;margin:0;padding:32px 20px;text-align:center">
+<div style="max-width:420px;margin:8vh auto">
+<h2 style="font-size:24px;margin:0 0 12px">Thodi der ruko bhai ⏳</h2>
+<p style="color:#ccc;line-height:1.6">Website ne abhi zyada requests ki wajah se thodi der ke liye rok lagayi hai (error ${status}).<br>
+Ghabrana nahi — tumhara login aur connect wala kaam save hai, kuch kharab nahi hua.</p>
+<p id="cd" style="font-size:18px;font-weight:700;color:#00ff88"></p>
+<button id="retry" style="background:#00ff88;color:#000;font-weight:800;font-size:17px;border:0;border-radius:12px;padding:14px 28px;cursor:pointer">Dobara try karo</button>
+<p style="color:#888;font-size:13px;margin-top:16px">Baar baar click mat karo, is se rok aur lambi ho jati hai.</p>
+</div>
+<script>
+var secs=${secs}, key="__ls_rl_"+location.pathname;
+var tries=0; try{tries=parseInt(sessionStorage.getItem(key)||"0",10)||0;}catch(e){}
+var cd=document.getElementById("cd"), btn=document.getElementById("retry");
+function go(){try{sessionStorage.setItem(key,String(tries+1));}catch(e){} location.reload();}
+btn.onclick=go;
+if(tries<2){var left=secs;
+ cd.textContent=left+" second mein khud dobara try hoga…";
+ var iv=setInterval(function(){left--;
+   if(left<=0){clearInterval(iv);go();}
+   else cd.textContent=left+" second mein khud dobara try hoga…";},1000);
+}else{cd.textContent="Ab button dabao, ek hi dafa.";}
+</script></body></html>`;
+  }
+
   function proxyRequest(req, res, entry, target, sig, returnBanner) {
     // Static asset cache hit: public JS/CSS/fonts/images only (see store
     // conditions below). Served with this request's CORS headers.
-    const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname);
+    // Prefetch/prerender fan-out only burns the shared egress IP's rate
+    // budget (Instagram 429s); the real navigation will fetch it anyway.
+    if (/prefetch|prerender/i.test(String(req.headers.purpose || req.headers["sec-purpose"] || ""))) {
+      res.writeHead(204, { "cache-control": "no-store" }); res.end();
+      return Promise.resolve();
+    }
+    const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname)
+      || /\/rsrc\.php\//.test(target.pathname);
     if (req.method === "GET" && cacheablePath) {
       const hit = staticCache.get(target.href);
       if (hit && hit.exp > Date.now()) {
@@ -1202,6 +1258,23 @@ try{if(C.returnBanner){var showBanner=function(){try{
             out["access-control-expose-headers"] = "*";
             out.vary = "Origin";
           }
+          const isDocument = req.method === "GET" &&
+            (req.headers["sec-fetch-dest"] === "document" ||
+             String(req.headers.accept || "").includes("text/html"));
+          if (isDocument && [429, 502, 503, 504].includes(pres.statusCode)) {
+            pres.resume(); // drain + discard upstream error body
+            const secs = retryAfterSeconds(pres.headers);
+            const page = rateLimitPage(pres.statusCode, secs);
+            res.writeHead(200, {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+              "retry-after": String(secs),
+              "content-length": Buffer.byteLength(page),
+            });
+            res.end(page);
+            resolve();
+            return;
+          }
           const type = String(out["content-type"] || "");
           const isHtml = type.includes("text/html");
           const isCss = type.includes("text/css");
@@ -1216,9 +1289,9 @@ try{if(C.returnBanner){var showBanner=function(){try{
             // Tee cacheable public static assets into the in-memory cache.
             const cc = String(pres.headers["cache-control"] || "");
             const mayCache = req.method === "GET" && cacheablePath &&
-              pres.statusCode === 200 && !setCookies?.length &&
-              !/private|no-store|no-cache/i.test(cc) &&
-              (/immutable/i.test(cc) || (parseInt((cc.match(/max-age=(\d+)/) || [])[1] || "0", 10) >= 3600));
+              pres.statusCode === 200 &&
+              !/no-store|no-cache/i.test(cc) &&
+              (/immutable/i.test(cc) || (parseInt((cc.match(/max-age=(\d+)/) || [])[1] || "0", 10) >= 300));
             if (mayCache) {
               const chunks = []; let size = 0;
               pres.on("data", (c) => { size += c.length; if (size <= 4 * 1024 * 1024) chunks.push(c); });
