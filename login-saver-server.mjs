@@ -717,6 +717,30 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
   }
 
   /* ---------------- URL rewriting ---------------- */
+  // Captcha/challenge providers (reCAPTCHA, hCaptcha, Arkose, Turnstile):
+  // these MUST load direct from the provider, never through the proxy.
+  // Proxied, the widget iframe runs under the panel origin (opaque
+  // sandbox origin): the provider's site-key/domain check and its
+  // postMessage token delivery (origin must be the provider's) both
+  // fail, and Instagram's "Help us confirm it's you" modal renders a
+  // blank body with a disabled Next button (user screenshot
+  // 2026-12-13). Direct, the provider sees the user's own browser/IP
+  // and real provider origin, exactly like in Chrome. No captcha is
+  // solved or bypassed here — the user completes it themselves.
+  function isCaptchaTarget(t) {
+    const host = String(t.hostname || "").toLowerCase();
+    const p = t.pathname || "";
+    if ((host === "google.com" || host.endsWith(".google.com")) &&
+        /^\/recaptcha\//.test(p)) return true;
+    if (host === "recaptcha.net" || host.endsWith(".recaptcha.net")) return true;
+    if (host.endsWith(".gstatic.com") && /\/recaptcha\//.test(p)) return true;
+    if (host === "hcaptcha.com" || host.endsWith(".hcaptcha.com")) return true;
+    if (host === "arkoselabs.com" || host.endsWith(".arkoselabs.com")) return true;
+    if (host === "funcaptcha.com" || host.endsWith(".funcaptcha.com")) return true;
+    if (host === "challenges.cloudflare.com") return true;
+    return false;
+  }
+
   function rewriteUrlValue(value, current, entryId, sig) {
     if (!value) return value;
     const v = value.trim();
@@ -725,10 +749,12 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     try {
       if (/^https?:\/\//i.test(v)) {
         const u = new URL(v);
+        if (isCaptchaTarget(u)) return value; // provider-direct, see above
         return proxyPrefix(entryId, u.origin, sig) + u.pathname + u.search + u.hash;
       }
       if (v.startsWith("//")) {
         const u = new URL(current.protocol + v);
+        if (isCaptchaTarget(u)) return current.protocol + v;
         return proxyPrefix(entryId, u.origin, sig) + u.pathname + u.search + u.hash;
       }
       if (v.startsWith("/")) {
@@ -919,9 +945,25 @@ try{var __clean=null;
   if(__m)__clean=__m[1]||"/";}
  if(__clean!==null)history.replaceState(history.state,"",__clean+location.search+location.hash);}catch(e){}
 function b64(o){return btoa(o).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");}
+/* Captcha providers load DIRECT (never proxied): proxied, the widget
+   runs under the panel/opaque origin, site-key domain check and
+   postMessage token delivery fail, and Instagram's confirmation modal
+   is blank with Next disabled. Direct = provider origin + user's own
+   browser, like Chrome. The user completes the captcha themselves. */
+function isCaptchaUrl(u){try{var a=new URL(String(u),C.origin+location.pathname);
+ var h=a.hostname.toLowerCase(),p=a.pathname;
+ if((h==="google.com"||/\\.google\\.com$/.test(h))&&/^\\/recaptcha\\//.test(p))return true;
+ if(h==="recaptcha.net"||/\\.recaptcha\\.net$/.test(h))return true;
+ if(/\\.gstatic\\.com$/.test(h)&&/\\/recaptcha\\//.test(p))return true;
+ if(h==="hcaptcha.com"||/\\.hcaptcha\\.com$/.test(h))return true;
+ if(h==="arkoselabs.com"||/\\.arkoselabs\\.com$/.test(h))return true;
+ if(h==="funcaptcha.com"||/\\.funcaptcha\\.com$/.test(h))return true;
+ if(h==="challenges.cloudflare.com")return true;
+}catch(e){}return false;}
 function rw(u){try{if(!u||typeof u!=="string")return u;
  if(/^(data:|blob:|javascript:|mailto:|tel:|sms:|about:|#)/i.test(u))return u;
  if(u.indexOf("/api/login-saver/")===0)return u;
+ if(isCaptchaUrl(u))return u;
  if(/^https?:\\/\\//i.test(u)){var a=new URL(u);if(a.pathname.indexOf("/api/login-saver/")===0)return u;if(a.origin===location.origin)return C.prefix+a.pathname+a.search+a.hash;return "/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(a.origin)+a.pathname+a.search+a.hash;}
  if(u.indexOf("//")===0)return rw(location.protocol+u);
  if(u.charAt(0)==="/")return C.prefix+u;
@@ -1129,6 +1171,38 @@ try{if(/instagram\.com$/i.test(new URL(C.origin).hostname)){
    history.pushState({},"",location.pathname+location.search);
    window.dispatchEvent(new PopStateEvent("popstate",{state:{}}));
   }
+ }catch(e){}},1000);}}catch(e){}
+/* Instagram confirmation modal watchdog: if "Help us confirm it's you"
+   shows but its step (captcha widget / code options) never renders --
+   e.g. the provider refuses the panel context or Instagram is rate-
+   limiting the shared server IP -- the modal sits blank with Next
+   disabled and the user is stranded (screenshot 2026-12-13). After a
+   grace period with no interactive step inside, show honest Hinglish
+   guidance instead of a silent blank box. Dismissible; never blocks
+   the modal if the step does load late. */
+try{{
+ var __lsConfirmTicks=0,__lsConfirmShown=false;
+ var __lsConfirmWatch=setInterval(function(){try{
+  __lsConfirmTicks++;
+  if(__lsConfirmTicks>90){clearInterval(__lsConfirmWatch);return;}
+  var t=document.body?document.body.innerText:"";
+  if(!/Help us confirm it/i.test(t)){__lsConfirmTicks=0;return;}
+  if(__lsConfirmShown)return;
+  var step=document.querySelector(
+   'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="arkoselabs"],'+
+   'iframe[src*="funcaptcha"],iframe[src*="challenges.cloudflare"],'+
+   '[role="dialog"] input,[role="dialog"] [role="radio"],[role="dialog"] [role="checkbox"]');
+  if(step)return;
+  if(__lsConfirmTicks<8)return; /* ~8s grace for the step to load */
+  __lsConfirmShown=true;
+  var bar=document.createElement("div");bar.id="__ls_confirm_help";
+  bar.style.cssText="position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;background:#0b0b0b;color:#fff;border:1px solid #fbbf24;border-radius:14px;padding:13px 15px;font-family:system-ui,sans-serif;font-size:14.5px;line-height:1.55;box-shadow:0 8px 30px rgba(0,0,0,.5)";
+  bar.innerHTML='<b>Confirmation step load nahi hua.</b> Page ek dafa refresh karke dobara try karo. '+
+   'Agar phir bhi khaali aaye to Instagram abhi panel ke server ko rok raha hai \\u2014 kuch der ruk kar panel mein hi phir try karo, baar baar click mat karo. '+
+   'Agar email/SMS code wala option dikhe to wo choose kar lo, wo bhi yahi chalega. '+
+   '<button id="__ls_confirm_x" style="margin-left:8px;background:#26262a;color:#fff;border:0;border-radius:8px;padding:6px 12px;cursor:pointer;font-size:14px">Theek hai</button>';
+  document.body.appendChild(bar);
+  document.getElementById("__ls_confirm_x").onclick=function(){bar.remove();};
  }catch(e){}},1000);}}catch(e){}
 /* Connect dialogs (Content Rewards "Open Instagram") use window.open:
    commonly a blank popup opened synchronously, then popup.location set
@@ -1449,21 +1523,37 @@ try{if(C.returnBanner){var showBanner=function(){try{
   // even with correct credentials, because the login never reached
   // Instagram at all (user report 2026-12-13). They must always be
   // forwarded (silently spaced, see proxyRequest), never faked.
-  function isIgAuthRequest(target, method, bodyBuffer) {
+  function isIgAuthRequest(target, method, bodyBuffer, referer) {
     if (!isIgHost(target.hostname) || isIgCdn(target.hostname)) return false;
     const p = target.pathname;
     if (method === "GET") {
-      return /^\/(accounts\/login|accounts\/onetap|challenge|oauth\/authorize)(\/|$)/.test(p);
+      return /^\/(accounts\/(login|onetap|emailsignup|signup|password|confirm)|challenge|oauth\/authorize)(\/|$)/.test(p);
     }
-    if (/^\/(accounts\/login|api\/v1\/web\/accounts\/login|api\/v1\/challenge|challenge|auth)(\/|$)/.test(p)) return true;
+    if (/^\/(accounts|api\/v1\/web\/accounts|api\/v1\/challenge|api\/v1\/accounts|challenge|auth)(\/|$)/.test(p)) return true;
     if (/^\/async\/wbloks\//.test(p)) {
       const appid = target.searchParams.get("appid") || "";
-      if (/caa|login|challenge|auth/i.test(appid)) return true;
+      if (/caa|login|challenge|auth|reg|signup|confirm|captcha|checkpoint|two.?factor|sms|email/i.test(appid)) return true;
       // Bloks action appid sometimes rides in the POST body instead.
       if (bodyBuffer && bodyBuffer.length <= 262144) {
         const s = bodyBuffer.toString("utf8", 0, Math.min(bodyBuffer.length, 65536));
-        if (/bloks\.caa|caa_login|login_params|challenge/i.test(s)) return true;
+        if (/bloks\.caa|caa_login|caa_reg|login_params|challenge|confirm|captcha|checkpoint/i.test(s)) return true;
       }
+    }
+    // Confirmation/challenge steps load their options (code-send choices,
+    // captcha config) via GraphQL/route XHRs from the auth page itself.
+    // Answering those locally during cooldown with a fake 429 leaves
+    // Instagram's "Help us confirm it's you" modal blank with Next
+    // disabled (user screenshot 2026-12-13). An XHR whose referer is an
+    // auth page (login/signup/challenge/authorize) is part of the
+    // explicit user flow: always forward it (silently spaced), never fake.
+    if (referer) {
+      try {
+        const rp = new URL(referer).pathname;
+        if (/^\/(accounts|challenge|oauth)(\/|$)/.test(rp) ||
+            /^\/api\/login-saver\/p\/\d+\/[^/]+\/(accounts|challenge|oauth)(\/|$)/.test(rp)) {
+          return true;
+        }
+      } catch { /* unparseable referer: not auth context */ }
     }
     return false;
   }
@@ -1630,7 +1720,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
       // elapsed yet, hold the request briefly server-side instead of
       // answering with a fake local 429 that Instagram's JS renders
       // as "Can't find account / Try again").
-      const authReq = isIgAuthRequest(target, req.method, opts.bodyBuffer);
+      const authReq = isIgAuthRequest(target, req.method, opts.bodyBuffer, req.headers.referer);
       if (authReq && remaining > 0) {
         const waitMs = igGate.lastProbeAt + explicitProbeMs() - nowMs;
         if (waitMs > 0) await new Promise((r) => setTimeout(r, Math.min(waitMs, 10000)));
@@ -1909,9 +1999,14 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             return;
           }
           const type = String(out["content-type"] || "");
-          const isHtml = type.includes("text/html");
-          const isCss = type.includes("text/css");
-          const isSvg = type.includes("image/svg+xml");
+          // Captcha provider documents (legacy proxied path; the shim now
+          // loads them direct) must stream byte-faithful: injecting our
+          // shim / rewriting URLs into the widget page breaks its
+          // origin checks and postMessage token delivery.
+          const captchaDoc = isCaptchaTarget(target);
+          const isHtml = type.includes("text/html") && !captchaDoc;
+          const isCss = type.includes("text/css") && !captchaDoc;
+          const isSvg = type.includes("image/svg+xml") && !captchaDoc;
           // Only HTML/CSS/SVG need rewriting. Everything else (JS, JSON,
           // Next.js RSC flight text/x-component, media, fonts) streams
           // through byte-faithful. Buffering text until end-of-stream
