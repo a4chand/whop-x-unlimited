@@ -312,6 +312,18 @@ function isPrivateIp(ip) {
 // Passed to http(s).request so the validated address is the one connected
 // to (no check-then-resolve-again gap), while TLS SNI/cert checks still use
 // the real hostname.
+const dnsCache = new Map();
+// Keep-alive upstream agents: reusing TLS connections to the target site
+// (contentrewards.com, instagram.com, CDNs) removes a handshake per asset.
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30000 });
+// Small in-memory cache for public static assets (JS/CSS/fonts/images with
+// long cache lifetimes). Keyed by URL only; never stores responses that set
+// cookies or vary by session, so entries cannot leak into each other.
+const staticCache = new Map();
+let staticCacheBytes = 0;
+const STATIC_CACHE_MAX = 64 * 1024 * 1024;
+
 function safeLookup(hostname, options, callback) {
   if (typeof options === "function") { callback = options; options = {}; }
   const done = (err, address, family) => {
@@ -337,6 +349,8 @@ function safeLookup(hostname, options, callback) {
     e.code = "ESSRF";
     return done(e);
   }
+  const cached = dnsCache.get(lower);
+  if (cached && cached.exp > Date.now()) return check(cached.address, cached.family);
   dns.lookup(hostname, { all: true, verbatim: true }, (err, addrs) => {
     if (err) return done(err);
     if (!addrs.length) return done(new Error("DNS: no addresses"));
@@ -345,6 +359,10 @@ function safeLookup(hostname, options, callback) {
       e.code = "ESSRF";
       return done(e);
     }
+    // Short DNS cache: every proxied asset used to pay a fresh lookup.
+    // Only validated public addresses are cached (60s).
+    if (dnsCache.size > 500) dnsCache.clear();
+    dnsCache.set(lower, { address: addrs[0].address, family: addrs[0].family, exp: Date.now() + 60000 });
     check(addrs[0].address, addrs[0].family);
   });
 }
@@ -447,7 +465,7 @@ function jarCookieHeader(jar, url) {
 // entry, deterministic per day (so asset caching still works), valid ~7 days;
 // opening the entry again mints a fresh one. Legacy no-sig URLs still work
 // via the session cookie.
-const PROXY_RE = /^\/api\/login-saver\/p\/(\d+)\/(?:([A-Za-z0-9]+\.[A-Za-z0-9_-]+)\/)?([A-Za-z0-9_-]+)(\/.*)?$/;
+const PROXY_RE = /^\/api\/login-saver\/p\/(\d+)\/(?:([A-Za-z0-9]+(?:\.[A-Za-z0-9_-]+)+)\/)?([A-Za-z0-9_-]+)(\/.*)?$/;
 
 function originToB64(origin) { return Buffer.from(origin, "utf8").toString("base64url"); }
 function b64ToOrigin(b64) {
@@ -461,49 +479,85 @@ function proxyPrefix(entryId, origin, sig) {
   return `/api/login-saver/p/${entryId}/${sig ? sig + "/" : ""}${originToB64(origin)}`;
 }
 
+/* Category sections shown on the Login Saver home. Stored per entry;
+   derived from the URL domain when unset so existing entries land in the
+   right section automatically, sessions untouched. */
+const CATEGORIES = ["content-rewards", "instagram", "whop", "others"];
+function categoryForUrl(u) {
+  try {
+    const h = new URL(u).hostname.toLowerCase();
+    if (h === "contentrewards.com" || h.endsWith(".contentrewards.com")) return "content-rewards";
+    if (h === "instagram.com" || h.endsWith(".instagram.com")) return "instagram";
+    if (h === "whop.com" || h.endsWith(".whop.com")) return "whop";
+  } catch {}
+  return "others";
+}
+function cleanCategory(v, url) {
+  return CATEGORIES.includes(v) ? v : categoryForUrl(url);
+}
+
 export function createLoginSaver({ databaseUrl, sessionSecret }) {
   const pg = new PgClient(parseDbUrl(databaseUrl));
   let tableReady = null;
   const verifiedUsers = new Map(); // userId -> expiry ms
+  // Active connect/OAuth flows: `${entryId}|${domain}` -> {exp, returnUrl,
+  // returned}. After the user picks a saved account (or skips), every
+  // further redirect/navigation inside that connect domain must pass
+  // through WITHOUT showing the picker again — Instagram redirects
+  // authorize -> login/challenge/approve, and re-intercepting those hops
+  // looped the picker / showed errors instead of the Approve screen.
+  const connectFlows = new Map();
+  function flowKey(entryId, domain) { return entryId + "|" + domain; }
+  function activeFlow(entryId, domain) {
+    const f = connectFlows.get(flowKey(entryId, domain));
+    if (!f) return null;
+    if (f.exp < Date.now()) { connectFlows.delete(flowKey(entryId, domain)); return null; }
+    return f;
+  }
+  const pendingReturns = new Map(); // entryId|domain -> {returnUrl, exp}
+  function startFlow(entryId, domain) {
+    const p = pendingReturns.get(flowKey(entryId, domain));
+    connectFlows.set(flowKey(entryId, domain), {
+      exp: Date.now() + 30 * 60 * 1000,
+      returnUrl: p && p.exp > Date.now() ? p.returnUrl : null,
+      returned: false,
+    });
+  }
 
   function makeSig(userId, entryId) {
     const exp = (Math.floor(Date.now() / 86400000) + 7) * 86400000;
     const mac = crypto.createHmac("sha256", sessionSecret)
-      .update(`ls1.${userId}.${entryId}.${exp}`).digest("base64url");
-    return `${exp.toString(36)}.${mac}`;
+      .update(`ls2.${userId}.${entryId}.${exp}`).digest("base64url");
+    return `${exp.toString(36)}.${userId}.${mac}`;
   }
   // Returns userId if sig is valid for this entry, else null. userId is not
   // in the sig, so try the entry owner only via DB lookup by caller: here we
   // verify against a candidate userId.
   function verifySig(sig, userId, entryId) {
     try {
-      const [exp36, mac] = String(sig || "").split(".");
+      const [exp36, viewer, mac] = String(sig || "").split(".");
       const exp = parseInt(exp36, 36);
       if (!Number.isFinite(exp) || exp < Date.now() || !mac) return false;
+      if (Number(viewer) !== userId) return false;
       const expected = crypto.createHmac("sha256", sessionSecret)
-        .update(`ls1.${userId}.${entryId}.${exp}`).digest();
+        .update(`ls2.${userId}.${entryId}.${exp}`).digest();
       const actual = Buffer.from(mac, "base64url");
       return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
     } catch { return false; }
+  }
+  function sigViewer(sig) {
+    const v = Number(String(sig || "").split(".")[1]);
+    return Number.isSafeInteger(v) && v > 0 ? v : null;
   }
   // Sig carries no userId, so resolve the entry owner from DB, then verify.
   async function sigEntry(sig, entryId) {
     if (!sig) return null;
     await ensureTable();
-    const rows = await pg.query(
-      `SELECT id, user_id, name, url, cookies, storage FROM login_saver_entries
-       WHERE id = ${escInt(entryId)} LIMIT 1`);
-    if (!rows.length) return null;
-    const r = rows[0];
-    const userId = Number(r.user_id);
-    if (!verifySig(sig, userId, entryId)) return null;
-    return {
-      userId,
-      entry: {
-        id: Number(r.id), name: r.name, url: r.url,
-        cookies: safeJson(r.cookies, []), storage: safeJson(r.storage, {}),
-      },
-    };
+    const viewerId = sigViewer(sig);
+    if (!viewerId || !verifySig(sig, viewerId, entryId)) return null;
+    const entry = await getEntry(viewerId, entryId);
+    if (!entry) return null;
+    return { userId: viewerId, entry };
   }
 
   function ensureTable() {
@@ -520,7 +574,10 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
          );
          CREATE INDEX IF NOT EXISTS login_saver_entries_user_idx
-           ON login_saver_entries (user_id, id)`
+           ON login_saver_entries (user_id, id);
+         ALTER TABLE login_saver_entries ADD COLUMN IF NOT EXISTS category TEXT;
+         ALTER TABLE login_saver_entries ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
+         ALTER TABLE login_saver_entries ADD COLUMN IF NOT EXISTS shared_user_ids JSONB NOT NULL DEFAULT '[]'::jsonb`
       ).catch((e) => { tableReady = null; throw e; });
     }
     return tableReady;
@@ -546,17 +603,45 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     return userId;
   }
 
+  const userInfoCache = new Map();
+  async function getUserInfo(userId) {
+    const hit = userInfoCache.get(userId);
+    if (hit && hit.exp > Date.now()) return hit.info;
+    let info = { id: userId, email: "", name: "", role: "user", isAdmin: false };
+    try {
+      const rows = await pg.query(
+        `SELECT id, email, name, role FROM users WHERE id = ${escInt(userId)} LIMIT 1`);
+      if (rows.length) {
+        info = { id: Number(rows[0].id), email: rows[0].email || "", name: rows[0].name || "",
+                 role: rows[0].role || "user", isAdmin: rows[0].role === "admin" };
+      }
+    } catch { /* users table unavailable: treat as normal user */ }
+    userInfoCache.set(userId, { info, exp: Date.now() + 60000 });
+    return info;
+  }
+  async function canAccess(viewerId, entry) {
+    if (!entry) return false;
+    if (entry.user_id === viewerId) return true;
+    if (entry.visibility === "all") return true;
+    if (Array.isArray(entry.shared_user_ids) && entry.shared_user_ids.includes(viewerId)) return true;
+    const info = await getUserInfo(viewerId);
+    return info.isAdmin;
+  }
   async function getEntry(userId, id) {
     await ensureTable();
     const rows = await pg.query(
-      `SELECT id, name, url, cookies, storage FROM login_saver_entries
-       WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)} LIMIT 1`);
+      `SELECT id, user_id, name, url, cookies, storage, category, visibility, shared_user_ids
+       FROM login_saver_entries WHERE id = ${escInt(id)} LIMIT 1`);
     if (!rows.length) return null;
     const r = rows[0];
-    return {
-      id: Number(r.id), name: r.name, url: r.url,
+    const entry = {
+      id: Number(r.id), user_id: Number(r.user_id), name: r.name, url: r.url,
+      category: r.category || null, visibility: r.visibility || "private",
+      shared_user_ids: safeJson(r.shared_user_ids, []),
       cookies: safeJson(r.cookies, []), storage: safeJson(r.storage, {}),
     };
+    if (!(await canAccess(userId, entry))) return null;
+    return entry;
   }
   function safeJson(v, fallback) {
     try { const p = typeof v === "string" ? JSON.parse(v) : v; return p ?? fallback; }
@@ -597,10 +682,16 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     return JSON.parse(buf.toString("utf8"));
   }
 
-  function entryView(e, userId) {
+  function entryView(e, userId, owner) {
     const u = validTargetUrl(e.url);
     return {
-      id: e.id, name: e.name, url: e.url,
+      id: e.id, name: e.name, url: e.url, category: cleanCategory(e.category, e.url),
+      ownerId: e.user_id ?? userId,
+      ownerName: owner ? (owner.name || owner.email || "") : "",
+      ownerEmail: owner ? (owner.email || "") : "",
+      mine: (e.user_id ?? userId) === userId,
+      visibility: e.visibility || "private",
+      sharedUserIds: Array.isArray(e.shared_user_ids) ? e.shared_user_ids : [],
       openPath: u ? proxyPrefix(e.id, u.origin, userId ? makeSig(userId, e.id) : null) + (u.pathname || "/") + u.search : null,
       hasSession: Array.isArray(e.cookies) && e.cookies.length > 0,
     };
@@ -749,11 +840,11 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
   // NOTE: this is a template literal — every backslash meant for the
   // generated code must be doubled, or the shim dies with SyntaxError and
   // NOTHING is shimmed (that was a real bug: one single-escaped regex).
-  function injectScript(entryId, current, entry, sig, chunkBase) {
+  function injectScript(entryId, current, entry, sig, chunkBase, returnBanner) {
     const prefix = proxyPrefix(entryId, current.origin, sig);
     const cookieStr = jarCookieHeader(entry.cookies.filter((c) => !c.httpOnly), current);
     const storageData = (entry.storage && entry.storage[current.origin]) || {};
-    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData, chunkBase: chunkBase || "/_next/" });
+    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData, chunkBase: chunkBase || "/_next/", returnBanner: returnBanner || null });
     return `(function(){try{
 var C=${cfg};
 /* Turbopack (Next.js) keys chunk registrations by stripping its chunk
@@ -968,6 +1059,23 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     headers:{"content-type":"application/json"},
     body:JSON.stringify({url:cur,cookie:String(v)}),
     keepalive:true}).catch(function(){});}catch(e){}}});}catch(e){}
+/* Back from a connect flow (e.g. Instagram Approve -> callback here):
+   one-tap return to the page he started from (Settings > Connects). */
+try{if(C.returnBanner){var showBanner=function(){try{
+ if(document.getElementById("__ls_return"))return;
+ var bar=document.createElement("div");bar.id="__ls_return";
+ bar.style.cssText="position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;background:#0b0b0b;color:#fff;border:1px solid #00ff88;border-radius:14px;padding:12px 14px;font-family:system-ui,sans-serif;font-size:15px;display:flex;gap:10px;align-items:center;box-shadow:0 8px 30px rgba(0,0,0,.5)";
+ var txt=document.createElement("span");txt.textContent="Connect ho gaya? Wapas ja kar check karo:";
+ txt.style.cssText="flex:1";
+ var a=document.createElement("a");a.href=C.returnBanner;a.textContent="← Wapas jao";
+ a.style.cssText="background:#00ff88;color:#000;font-weight:800;padding:10px 16px;border-radius:10px;text-decoration:none;white-space:nowrap";
+ var x=document.createElement("button");x.textContent="✕";
+ x.style.cssText="background:transparent;border:0;color:#fff;font-size:16px;cursor:pointer";
+ x.onclick=function(){bar.remove();};
+ bar.appendChild(txt);bar.appendChild(a);bar.appendChild(x);
+ document.body.appendChild(bar);}catch(e){}};
+ if(document.body)showBanner();else document.addEventListener("DOMContentLoaded",showBanner);
+ setTimeout(showBanner,1500);}}catch(e){}
 }catch(e){}})();`;
   }
 
@@ -1004,7 +1112,23 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     return headers;
   }
 
-  function proxyRequest(req, res, entry, target, sig) {
+  function proxyRequest(req, res, entry, target, sig, returnBanner) {
+    // Static asset cache hit: public JS/CSS/fonts/images only (see store
+    // conditions below). Served with this request's CORS headers.
+    const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname);
+    if (req.method === "GET" && cacheablePath) {
+      const hit = staticCache.get(target.href);
+      if (hit && hit.exp > Date.now()) {
+        const out = { ...hit.headers };
+        if (sig && req.headers.origin) {
+          out["access-control-allow-origin"] = req.headers.origin;
+          out["access-control-allow-credentials"] = "true";
+        } else if (sig) out["access-control-allow-origin"] = "*";
+        res.writeHead(200, out);
+        res.end(hit.body);
+        return Promise.resolve();
+      }
+    }
     return new Promise((resolve) => {
       const lib = target.protocol === "https:" ? https : http;
       const preq = lib.request({
@@ -1014,6 +1138,12 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
         path: target.pathname + target.search,
         method: req.method,
         headers: upstreamHeaders(req, target, entry),
+        // A custom agent would bypass an env-configured egress proxy
+        // (NODE_USE_ENV_PROXY); only reuse connections when direct.
+        agent: (process.env.https_proxy || process.env.HTTPS_PROXY ||
+                process.env.http_proxy || process.env.HTTP_PROXY)
+          ? undefined
+          : (target.protocol === "https:" ? httpsAgent : httpAgent),
         lookup: safeLookup,
         timeout: 60000,
       }, async (pres) => {
@@ -1053,7 +1183,17 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           // Sandboxed iframe has an opaque origin. With a sig in the URL no
           // cookies are needed, so CORS can be "*" (credentials omitted by
           // the shim); cookie-authenticated requests echo the origin.
-          if (sig) {
+          if (sig && req.headers.origin) {
+            // Echo the (opaque, "null") origin: credentialed XHRs — e.g.
+            // Instagram's GraphQL calls with withCredentials=true — are
+            // blocked by browsers when ACAO is "*" (that made Instagram
+            // show error pages inside the panel). Auth is the sig in the
+            // URL, scoped to this one entry.
+            out["access-control-allow-origin"] = req.headers.origin;
+            out["access-control-allow-credentials"] = "true";
+            out["access-control-expose-headers"] = "*";
+            out.vary = "Origin";
+          } else if (sig) {
             out["access-control-allow-origin"] = "*";
             out["access-control-expose-headers"] = "*";
           } else if (req.headers.origin) {
@@ -1073,8 +1213,38 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           // but the streamed data chunk was held back forever.
           if (!isHtml && !isCss && !isSvg) {
             res.writeHead(pres.statusCode, out);
+            // Tee cacheable public static assets into the in-memory cache.
+            const cc = String(pres.headers["cache-control"] || "");
+            const mayCache = req.method === "GET" && cacheablePath &&
+              pres.statusCode === 200 && !setCookies?.length &&
+              !/private|no-store|no-cache/i.test(cc) &&
+              (/immutable/i.test(cc) || (parseInt((cc.match(/max-age=(\d+)/) || [])[1] || "0", 10) >= 3600));
+            if (mayCache) {
+              const chunks = []; let size = 0;
+              pres.on("data", (c) => { size += c.length; if (size <= 4 * 1024 * 1024) chunks.push(c); });
+              pres.on("end", () => {
+                if (size <= 4 * 1024 * 1024 && size > 0) {
+                  const body = Buffer.concat(chunks);
+                  const headers = { ...out };
+                  delete headers["access-control-allow-origin"];
+                  delete headers["access-control-allow-credentials"];
+                  delete headers.vary;
+                  const old = staticCache.get(target.href);
+                  if (old) staticCacheBytes -= old.body.length;
+                  while (staticCacheBytes + body.length > STATIC_CACHE_MAX && staticCache.size) {
+                    const k = staticCache.keys().next().value;
+                    staticCacheBytes -= staticCache.get(k).body.length;
+                    staticCache.delete(k);
+                  }
+                  staticCache.set(target.href, { body, headers, exp: Date.now() + 3600 * 1000 });
+                  staticCacheBytes += body.length;
+                }
+                resolve();
+              });
+            } else {
+              pres.on("end", resolve);
+            }
             pres.pipe(res);
-            pres.on("end", resolve);
             pres.on("error", resolve);
             return;
           }
@@ -1127,7 +1297,7 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
               let chunkBase = "/_next/";
               const cm = seg.match(/(?:src|href)\s*=\s*["'](?:https?:\/\/[^"']*?)?(\/[^"']*?\/_next\/)/i);
               if (cm) chunkBase = cm[1];
-              const shim = "<script>" + injectScript(entry.id, target, entry, sig, chunkBase) + "</script>";
+              const shim = "<script>" + injectScript(entry.id, target, entry, sig, chunkBase, returnBanner) + "</script>";
               if (/<head(\s[^>]*)?>/i.test(seg)) {
                 seg = seg.replace(/<head(\s[^>]*)?>/i, (m) => m + shim);
                 shimDone = true;
@@ -1192,11 +1362,16 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
   }
   async function matchingSavedEntries(userId, currentId, domain) {
     const rows = await pg.query(
-      `SELECT id, name, url, cookies FROM login_saver_entries
-       WHERE user_id = ${escInt(userId)} AND id <> ${escInt(currentId)} ORDER BY id`);
-    return rows.map((r) => ({
-      id: Number(r.id), name: r.name, url: r.url, cookies: safeJson(r.cookies, []),
-    })).filter((e) => {
+      `SELECT id, user_id, name, url, cookies, category, visibility, shared_user_ids
+       FROM login_saver_entries WHERE id <> ${escInt(currentId)} ORDER BY id`);
+    const accessible = [];
+    for (const r of rows) {
+      const e = { id: Number(r.id), user_id: Number(r.user_id), name: r.name, url: r.url,
+        category: r.category || null, visibility: r.visibility || "private",
+        shared_user_ids: safeJson(r.shared_user_ids, []), cookies: safeJson(r.cookies, []) };
+      if (await canAccess(userId, e)) accessible.push(e);
+    }
+    return accessible.filter((e) => {
       try {
         const h = new URL(e.url).hostname;
         if (h === domain || h.endsWith("." + domain)) return true;
@@ -1296,13 +1471,37 @@ ${buttons}
         return true;
       }
 
+      if (pathname === "/api/login-saver/me" && req.method === "GET") {
+        const info = await getUserInfo(userId);
+        let users = [];
+        if (info.isAdmin) {
+          try {
+            const rows = await pg.query(`SELECT id, email, name, role FROM users ORDER BY id`);
+            users = rows.map((r) => ({ id: Number(r.id), email: r.email || "", name: r.name || "", role: r.role || "user" }));
+          } catch {}
+        }
+        sendJson(res, 200, { userId, isAdmin: info.isAdmin, name: info.name, email: info.email, users });
+        return true;
+      }
+
       if (pathname === "/api/login-saver/entries" && req.method === "GET") {
+        const info = await getUserInfo(userId);
+        const filterUser = Number(url.searchParams.get("userId")) || null;
         const rows = await pg.query(
-          `SELECT id, name, url, cookies FROM login_saver_entries
-           WHERE user_id = ${escInt(userId)} ORDER BY id`);
-        sendJson(res, 200, { entries: rows.map((r) => entryView({
-          id: Number(r.id), name: r.name, url: r.url, cookies: safeJson(r.cookies, []),
-        }, userId)) });
+          `SELECT id, user_id, name, url, cookies, category, visibility, shared_user_ids
+           FROM login_saver_entries ORDER BY id`);
+        const owners = new Map();
+        const entries = [];
+        for (const r of rows) {
+          const e = { id: Number(r.id), user_id: Number(r.user_id), name: r.name, url: r.url,
+            category: r.category || null, visibility: r.visibility || "private",
+            shared_user_ids: safeJson(r.shared_user_ids, []), cookies: safeJson(r.cookies, []) };
+          if (!(await canAccess(userId, e))) continue;
+          if (info.isAdmin && filterUser && e.user_id !== filterUser) continue;
+          if (!owners.has(e.user_id)) owners.set(e.user_id, await getUserInfo(e.user_id));
+          entries.push(entryView(e, userId, owners.get(e.user_id)));
+        }
+        sendJson(res, 200, { entries, isAdmin: info.isAdmin });
         return true;
       }
 
@@ -1315,13 +1514,21 @@ ${buttons}
         const count = await pg.query(
           `SELECT count(*) AS n FROM login_saver_entries WHERE user_id = ${escInt(userId)}`);
         if (Number(count[0].n) >= 100) { sendJson(res, 400, { error: "Bohat zyada entries hain" }); return true; }
+        const category = cleanCategory(body.category, target.href);
+        const info = await getUserInfo(userId);
+        const visibility = info.isAdmin && ["all", "selected"].includes(body.visibility) ? body.visibility : "private";
+        const sharedIds = info.isAdmin && Array.isArray(body.sharedUserIds)
+          ? body.sharedUserIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0).slice(0, 200) : [];
         const rows = await pg.query(
-          `INSERT INTO login_saver_entries (user_id, name, url)
-           VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)})
-           RETURNING id, name, url, cookies`);
+          `INSERT INTO login_saver_entries (user_id, name, url, category, visibility, shared_user_ids)
+           VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)}, ${escLit(category)},
+                   ${escLit(visibility)}, ${escLit(JSON.stringify(sharedIds))}::jsonb)
+           RETURNING id, name, url, cookies, category, visibility, shared_user_ids`);
         sendJson(res, 201, { entry: entryView({
-          id: Number(rows[0].id), name: rows[0].name, url: rows[0].url, cookies: [],
-        }, userId) });
+          id: Number(rows[0].id), user_id: userId, name: rows[0].name, url: rows[0].url, cookies: [],
+          category: rows[0].category, visibility: rows[0].visibility,
+          shared_user_ids: safeJson(rows[0].shared_user_ids, []),
+        }, userId, info) });
         return true;
       }
 
@@ -1337,8 +1544,8 @@ ${buttons}
           const target = validTargetUrl(String(item?.url || "").trim());
           if (!name || !target || seen.has(name + "\n" + target.href)) continue;
           await pg.query(
-            `INSERT INTO login_saver_entries (user_id, name, url)
-             VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)})`);
+            `INSERT INTO login_saver_entries (user_id, name, url, category)
+             VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)}, ${escLit(cleanCategory(item?.category, target.href))})`);
           imported++;
         }
         sendJson(res, 200, { ok: true, imported });
@@ -1350,12 +1557,16 @@ ${buttons}
         const id = Number(entryMatch[1]);
         const entry = await getEntry(userId, id);
         if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        const info = await getUserInfo(userId);
+        if (entry.user_id !== userId && !info.isAdmin) {
+          sendJson(res, 403, { error: "Ye entry sirf owner ya admin badal sakta hai" }); return true;
+        }
         if (entryMatch[2] && req.method === "POST") {
           entry.cookies = [];
           entry.storage = {};
           await pg.query(
             `UPDATE login_saver_entries SET cookies = '[]'::jsonb, storage = '{}'::jsonb,
-             updated_at = now() WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
+             updated_at = now() WHERE id = ${escInt(id)}`);
           sendJson(res, 200, { ok: true });
           return true;
         }
@@ -1364,15 +1575,24 @@ ${buttons}
           const name = String(body.name || "").trim().slice(0, 120);
           const target = validTargetUrl(String(body.url || "").trim());
           if (!name || !target) { sendJson(res, 400, { error: "Naam aur sahi URL chahiye" }); return true; }
+          const category = cleanCategory(body.category || entry.category, target.href);
+          const visibility = info.isAdmin && ["all", "selected", "private"].includes(body.visibility)
+            ? body.visibility : (entry.visibility || "private");
+          const sharedIds = info.isAdmin && Array.isArray(body.sharedUserIds)
+            ? body.sharedUserIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0).slice(0, 200)
+            : (entry.shared_user_ids || []);
           await pg.query(
             `UPDATE login_saver_entries SET name = ${escLit(name)}, url = ${escLit(target.href)},
-             updated_at = now() WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
-          sendJson(res, 200, { entry: entryView({ ...entry, name, url: target.href }, userId) });
+             category = ${escLit(category)}, visibility = ${escLit(visibility)},
+             shared_user_ids = ${escLit(JSON.stringify(sharedIds))}::jsonb,
+             updated_at = now() WHERE id = ${escInt(id)}`);
+          sendJson(res, 200, { entry: entryView({ ...entry, name, url: target.href, category,
+            visibility, shared_user_ids: sharedIds }, userId, await getUserInfo(entry.user_id)) });
           return true;
         }
         if (req.method === "DELETE") {
           await pg.query(
-            `DELETE FROM login_saver_entries WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
+            `DELETE FROM login_saver_entries WHERE id = ${escInt(id)}`);
           sendJson(res, 200, { ok: true });
           return true;
         }
@@ -1440,6 +1660,7 @@ ${buttons}
           entry.storage = { ...(entry.storage || {}), [target.origin]: chosen.storage[target.origin] };
           await saveStorage(entry);
         }
+        startFlow(entry.id, domain);
         const sig = body.get("sig");
         const dest = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
           (target.search ? target.search + "&" : "?") + "__ls_pick=done" + target.hash;
@@ -1466,17 +1687,55 @@ ${buttons}
         try { entryHost = new URL(entry.url).hostname; } catch {}
         const isDoc = ["iframe", "document", ""].includes(String(req.headers["sec-fetch-dest"] || "")) &&
           String(req.headers.accept || "").includes("text/html");
+        if (pickMark && domain) startFlow(entry.id, domain); // skip link
+        // In-flow navigations (referer already on the connect domain, e.g.
+        // Instagram authorize -> login -> approve redirects) must never
+        // re-show the picker.
+        let refererDomain = null;
+        try {
+          const r = new URL(req.headers.referer || "");
+          const m = r.pathname.match(PROXY_RE);
+          const ro = m ? b64ToOrigin(m[3]) : null;
+          if (ro) refererDomain = connectDomain(new URL(ro).hostname);
+        } catch {}
         if (!pickMark && domain && req.method === "GET" && isDoc &&
+            !activeFlow(entry.id, domain) && refererDomain !== domain &&
             !(entryHost === domain || entryHost.endsWith("." + domain))) {
           const saved = await matchingSavedEntries(userId, entry.id, domain);
           if (saved.length) {
+            // Remember where the user came from (e.g. CR Settings >
+            // Connects) so we can offer a way back after Approve.
+            try {
+              const r = new URL(req.headers.referer || "");
+              const m = r.pathname.match(PROXY_RE);
+              const ro = m ? b64ToOrigin(m[3]) : null;
+              if (ro) pendingReturns.set(flowKey(entry.id, domain), {
+                returnUrl: ro + (m[4] || "/") + r.search, exp: Date.now() + 30 * 60 * 1000,
+              });
+            } catch {}
             const html = pickerPage({ entry, sig, target, domain, saved });
             res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
             res.end(html);
             return true;
           }
         }
-        await proxyRequest(req, res, entry, target, sig);
+        // Returning to the entry's own site after a connect flow (OAuth
+        // callback): offer a one-tap way back to where he started, since
+        // the popup/postMessage completion signal cannot reach the
+        // sandboxed panel iframe.
+        let returnBanner = null;
+        if (isDoc && req.method === "GET" && entryHost &&
+            (target.hostname === entryHost || target.hostname.endsWith("." + entryHost.replace(/^www\./, "")))) {
+          for (const [k, f] of connectFlows) {
+            if (k.startsWith(entry.id + "|") && f.returnUrl && !f.returned && f.exp > Date.now()) {
+              f.returned = true;
+              const ru = new URL(f.returnUrl);
+              returnBanner = proxyPrefix(entry.id, ru.origin, sig) + ru.pathname + ru.search;
+              break;
+            }
+          }
+        }
+        await proxyRequest(req, res, entry, target, sig, returnBanner);
         return true;
       }
 

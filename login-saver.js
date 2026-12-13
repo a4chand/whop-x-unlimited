@@ -1,10 +1,12 @@
 /* A4 Chand Multiple Login Saver — in-panel section.
-   Entries live ONLINE on the panel server (per signed-in user), and Open
-   loads the website INSIDE this panel through a per-entry server-side
+   Home = category sections (Content Rewards / Instagram / Whop / Others),
+   each with its own saved logins. Entries live ONLINE on the panel server;
+   Open loads the website INSIDE this panel through a per-entry server-side
    session proxy: entry 1 (Gmail 1) and entry 2 (Gmail 2) of the SAME
    website keep separate logins permanently, until Delete / Logout.
-   "Chrome mein kholo" is only a fallback for sites that refuse to work
-   inside the panel (heavy bot protection / Google OAuth). */
+   Admin entries can be shown to all users or selected users; admin sees
+   and can open every user's entries. "Chrome mein kholo" is only a
+   fallback for sites that refuse to work inside the panel. */
 (function () {
   if (window.__a4LoginSaverInstalled) return;
   window.__a4LoginSaverInstalled = true;
@@ -13,6 +15,25 @@
   var LS_IMPORTED = "a4chand_login_saver_imported_v2";
   var ROUTE = "/login-saver";
   var TITLE = "A4 Chand Multiple Login Saver";
+
+  var SECTIONS = [
+    { id: "content-rewards", name: "Content Rewards", url: "https://contentrewards.com/",
+      desc: "Content Rewards ke saare accounts",
+      icon: '<svg viewBox="0 0 48 48" width="54" height="54"><rect x="2" y="2" width="44" height="44" rx="12" fill="#0b0b0b"/><path d="M24 10l3.2 7.4 8 .7-6 5.3 1.8 7.9L24 27l-7 4.3 1.8-7.9-6-5.3 8-.7z" fill="#ff7a00"/><circle cx="24" cy="38" r="2.4" fill="#00ff88"/></svg>' },
+    { id: "instagram", name: "Instagram", url: "https://www.instagram.com/",
+      desc: "Instagram ke saare accounts",
+      icon: '<svg viewBox="0 0 48 48" width="54" height="54"><defs><linearGradient id="a4ig" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#feda75"/><stop offset=".35" stop-color="#fa7e1e"/><stop offset=".65" stop-color="#d62976"/><stop offset="1" stop-color="#4f5bd5"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="13" fill="url(#a4ig)"/><rect x="11" y="11" width="26" height="26" rx="8" fill="none" stroke="#fff" stroke-width="3"/><circle cx="24" cy="24" r="6.5" fill="none" stroke="#fff" stroke-width="3"/><circle cx="33.5" cy="14.5" r="2.2" fill="#fff"/></svg>' },
+    { id: "whop", name: "Whop", url: "https://whop.com/",
+      desc: "Whop ke saare accounts",
+      icon: '<svg viewBox="0 0 48 48" width="54" height="54"><rect x="2" y="2" width="44" height="44" rx="12" fill="#000"/><path d="M8 14l5 20 5.5-13L24 34l5.5-13L35 34l5-20h-6l-2.6 11L26 14h-4l-5.4 11L14 14z" fill="#ff4d2e"/></svg>' },
+    { id: "others", name: "Others", url: "",
+      desc: "Baaki saari websites",
+      icon: '<svg viewBox="0 0 48 48" width="54" height="54"><rect x="2" y="2" width="44" height="44" rx="12" fill="#101820"/><circle cx="24" cy="24" r="13" fill="none" stroke="#00c2ff" stroke-width="3"/><ellipse cx="24" cy="24" rx="6" ry="13" fill="none" stroke="#00c2ff" stroke-width="2.4"/><path d="M11 24h26M13.5 17h21M13.5 31h21" stroke="#00c2ff" stroke-width="2.4" fill="none"/></svg>' },
+  ];
+  function sectionById(id) {
+    for (var i = 0; i < SECTIONS.length; i++) if (SECTIONS[i].id === id) return SECTIONS[i];
+    return SECTIONS[3];
+  }
 
   function token() {
     try { return localStorage.getItem("a4s_token") || localStorage.getItem("token") || ""; }
@@ -50,6 +71,7 @@
   var BTN = "padding:11px 18px;border:0;border-radius:10px;background:#00ff88;color:#000;font-weight:800;cursor:pointer;font-size:14px;";
   var BTN2 = "padding:11px 16px;border:1px solid #444;border-radius:10px;background:transparent;color:#fff;font-weight:700;cursor:pointer;font-size:14px;";
   var BTN_RED = "padding:11px 16px;border:1px solid rgba(255,80,80,.6);border-radius:10px;background:transparent;color:#ff8080;font-weight:700;cursor:pointer;font-size:14px;";
+  var INPUT = "width:100%;box-sizing:border-box;padding:12px;margin-bottom:10px;border-radius:10px;border:1px solid #333;background:#000;color:#fff;font-size:15px;";
 
   /* ---------- sidebar nav injection ---------- */
   function injectNav() {
@@ -75,9 +97,96 @@
     anchor.parentNode.insertBefore(link, anchor.nextSibling);
   }
 
+  /* ---------- mobile bottom nav (options must show on mobile) ---------- */
+  function injectMobileNav() {
+    if (!token()) return;
+    if (document.getElementById("a4-mobile-nav")) return;
+    if (!document.getElementById("a4-mobile-nav-style")) {
+      var st = document.createElement("style");
+      st.id = "a4-mobile-nav-style";
+      st.textContent =
+        "#a4-mobile-nav{display:none}" +
+        "@media (max-width:820px){" +
+        "#a4-mobile-nav{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:9400;" +
+        "background:#0b0b0b;border-top:1px solid #2a2a2a;padding:6px 4px calc(6px + env(safe-area-inset-bottom));gap:2px}" +
+        "#a4-mobile-nav a,#a4-mobile-nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;" +
+        "color:#f5f5f5;text-decoration:none;background:transparent;border:0;font-size:11px;font-weight:700;" +
+        "padding:7px 2px;border-radius:10px;cursor:pointer;font-family:inherit;min-width:0}" +
+        "#a4-mobile-nav a span,#a4-mobile-nav button span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}" +
+        "#a4-mobile-nav a.a4-active{color:#00ff88;background:rgba(0,255,136,.12)}" +
+        "body{padding-bottom:74px}" +
+        "}";
+      document.head.appendChild(st);
+    }
+    var bar = el("nav", "");
+    bar.id = "a4-mobile-nav";
+    var items = [
+      { href: "/dashboard", label: "Dashboard", icon: "⌂" },
+      { href: "/history", label: "Orders", icon: "▤" },
+      { href: "/slots-items", label: "New Slots", icon: "＋" },
+      { href: ROUTE, label: "Login Saver", icon: "🔐" },
+    ];
+    items.forEach(function (it) {
+      var a = el("a", "");
+      a.href = it.href;
+      if (location.pathname === it.href) a.className = "a4-active";
+      a.appendChild(el("span", "font-size:18px;line-height:1;", it.icon));
+      a.appendChild(el("span", "", it.label));
+      bar.appendChild(a);
+    });
+    var menuBtn = el("button", "");
+    menuBtn.type = "button";
+    menuBtn.appendChild(el("span", "font-size:18px;line-height:1;", "☰"));
+    menuBtn.appendChild(el("span", "", "Menu"));
+    menuBtn.addEventListener("click", openMobileMenu);
+    bar.appendChild(menuBtn);
+    document.body.appendChild(bar);
+  }
+  function openMobileMenu() {
+    var old = document.getElementById("a4-mobile-menu");
+    if (old) { old.remove(); return; }
+    var sheet = el("div",
+      "position:fixed;inset:0;z-index:9450;background:rgba(0,0,0,.7);display:flex;align-items:flex-end;");
+    sheet.id = "a4-mobile-menu";
+    var box = el("div",
+      "width:100%;max-height:82vh;overflow-y:auto;background:#0b0b0b;border-top:1px solid #2a2a2a;" +
+      "border-radius:18px 18px 0 0;padding:16px 16px calc(20px + env(safe-area-inset-bottom));color:#f5f5f5;");
+    box.appendChild(el("div", "font-weight:800;font-size:17px;margin-bottom:12px;", "Saare Options"));
+    var seen = {};
+    var links = [];
+    document.querySelectorAll('a[href^="/"]').forEach(function (a) {
+      var href = a.getAttribute("href");
+      var label = (a.textContent || "").trim().replace(/\s+/g, " ");
+      if (!href || href === "/" || !label || seen[href]) return;
+      seen[href] = 1;
+      links.push({ href: href, label: label.slice(0, 60) });
+    });
+    [{ href: "/dashboard", label: "Dashboard" }, { href: "/history", label: "Orders History" },
+     { href: "/slots-items", label: "New Slots" }, { href: ROUTE, label: TITLE }].forEach(function (it) {
+      if (!seen[it.href]) { seen[it.href] = 1; links.push(it); }
+    });
+    links.forEach(function (it) {
+      var a = el("a",
+        "display:block;padding:14px 12px;margin-bottom:8px;border:1px solid #2a2a2a;border-radius:12px;" +
+        "background:#121212;color:#f5f5f5;text-decoration:none;font-weight:700;font-size:15px;", it.label);
+      a.href = it.href;
+      box.appendChild(a);
+    });
+    var close = el("button", "width:100%;" + BTN2, "Band karo");
+    close.type = "button";
+    close.addEventListener("click", function () { sheet.remove(); });
+    box.appendChild(close);
+    sheet.appendChild(box);
+    sheet.addEventListener("click", function (e) { if (e.target === sheet) sheet.remove(); });
+    document.body.appendChild(sheet);
+  }
+
   /* ---------- section page ---------- */
   var editingId = null;
   var entriesCache = [];
+  var meCache = null;
+  var currentSection = null; // null = sections home
+  var adminFilterUserId = "";
 
   function renderPage() {
     if (location.pathname !== ROUTE) {
@@ -88,10 +197,11 @@
     if (document.getElementById("a4-login-saver-page")) return;
     document.title = TITLE;
 
-    var page = el("div", "position:fixed;inset:0;z-index:9000;overflow-y:auto;background:#050505;color:#f5f5f5;font-family:inherit;padding:20px 16px 60px;");
+    var page = el("div", "position:fixed;inset:0;z-index:9000;overflow-y:auto;background:#050505;color:#f5f5f5;font-family:inherit;padding:20px 16px 110px;");
     page.id = "a4-login-saver-page";
     var wrap = el("div", "max-width:760px;margin:0 auto;");
     page.appendChild(wrap);
+    document.body.appendChild(page);
 
     var back = el("a", "color:#00ff88;text-decoration:none;font-size:14px;font-weight:700;", "← Back to Dashboard");
     back.href = "/dashboard";
@@ -105,12 +215,11 @@
     head.appendChild(logo);
     head.appendChild(el("h1", "margin:8px 0 4px;font-size:26px;letter-spacing:.5px;", TITLE));
     head.appendChild(el("p", "margin:0;opacity:.8;font-size:14px;",
-      "Naam + URL add karo, Open dabao — website isi panel ke andar khulegi. Ek dafa login kar do, login isi entry mein online save rahega."));
+      "Section chuno, uske andar apne accounts add karo. Ek dafa login kar do — login isi entry mein online save rahega."));
     wrap.appendChild(head);
 
-    var note = el("div", "margin:16px 0;padding:12px 14px;border:1px solid rgba(0,255,136,.4);border-radius:12px;background:rgba(0,30,15,.55);font-size:13px;line-height:1.6;",
-      "Har entry ka login alag save hota hai: ek hi website do dafa add karke do alag Gmail se login karo — pehli entry mein pehla account, doosri mein doosra account khulega, permanent, jab tak tum khud Delete ya Logout na karo. Kuch websites security ki wajah se panel ke andar open nahi hoti, unke liye andar “Chrome mein kholo” wala button hai.");
-    wrap.appendChild(note);
+    var body = el("div", "");
+    wrap.appendChild(body);
 
     if (!token()) {
       var warn = el("div", "margin:16px 0;padding:16px;border:1px solid #333;border-radius:12px;background:#111;text-align:center;");
@@ -118,111 +227,280 @@
       var loginLink = el("a", "display:inline-block;padding:10px 22px;border-radius:10px;background:#00ff88;color:#000;font-weight:700;text-decoration:none;", "Login");
       loginLink.href = "/login";
       warn.appendChild(loginLink);
-      wrap.appendChild(warn);
-      document.body.appendChild(page);
+      body.appendChild(warn);
       return;
     }
+    body.appendChild(el("p", "opacity:.75;font-size:14px;text-align:center;", "Load ho raha hai…"));
 
-    /* add / edit form */
-    var form = el("div", "margin:16px 0;padding:16px;border:1px solid rgba(0,255,136,.35);border-radius:14px;background:rgba(15,15,15,.95);");
-    var formTitle = el("div", "font-weight:700;font-size:17px;margin-bottom:12px;", "＋ Add Login");
-    form.appendChild(formTitle);
-    var nameInput = document.createElement("input");
-    nameInput.type = "text";
-    nameInput.placeholder = "Naam likho (jaise: Account 1)";
-    nameInput.style.cssText = "width:100%;box-sizing:border-box;padding:12px;margin-bottom:10px;border-radius:10px;border:1px solid #333;background:#000;color:#fff;font-size:15px;";
-    var urlInput = document.createElement("input");
-    urlInput.type = "url";
-    urlInput.placeholder = "Website ka URL paste karo (Chrome se copy karke)";
-    urlInput.style.cssText = nameInput.style.cssText;
-    form.appendChild(nameInput);
-    form.appendChild(urlInput);
-    var formMsg = el("div", "min-height:18px;font-size:13px;color:#ffcc00;margin-bottom:8px;");
-    form.appendChild(formMsg);
-    var btnRow = el("div", "display:flex;gap:10px;flex-wrap:wrap;");
-    var saveBtn = el("button", "flex:1;min-width:160px;padding:13px;border:0;border-radius:10px;background:#00ff88;color:#000;font-weight:800;font-size:15px;cursor:pointer;", "Save Karo");
-    saveBtn.type = "button";
-    var cancelBtn = el("button", "display:none;" + BTN2, "Cancel");
-    cancelBtn.type = "button";
-    btnRow.appendChild(saveBtn);
-    btnRow.appendChild(cancelBtn);
-    form.appendChild(btnRow);
-    wrap.appendChild(form);
-
-    wrap.appendChild(el("h2", "margin:22px 0 10px;font-size:18px;", "Saved Logins"));
-    var list = el("div", "");
-    wrap.appendChild(list);
-    list.appendChild(el("p", "opacity:.75;font-size:14px;", "Load ho raha hai…"));
-
-    function resetForm() {
-      editingId = null;
-      nameInput.value = "";
-      urlInput.value = "";
-      formMsg.textContent = "";
-      formTitle.textContent = "＋ Add Login";
-      saveBtn.textContent = "Save Karo";
-      cancelBtn.style.display = "none";
+    function visibleEntries() {
+      return entriesCache.filter(function (e) {
+        if (meCache && meCache.isAdmin && adminFilterUserId &&
+            String(e.ownerId) !== String(adminFilterUserId)) return false;
+        return true;
+      });
     }
-    cancelBtn.addEventListener("click", resetForm);
+    function countFor(sectionId) {
+      return visibleEntries().filter(function (e) { return e.category === sectionId; }).length;
+    }
 
-    function renderList() {
-      list.innerHTML = "";
-      if (!entriesCache.length) {
-        list.appendChild(el("p", "opacity:.75;font-size:14px;",
-          "Abhi koi login save nahi hai. Upar ＋ Add Login se pehla naam + URL add karo."));
-        return;
+    function renderBody() {
+      body.innerHTML = "";
+      /* admin user filter */
+      if (meCache && meCache.isAdmin) {
+        var fbox = el("div", "margin:16px 0;padding:14px;border:1px solid rgba(255,200,0,.45);border-radius:14px;background:rgba(30,24,0,.5);");
+        fbox.appendChild(el("div", "font-weight:800;margin-bottom:8px;", "👑 Admin — User filter"));
+        var sel = document.createElement("select");
+        sel.style.cssText = INPUT + "margin-bottom:0;";
+        var optAll = document.createElement("option");
+        optAll.value = ""; optAll.textContent = "Saare users ke logins dikhao";
+        sel.appendChild(optAll);
+        (meCache.users || []).forEach(function (u) {
+          var o = document.createElement("option");
+          o.value = String(u.id);
+          o.textContent = (u.name || u.email || ("User " + u.id)) + " (" + (u.email || "") + ")" +
+            (u.role === "admin" ? " — Admin" : "");
+          sel.appendChild(o);
+        });
+        sel.value = adminFilterUserId;
+        sel.addEventListener("change", function () {
+          adminFilterUserId = sel.value;
+          renderBody();
+        });
+        fbox.appendChild(sel);
+        body.appendChild(fbox);
       }
-      entriesCache.forEach(function (entry) {
-        var card = el("div", "display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding:14px;border:1px solid #2a2a2a;border-radius:12px;background:#101010;");
-        var info = el("div", "flex:1;min-width:180px;");
-        info.appendChild(el("div", "font-weight:700;font-size:16px;word-break:break-word;", entry.name));
-        info.appendChild(el("div", "opacity:.7;font-size:12px;word-break:break-all;margin-top:2px;", entry.url));
-        if (entry.hasSession) {
-          info.appendChild(el("div", "color:#00ff88;font-size:12px;font-weight:700;margin-top:4px;", "● Login save hai"));
-        }
-        card.appendChild(info);
+      if (!currentSection) renderHome(); else renderSection();
+    }
 
-        var openBtn = el("button", BTN, "Open");
-        openBtn.type = "button";
-        openBtn.addEventListener("click", function () { openViewer(entry); });
-
-        var editBtn = el("button", BTN2, "Edit");
-        editBtn.type = "button";
-        editBtn.addEventListener("click", function () {
-          editingId = entry.id;
-          nameInput.value = entry.name;
-          urlInput.value = entry.url;
-          formTitle.textContent = "Edit Login";
-          saveBtn.textContent = "Update Karo";
-          cancelBtn.style.display = "";
-          formMsg.textContent = "";
+    function renderHome() {
+      var grid = el("div", "display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-top:18px;");
+      SECTIONS.forEach(function (sec) {
+        var card = el("button",
+          "text-align:center;padding:22px 12px 18px;border:1px solid #2a2a2a;border-radius:18px;" +
+          "background:#101010;color:#f5f5f5;cursor:pointer;font-family:inherit;");
+        card.type = "button";
+        var ic = el("div", "display:flex;justify-content:center;margin-bottom:10px;");
+        ic.innerHTML = sec.icon;
+        card.appendChild(ic);
+        card.appendChild(el("div", "font-weight:800;font-size:18px;", sec.name));
+        card.appendChild(el("div", "opacity:.7;font-size:12px;margin-top:4px;", sec.desc));
+        card.appendChild(el("div", "color:#00ff88;font-weight:800;font-size:13px;margin-top:10px;",
+          countFor(sec.id) + " login save"));
+        card.addEventListener("click", function () {
+          currentSection = sec.id;
+          editingId = null;
+          renderBody();
           page.scrollTop = 0;
-          nameInput.focus();
         });
+        grid.appendChild(card);
+      });
+      body.appendChild(grid);
+      body.appendChild(el("p", "opacity:.75;font-size:13px;line-height:1.6;margin-top:16px;text-align:center;",
+        "Har entry ka login alag save hota hai: ek hi website do dafa add karke do alag accounts se login karo — pehli entry mein pehla account, doosri mein doosra, permanent, jab tak tum khud Delete ya Logout na karo."));
+    }
 
-        var logoutBtn = el("button", BTN2, "Logout");
-        logoutBtn.type = "button";
-        logoutBtn.addEventListener("click", function () {
-          if (!window.confirm('"' + entry.name + '" ka saved login khatam kar dun? Entry rahegi, dobara login karna hoga.')) return;
-          api("/api/login-saver/entries/" + entry.id + "/clear-session", { method: "POST" })
-            .then(loadEntries)
-            .catch(function (e) { window.alert(e.message); });
+    function renderSection() {
+      var sec = sectionById(currentSection);
+      var backBtn = el("button", BTN2 + "margin-top:14px;", "← Saare Sections");
+      backBtn.type = "button";
+      backBtn.addEventListener("click", function () {
+        currentSection = null; editingId = null; renderBody(); page.scrollTop = 0;
+      });
+      body.appendChild(backBtn);
+
+      var shead = el("div", "display:flex;gap:14px;align-items:center;margin:16px 0 4px;");
+      var ic = el("div", "flex:none;");
+      ic.innerHTML = sec.icon;
+      shead.appendChild(ic);
+      var st = el("div", "");
+      st.appendChild(el("h2", "margin:0;font-size:24px;", sec.name));
+      st.appendChild(el("div", "opacity:.75;font-size:13px;margin-top:2px;", sec.desc));
+      shead.appendChild(st);
+      body.appendChild(shead);
+
+      /* add / edit form */
+      var form = el("div", "margin:16px 0;padding:16px;border:1px solid rgba(0,255,136,.35);border-radius:14px;background:rgba(15,15,15,.95);");
+      var formTitle = el("div", "font-weight:700;font-size:17px;margin-bottom:12px;", "＋ " + sec.name + " Login Add Karo");
+      form.appendChild(formTitle);
+      var nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.placeholder = "Naam likho (jaise: Account 1)";
+      nameInput.style.cssText = INPUT;
+      var urlInput = document.createElement("input");
+      urlInput.type = "url";
+      urlInput.placeholder = "Website ka URL paste karo (Chrome se copy karke)";
+      urlInput.style.cssText = INPUT;
+      urlInput.value = sec.url;
+      form.appendChild(nameInput);
+      form.appendChild(urlInput);
+
+      /* admin sharing controls */
+      var visSelect = null, userChecks = null;
+      if (meCache && meCache.isAdmin) {
+        form.appendChild(el("div", "font-weight:700;font-size:14px;margin:6px 0 8px;",
+          "👑 Ye entry kis ko dikhe? (Admin)"));
+        visSelect = document.createElement("select");
+        visSelect.style.cssText = INPUT;
+        [["private", "Sirf mujhe (Admin ko)"],
+         ["all", "Saare users ko dikhao"],
+         ["selected", "Chune hue users ko dikhao"]].forEach(function (pair) {
+          var o = document.createElement("option");
+          o.value = pair[0]; o.textContent = pair[1];
+          visSelect.appendChild(o);
         });
-
-        var delBtn = el("button", BTN_RED, "Delete");
-        delBtn.type = "button";
-        delBtn.addEventListener("click", function () {
-          if (!window.confirm('"' + entry.name + '" delete kar dun? Uska saved login bhi khatam ho jayega.')) return;
-          api("/api/login-saver/entries/" + entry.id, { method: "DELETE" })
-            .then(function () { if (editingId === entry.id) resetForm(); loadEntries(); })
-            .catch(function (e) { window.alert(e.message); });
+        form.appendChild(visSelect);
+        userChecks = el("div", "display:none;margin-bottom:10px;padding:10px;border:1px solid #333;border-radius:10px;background:#0a0a0a;");
+        (meCache.users || []).forEach(function (u) {
+          if (String(u.id) === String(meCache.userId)) return;
+          var lab = el("label", "display:flex;gap:10px;align-items:center;padding:8px 4px;font-size:15px;cursor:pointer;");
+          var cb = document.createElement("input");
+          cb.type = "checkbox"; cb.value = String(u.id);
+          cb.style.cssText = "width:20px;height:20px;flex:none;";
+          lab.appendChild(cb);
+          lab.appendChild(el("span", "", (u.name || u.email || ("User " + u.id)) + " (" + (u.email || "") + ")"));
+          userChecks.appendChild(lab);
         });
+        form.appendChild(userChecks);
+        visSelect.addEventListener("change", function () {
+          userChecks.style.display = visSelect.value === "selected" ? "" : "none";
+        });
+      }
 
-        card.appendChild(openBtn);
-        card.appendChild(editBtn);
-        card.appendChild(logoutBtn);
-        card.appendChild(delBtn);
-        list.appendChild(card);
+      var formMsg = el("div", "min-height:18px;font-size:13px;color:#ffcc00;margin-bottom:8px;");
+      form.appendChild(formMsg);
+      var btnRow = el("div", "display:flex;gap:10px;flex-wrap:wrap;");
+      var saveBtn = el("button", "flex:1;min-width:160px;padding:13px;border:0;border-radius:10px;background:#00ff88;color:#000;font-weight:800;font-size:15px;cursor:pointer;", "Save Karo");
+      saveBtn.type = "button";
+      var cancelBtn = el("button", "display:none;" + BTN2, "Cancel");
+      cancelBtn.type = "button";
+      btnRow.appendChild(saveBtn);
+      btnRow.appendChild(cancelBtn);
+      form.appendChild(btnRow);
+      body.appendChild(form);
+
+      body.appendChild(el("h3", "margin:22px 0 10px;font-size:18px;", sec.name + " — Saved Logins"));
+      var list = el("div", "");
+      body.appendChild(list);
+
+      function resetForm() {
+        editingId = null;
+        nameInput.value = "";
+        urlInput.value = sec.url;
+        formMsg.textContent = "";
+        formTitle.textContent = "＋ " + sec.name + " Login Add Karo";
+        saveBtn.textContent = "Save Karo";
+        cancelBtn.style.display = "none";
+        if (visSelect) { visSelect.value = "private"; userChecks.style.display = "none";
+          userChecks.querySelectorAll("input").forEach(function (cb) { cb.checked = false; }); }
+      }
+      cancelBtn.addEventListener("click", resetForm);
+
+      function renderList() {
+        list.innerHTML = "";
+        var mine = visibleEntries().filter(function (e) { return e.category === sec.id; });
+        if (!mine.length) {
+          list.appendChild(el("p", "opacity:.75;font-size:14px;",
+            "Is section mein abhi koi login save nahi hai. Upar se pehla naam + URL add karo."));
+          return;
+        }
+        mine.forEach(function (entry) {
+          var card = el("div", "display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding:14px;border:1px solid #2a2a2a;border-radius:12px;background:#101010;");
+          var info = el("div", "flex:1;min-width:180px;");
+          info.appendChild(el("div", "font-weight:700;font-size:16px;word-break:break-word;", entry.name));
+          info.appendChild(el("div", "opacity:.7;font-size:12px;word-break:break-all;margin-top:2px;", entry.url));
+          if (entry.hasSession) {
+            info.appendChild(el("div", "color:#00ff88;font-size:12px;font-weight:700;margin-top:4px;", "● Login save hai"));
+          }
+          if (!entry.mine) {
+            info.appendChild(el("div", "color:#ffcc00;font-size:12px;font-weight:700;margin-top:4px;",
+              "👑 " + (entry.ownerName || entry.ownerEmail || "Admin") + " ki entry" +
+              (meCache && meCache.isAdmin ? "" : " (shared)")));
+          } else if (entry.visibility === "all") {
+            info.appendChild(el("div", "color:#7dd3fc;font-size:12px;font-weight:700;margin-top:4px;", "👁 Saare users ko dikh rahi hai"));
+          } else if (entry.visibility === "selected") {
+            info.appendChild(el("div", "color:#7dd3fc;font-size:12px;font-weight:700;margin-top:4px;",
+              "👁 " + (entry.sharedUserIds || []).length + " chune hue users ko dikh rahi hai"));
+          }
+          card.appendChild(info);
+
+          var openBtn = el("button", BTN, "Open");
+          openBtn.type = "button";
+          openBtn.addEventListener("click", function () { openViewer(entry); });
+          card.appendChild(openBtn);
+
+          if (entry.mine || (meCache && meCache.isAdmin)) {
+            var editBtn = el("button", BTN2, "Edit");
+            editBtn.type = "button";
+            editBtn.addEventListener("click", function () {
+              editingId = entry.id;
+              nameInput.value = entry.name;
+              urlInput.value = entry.url;
+              formTitle.textContent = "Edit Login";
+              saveBtn.textContent = "Update Karo";
+              cancelBtn.style.display = "";
+              formMsg.textContent = "";
+              if (visSelect) {
+                visSelect.value = entry.visibility || "private";
+                userChecks.style.display = visSelect.value === "selected" ? "" : "none";
+                userChecks.querySelectorAll("input").forEach(function (cb) {
+                  cb.checked = (entry.sharedUserIds || []).map(String).includes(cb.value);
+                });
+              }
+              page.scrollTop = 0;
+              nameInput.focus();
+            });
+            var logoutBtn = el("button", BTN2, "Logout");
+            logoutBtn.type = "button";
+            logoutBtn.addEventListener("click", function () {
+              if (!window.confirm('"' + entry.name + '" ka saved login khatam kar dun? Entry rahegi, dobara login karna hoga.')) return;
+              api("/api/login-saver/entries/" + entry.id + "/clear-session", { method: "POST" })
+                .then(loadEntries)
+                .catch(function (e) { window.alert(e.message); });
+            });
+            var delBtn = el("button", BTN_RED, "Delete");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", function () {
+              if (!window.confirm('"' + entry.name + '" delete kar dun? Uska saved login bhi khatam ho jayega.')) return;
+              api("/api/login-saver/entries/" + entry.id, { method: "DELETE" })
+                .then(function () { if (editingId === entry.id) resetForm(); loadEntries(); })
+                .catch(function (e) { window.alert(e.message); });
+            });
+            card.appendChild(editBtn);
+            card.appendChild(logoutBtn);
+            card.appendChild(delBtn);
+          }
+          list.appendChild(card);
+        });
+      }
+      renderList();
+
+      saveBtn.addEventListener("click", function () {
+        var name = nameInput.value.trim();
+        var url = normUrl(urlInput.value);
+        if (!name) { formMsg.textContent = "Pehle naam likho."; nameInput.focus(); return; }
+        if (!url) { formMsg.textContent = "Sahi URL paste karo (jaise: example.com ya https://example.com)."; urlInput.focus(); return; }
+        var payload = { name: name, url: url, category: sec.id };
+        if (visSelect) {
+          payload.visibility = visSelect.value;
+          payload.sharedUserIds = [];
+          userChecks.querySelectorAll("input:checked").forEach(function (cb) {
+            payload.sharedUserIds.push(Number(cb.value));
+          });
+          if (payload.visibility === "selected" && !payload.sharedUserIds.length) {
+            formMsg.textContent = "Pehle wo users chuno jin ko ye entry dikhani hai.";
+            return;
+          }
+        }
+        saveBtn.disabled = true;
+        var req = editingId
+          ? api("/api/login-saver/entries/" + editingId, { method: "PUT", body: JSON.stringify(payload) })
+          : api("/api/login-saver/entries", { method: "POST", body: JSON.stringify(payload) });
+        req.then(function () { resetForm(); return loadEntries(); })
+          .catch(function (e) { formMsg.textContent = e.message; })
+          .then(function () { saveBtn.disabled = false; });
+      });
+      [nameInput, urlInput].forEach(function (inp) {
+        inp.addEventListener("keydown", function (e) { if (e.key === "Enter") saveBtn.click(); });
       });
     }
 
@@ -230,11 +508,11 @@
       return api("/api/login-saver/entries")
         .then(function (data) {
           entriesCache = data.entries || [];
-          renderList();
+          renderBody();
         })
         .catch(function (e) {
-          list.innerHTML = "";
-          list.appendChild(el("p", "color:#ffcc00;font-size:14px;",
+          body.innerHTML = "";
+          body.appendChild(el("p", "color:#ffcc00;font-size:14px;",
             "Saved logins load nahi hue: " + e.message + " — page refresh karke dobara try karo."));
         });
     }
@@ -257,23 +535,6 @@
       } catch (e) { return Promise.resolve(); }
     }
 
-    saveBtn.addEventListener("click", function () {
-      var name = nameInput.value.trim();
-      var url = normUrl(urlInput.value);
-      if (!name) { formMsg.textContent = "Pehle naam likho."; nameInput.focus(); return; }
-      if (!url) { formMsg.textContent = "Sahi URL paste karo (jaise: example.com ya https://example.com)."; urlInput.focus(); return; }
-      saveBtn.disabled = true;
-      var req = editingId
-        ? api("/api/login-saver/entries/" + editingId, { method: "PUT", body: JSON.stringify({ name: name, url: url }) })
-        : api("/api/login-saver/entries", { method: "POST", body: JSON.stringify({ name: name, url: url }) });
-      req.then(function () { resetForm(); return loadEntries(); })
-        .catch(function (e) { formMsg.textContent = e.message; })
-        .then(function () { saveBtn.disabled = false; });
-    });
-    [nameInput, urlInput].forEach(function (inp) {
-      inp.addEventListener("keydown", function (e) { if (e.key === "Enter") saveBtn.click(); });
-    });
-
     /* ---------- in-panel viewer ---------- */
     function openViewer(entry) {
       api("/api/login-saver/session", { method: "POST" })
@@ -290,21 +551,35 @@
       var bar = el("div", "display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px;border-bottom:1px solid #2a2a2a;background:#0b0b0b;");
       var backBtn = el("button", BTN2, "← Saved Logins");
       backBtn.type = "button";
-      var title = el("div", "flex:1;min-width:140px;font-weight:800;font-size:16px;word-break:break-word;", entry.name);
+      var title = el("div", "flex:1;min-width:110px;font-weight:800;font-size:16px;word-break:break-word;", entry.name);
       var reloadBtn = el("button", BTN2, "↻ Reload");
       reloadBtn.type = "button";
       var chromeBtn = el("button", BTN2, "Chrome mein kholo");
       chromeBtn.type = "button";
-      var logoutBtn = el("button", BTN2, "Logout");
-      logoutBtn.type = "button";
-      var delBtn = el("button", BTN_RED, "Delete");
-      delBtn.type = "button";
       bar.appendChild(backBtn);
       bar.appendChild(title);
       bar.appendChild(reloadBtn);
       bar.appendChild(chromeBtn);
-      bar.appendChild(logoutBtn);
-      bar.appendChild(delBtn);
+      if (entry.mine || (meCache && meCache.isAdmin)) {
+        var logoutBtn = el("button", BTN2, "Logout");
+        logoutBtn.type = "button";
+        var delBtn = el("button", BTN_RED, "Delete");
+        delBtn.type = "button";
+        bar.appendChild(logoutBtn);
+        bar.appendChild(delBtn);
+        logoutBtn.addEventListener("click", function () {
+          if (!window.confirm('"' + entry.name + '" ka saved login khatam kar dun?')) return;
+          api("/api/login-saver/entries/" + entry.id + "/clear-session", { method: "POST" })
+            .then(function () { frame.src = entry.openPath; loadEntries(); })
+            .catch(function (e) { window.alert(e.message); });
+        });
+        delBtn.addEventListener("click", function () {
+          if (!window.confirm('"' + entry.name + '" delete kar dun? Uska saved login bhi khatam ho jayega.')) return;
+          api("/api/login-saver/entries/" + entry.id, { method: "DELETE" })
+            .then(function () { viewer.remove(); loadEntries(); })
+            .catch(function (e) { window.alert(e.message); });
+        });
+      }
       viewer.appendChild(bar);
 
       var hint = el("div", "padding:8px 12px;font-size:12px;opacity:.85;background:#0b0b0b;border-bottom:1px solid #1c1c1c;",
@@ -332,25 +607,16 @@
       chromeBtn.addEventListener("click", function () {
         window.open(entry.url, "_blank", "noopener");
       });
-      logoutBtn.addEventListener("click", function () {
-        if (!window.confirm('"' + entry.name + '" ka saved login khatam kar dun?')) return;
-        api("/api/login-saver/entries/" + entry.id + "/clear-session", { method: "POST" })
-          .then(function () { frame.src = entry.openPath; loadEntries(); })
-          .catch(function (e) { window.alert(e.message); });
-      });
-      delBtn.addEventListener("click", function () {
-        if (!window.confirm('"' + entry.name + '" delete kar dun? Uska saved login bhi khatam ho jayega.')) return;
-        api("/api/login-saver/entries/" + entry.id, { method: "DELETE" })
-          .then(function () { viewer.remove(); loadEntries(); })
-          .catch(function (e) { window.alert(e.message); });
-      });
     }
 
-    document.body.appendChild(page);
-    importLocalOnce().then(loadEntries);
+    api("/api/login-saver/me")
+      .then(function (me) { meCache = me; })
+      .catch(function () { meCache = { isAdmin: false, users: [] }; })
+      .then(importLocalOnce)
+      .then(loadEntries);
   }
 
-  function tick() { injectNav(); renderPage(); }
+  function tick() { injectNav(); injectMobileNav(); renderPage(); }
   function start() {
     tick();
     new MutationObserver(function () { tick(); })
