@@ -1,7 +1,7 @@
 /* BOOT Safety quantity settings (views only; stored quantities are never rewritten):
    1) "+100 Views Quantity (below 100)": views 1-99 -> +100 (16->116, 54->154), 100+ unchanged.
-   2) "Zero Views -> 100": views exactly 0 -> 100.
-   The two toggles are independent; both ON: 0->100 (not 200), 1-99->+100, 100+ unchanged.
+   2) "Zero Views -> 100": views 0 or empty (null/undefined/""/"-"/"--", shown as dash/dash) -> 100.
+   The two toggles are independent; both ON: 0/empty->100 (not 200), 1-99->+100, 100+ unchanged.
    Likes/comments/reposts/shares/saves are never changed. OFF = exactly as before. */
 (function () {
   if (window.__bootSafetyInstalled) return;
@@ -60,7 +60,7 @@
       '<div id="boot-safety-quantity-status" style="margin-top:8px;opacity:.85;font-size:13px">Loading...</div>' +
       '<label style="display:flex;gap:10px;align-items:center;margin-top:14px;cursor:pointer">' +
         '<input type="checkbox" id="boot-safety-zero-views-toggle" style="width:20px;height:20px">' +
-        '<span><b>Zero Views \u2192 100</b> - views only: when ON, views quantity exactly 0 automatically becomes 100 in slots, order history and order placement. Views 1-99 and 100+ are not changed by this toggle, and likes, comments, reposts, shares and saves are never changed (including when they are 0). When OFF, 0 views stays 0.</span>' +
+        '<span><b>Zero Views \u2192 100</b> - views only: when ON, views quantity 0 or completely empty (shown as - / -- in slots and order history, including already-placed orders) automatically becomes 100 in slots, order history and order placement. Views 1-99 and 100+ are not changed by this toggle, and likes, comments, reposts, shares and saves are never changed (including when they are 0 or empty). When OFF, 0/empty views stays exactly as stored.</span>' +
       '</label>' +
       '<div id="boot-safety-zero-views-status" style="margin-top:8px;opacity:.85;font-size:13px">Loading...</div>';
     main.insertBefore(card, main.firstChild);
@@ -75,7 +75,7 @@
         st.textContent = on ? "ON - views 1-99 show +100." : "OFF - quantities show exactly as before.";
         var zon = rows.some(function (r) { return r && r.bootZeroViewsTo100; });
         zg.checked = !!zon;
-        zs.textContent = zon ? "ON - 0 views shows/places as 100." : "OFF - 0 views stays 0.";
+        zs.textContent = zon ? "ON - 0/empty views shows/places as 100." : "OFF - 0/empty views stays exactly as stored.";
       });
     tg.addEventListener("change", function () {
       save("bootQuantityBoost", tg.checked, tg, st,
@@ -84,8 +84,8 @@
     });
     zg.addEventListener("change", function () {
       save("bootZeroViewsTo100", zg.checked, zg, zs,
-        "ON - 0 views now shows/places as 100 in orders and history. Reload history to see it.",
-        "OFF - 0 views stays 0.");
+        "ON - 0/empty views now shows/places as 100 in orders and history. Reload history to see it.",
+        "OFF - 0/empty views stays exactly as stored.");
     });
   }
   function start() {
