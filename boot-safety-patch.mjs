@@ -52,7 +52,7 @@ export function applyBootSafetyPatch(src) {
   //    not sent (so saving one toggle never resets the other).
   bootPatch(
     "settings-handler",
-    /bootQuantityBoost:\s*typeof body\.bootQuantityBoost === "boolean" \? body\.bootQuantityBoost : [^,}\]]+/,
+    /bootQuantityBoost:\s*typeof\s+body\.bootQuantityBoost\s*===\s*"boolean"\s*\?\s*body\.bootQuantityBoost\s*:\s*[^,}\]]+/,
     (m) =>
       m +
       ', bootZeroViewsTo100: typeof body.bootZeroViewsTo100 === "boolean" ? body.bootZeroViewsTo100 : (config2.bootZeroViewsTo100 ?? false)'
