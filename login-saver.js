@@ -467,28 +467,29 @@
     function showViewer(entry) {
       var old = document.getElementById("a4-login-saver-viewer");
       if (old) old.remove();
-      var viewer = el("div", "position:fixed;inset:0;z-index:9500;display:flex;flex-direction:column;background:#050505;color:#f5f5f5;font-family:inherit;");
+      /* Mobile: website full screen top-to-bottom, header minimized to a
+         back arrow + one small options button. Desktop: unchanged. */
+      var mq = window.matchMedia("(max-width:820px)");
+      var isMobile = mq.matches;
+      var viewer = el("div", "position:fixed;inset:0;z-index:9500;display:flex;flex-direction:column;background:#050505;color:#f5f5f5;font-family:inherit;" +
+        (isMobile ? "height:100dvh;" : ""));
       viewer.id = "a4-login-saver-viewer";
+      viewer.setAttribute("data-mobile", isMobile ? "1" : "0");
 
-      var bar = el("div", "display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px;border-bottom:1px solid #2a2a2a;background:#0b0b0b;");
       var backBtn = el("button", BTN2, "← Saved Logins");
       backBtn.type = "button";
+      backBtn.id = "a4-viewer-back";
       var title = el("div", "flex:1;min-width:110px;font-weight:800;font-size:16px;word-break:break-word;", entry.name);
       var reloadBtn = el("button", BTN2, "↻ Reload");
       reloadBtn.type = "button";
       var chromeBtn = el("button", BTN2, "Chrome mein kholo");
       chromeBtn.type = "button";
-      bar.appendChild(backBtn);
-      bar.appendChild(title);
-      bar.appendChild(reloadBtn);
-      bar.appendChild(chromeBtn);
+      var logoutBtn = null, delBtn = null;
       if (entry.mine || (meCache && meCache.isAdmin)) {
-        var logoutBtn = el("button", BTN2, "Logout");
+        logoutBtn = el("button", BTN2, "Logout");
         logoutBtn.type = "button";
-        var delBtn = el("button", BTN_RED, "Delete");
+        delBtn = el("button", BTN_RED, "Delete");
         delBtn.type = "button";
-        bar.appendChild(logoutBtn);
-        bar.appendChild(delBtn);
         logoutBtn.addEventListener("click", function () {
           if (!window.confirm('"' + entry.name + '" ka saved login khatam kar dun?')) return;
           api("/api/login-saver/entries/" + entry.id + "/clear-session", { method: "POST" })
@@ -502,11 +503,8 @@
             .catch(function (e) { window.alert(e.message); });
         });
       }
-      viewer.appendChild(bar);
-
       var hint = el("div", "padding:8px 12px;font-size:12px;opacity:.85;background:#0b0b0b;border-bottom:1px solid #1c1c1c;",
         "Ye website panel ke andar khuli hai. Login kar do — is entry mein permanent save rahega. Agar page blank aaye ya login na ho to “Chrome mein kholo” dabao.");
-      viewer.appendChild(hint);
 
       var frame = document.createElement("iframe");
       frame.src = entry.openPath;
@@ -516,8 +514,71 @@
         "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-presentation");
       frame.setAttribute("allow", "camera; microphone; clipboard-read; clipboard-write; fullscreen; autoplay; encrypted-media; picture-in-picture");
       frame.setAttribute("referrerpolicy", "same-origin");
-      viewer.appendChild(frame);
+
+      if (!isMobile) {
+        var bar = el("div", "display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px;border-bottom:1px solid #2a2a2a;background:#0b0b0b;");
+        bar.appendChild(backBtn);
+        bar.appendChild(title);
+        bar.appendChild(reloadBtn);
+        bar.appendChild(chromeBtn);
+        if (logoutBtn) { bar.appendChild(logoutBtn); bar.appendChild(delBtn); }
+        viewer.appendChild(bar);
+        viewer.appendChild(hint);
+        viewer.appendChild(frame);
+      } else {
+        frame.style.cssText = "position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;";
+        viewer.appendChild(frame);
+
+        var FLOAT = "width:42px;height:42px;flex:none;border-radius:50%;border:1px solid rgba(255,255,255,.35);" +
+          "background:rgba(0,0,0,.55);color:#fff;font-size:20px;font-weight:800;cursor:pointer;" +
+          "display:flex;align-items:center;justify-content:center;padding:0;line-height:1;";
+        backBtn.textContent = "←";
+        backBtn.style.cssText = FLOAT;
+        backBtn.title = "Saved Logins";
+        backBtn.setAttribute("aria-label", "Back to Saved Logins");
+        var toggleBtn = el("button", FLOAT, "⋮");
+        toggleBtn.type = "button";
+        toggleBtn.id = "a4-viewer-toggle";
+        toggleBtn.title = "Options";
+        toggleBtn.setAttribute("aria-label", "Options");
+        toggleBtn.setAttribute("aria-expanded", "false");
+
+        var controls = el("div",
+          "position:absolute;top:calc(env(safe-area-inset-top,0px) + 8px);left:8px;z-index:3;display:flex;gap:8px;");
+        controls.appendChild(backBtn);
+        controls.appendChild(toggleBtn);
+        viewer.appendChild(controls);
+
+        var options = el("div",
+          "position:absolute;top:calc(env(safe-area-inset-top,0px) + 58px);left:8px;right:8px;max-width:340px;z-index:3;" +
+          "display:none;flex-direction:column;gap:8px;padding:14px;border:1px solid #2a2a2a;border-radius:14px;" +
+          "background:rgba(11,11,11,.97);box-shadow:0 12px 32px rgba(0,0,0,.55);");
+        options.id = "a4-viewer-options";
+        title.style.cssText = "font-weight:800;font-size:16px;word-break:break-word;";
+        hint.style.cssText = "font-size:12px;opacity:.85;line-height:1.5;";
+        [reloadBtn, chromeBtn, logoutBtn, delBtn].forEach(function (b) {
+          if (b) b.style.cssText += "width:100%;text-align:center;";
+        });
+        options.appendChild(title);
+        options.appendChild(hint);
+        options.appendChild(reloadBtn);
+        options.appendChild(chromeBtn);
+        if (logoutBtn) { options.appendChild(logoutBtn); options.appendChild(delBtn); }
+        viewer.appendChild(options);
+
+        toggleBtn.addEventListener("click", function () {
+          var open = options.style.display !== "flex";
+          options.style.display = open ? "flex" : "none";
+          toggleBtn.textContent = open ? "✕" : "⋮";
+          toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        });
+      }
       document.body.appendChild(viewer);
+      /* rotate/resize across the breakpoint: re-render in the right layout */
+      var onMq = function () {
+        if (document.getElementById("a4-login-saver-viewer") === viewer) showViewer(entry);
+      };
+      if (mq.addEventListener) mq.addEventListener("change", onMq, { once: true });
 
       backBtn.addEventListener("click", function () {
         viewer.remove();
