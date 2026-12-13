@@ -515,6 +515,25 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     return f;
   }
   const pendingReturns = new Map(); // entryId|domain -> {returnUrl, exp}
+  // Connect links: origin entry (e.g. Content Rewards) <-> chosen saved
+  // entry (e.g. Instagram). Per user spec the authorize link must open
+  // INSIDE the chosen saved entry, where that login/session is saved —
+  // not copied into the origin entry's jar. The authorize leg therefore
+  // runs under the chosen entry (its cookies/localStorage, new IG
+  // cookies saved back to it), and when Instagram redirects back to the
+  // origin site (OAuth callback) we switch back under the origin entry
+  // so the callback carries the origin session. Jars never pollute.
+  const connectLinks = new Map(); // `${originId}|${domain}` -> link
+  function liveLink(l) { return l && l.exp > Date.now() ? l : null; }
+  function linkForOrigin(originId, domain) {
+    return liveLink(connectLinks.get(flowKey(originId, domain)));
+  }
+  function linkForChosen(chosenId) {
+    for (const l of connectLinks.values()) {
+      if (l.chosenId === chosenId && liveLink(l)) return l;
+    }
+    return null;
+  }
   function startFlow(entryId, domain) {
     const p = pendingReturns.get(flowKey(entryId, domain));
     connectFlows.set(flowKey(entryId, domain), {
@@ -1225,7 +1244,7 @@ try{if(C.returnBanner){var showBanner=function(){try{
       /\/logging(_client_events)?(\/|$)/.test(target.pathname);
   }
   const igGate = { active: 0, queue: [], lastStart: 0,
-    cooldownUntil: 0, consec429: 0, last429At: 0, probe: false };
+    cooldownUntil: 0, consec429: 0, last429At: 0, lastProbeAt: 0, probe: false };
   const IG_MAX_CONCURRENT = 6;
   function igPump() {
     while (igGate.active < IG_MAX_CONCURRENT && igGate.queue.length) {
@@ -1267,6 +1286,9 @@ try{if(C.returnBanner){var showBanner=function(){try{
     if (now - igGate.last429At < 5000 && igGate.cooldownUntil > now) {
       return Math.ceil((igGate.cooldownUntil - now) / 1000);
     }
+    // Old 429s must not punish forever: after 15 quiet minutes the
+    // escalation ladder resets.
+    if (now - igGate.last429At > 15 * 60 * 1000) igGate.consec429 = 0;
     igGate.last429At = now;
     igGate.consec429++;
     const raw = String((headers || {})["retry-after"] || "").trim();
@@ -1278,9 +1300,12 @@ try{if(C.returnBanner){var showBanner=function(){try{
     if (!Number.isFinite(secs) || secs <= 0) {
       secs = [60, 120, 300, 600][Math.min(igGate.consec429 - 1, 3)];
     }
-    secs = Math.min(900, Math.max(Number(process.env.LOGIN_SAVER_IG_COOLDOWN_MIN_S || 30), secs));
+    secs = Math.min(300, Math.max(Number(process.env.LOGIN_SAVER_IG_COOLDOWN_MIN_S || 30), secs));
     igGate.cooldownUntil = Math.max(igGate.cooldownUntil, now + secs * 1000);
     return Math.ceil((igGate.cooldownUntil - now) / 1000);
+  }
+  function explicitProbeMs() {
+    return Math.max(1000, Number(process.env.LOGIN_SAVER_IG_EXPLICIT_PROBE_MS || 45000));
   }
   function igCooldownRemaining() {
     return Math.max(0, Math.ceil((igGate.cooldownUntil - Date.now()) / 1000));
@@ -1306,7 +1331,7 @@ ${opts.ig ? `<p style="color:#999;line-height:1.6;font-size:14px">Agar ye baar b
 var secs=${secs}, key="__ls_rl_"+location.pathname;
 var tries=0; try{tries=parseInt(sessionStorage.getItem(key)||"0",10)||0;}catch(e){}
 var cd=document.getElementById("cd"), btn=document.getElementById("retry");
-function go(){try{sessionStorage.setItem(key,String(tries+1));}catch(e){} location.reload();}
+function go(){try{sessionStorage.setItem(key,String(tries+1));}catch(e){} var u=new URL(location.href);u.searchParams.set("__ls_explicit","1");location.href=u.toString();}
 btn.onclick=go;
 if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
  cd.textContent=left+" second mein khud dobara try hoga…";
@@ -1317,7 +1342,7 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
 </script></body></html>`;
   }
 
-  async function proxyRequest(req, res, entry, target, sig, returnBanner) {
+  async function proxyRequest(req, res, entry, target, sig, returnBanner, opts = {}) {
     const ig = isIgHost(target.hostname);
     const isDocument = req.method === "GET" &&
       (req.headers["sec-fetch-dest"] === "document" ||
@@ -1334,12 +1359,21 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
       (() => { const h = staticCache.get(target.href); return h && h.exp > Date.now(); })();
     if (ig && !cacheHit && !isIgCdn(target.hostname)) {
       const remaining = igCooldownRemaining();
-      if (remaining > 0) {
+      // Explicit user attempt (just picked a saved account, or pressed
+      // "Dobara try karo"): allow ONE authorize document probe if the
+      // last 429 / last probe was a while ago, instead of making him
+      // stare at a long countdown. Still zero hammering: at most one
+      // probe per 45s, and a fresh 429 re-arms the cooldown.
+      const nowMs = Date.now();
+      const explicitProbe = opts.explicit && isDocument && remaining > 0 &&
+        nowMs - igGate.last429At >= explicitProbeMs() && nowMs - igGate.lastProbeAt >= explicitProbeMs();
+      if (explicitProbe) igGate.lastProbeAt = nowMs;
+      if (remaining > 0 && !explicitProbe) {
         // Cooldown: do NOT hit Instagram. Clicking/reloading here can
         // never extend Instagram's limit.
         req.resume();
         if (isDocument) {
-          const page = rateLimitPage(429, remaining + 2, { cooldown: true, ig: true });
+          const page = rateLimitPage(429, (opts.explicit && isDocument ? Math.min(remaining, Math.max(5, Math.ceil((explicitProbeMs() - (Date.now() - igGate.last429At)) / 1000))) : remaining) + 2, { cooldown: true, ig: true });
           res.writeHead(200, {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
@@ -1400,8 +1434,10 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
           : /graphql|api/.test(target.pathname) ? 5 : 1;
         const spacing = isDocument ? 50
           : (isIgCdn(target.hostname) || cacheablePath) ? 15 : 120;
-        if (isDocument && igGate.consec429 > 0 && igCooldownRemaining() === 0) {
+        if (isDocument && igGate.consec429 > 0 &&
+            (igCooldownRemaining() === 0 || opts.explicit)) {
           igGate.probe = true; myProbe = true;
+          if (opts.explicit) igGate.lastProbeAt = Date.now();
         }
         release = await igAcquire(priority, spacing);
       }
@@ -1514,7 +1550,7 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
             (req.headers["sec-fetch-dest"] === "document" ||
              String(req.headers.accept || "").includes("text/html"));
           const igTarget = isIgHost(target.hostname);
-          if (igTarget && pres.statusCode === 429) igRecord429(pres.headers);
+          if (igTarget && pres.statusCode === 429 && isDocument) igRecord429(pres.headers);
           if (igTarget && isDocument && pres.statusCode < 400) {
             igGate.consec429 = 0; igGate.cooldownUntil = 0;
           }
@@ -1681,15 +1717,17 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
   /* -------- saved-account picker for connect/OAuth redirects --------
      When a proxied page (e.g. Content Rewards Settings > Connects)
      navigates to a social connect domain, offer the user's saved
-     entries for that domain by name. Picking one copies that entry's
-     cookies/storage for the domain into the current entry's jar, then
-     continues the redirect chain inside the panel, so approval returns
-     to the originating site connected. No real account is touched
-     until the user picks it. */
+     entries for that domain by name. Picking one opens the authorize
+     link inside that saved entry (its own session), and the callback
+     back to the originating site switches back to the origin entry,
+     so approval returns connected. No real account is touched until
+     the user picks it. */
   const CONNECT_DOMAINS = ["instagram.com", "facebook.com", "tiktok.com",
     "youtube.com", "accounts.google.com", "x.com", "twitter.com",
     "discord.com", "twitch.tv", "spotify.com", "linkedin.com",
-    "snapchat.com", "pinterest.com"];
+    "snapchat.com", "pinterest.com",
+    ...String(process.env.LOGIN_SAVER_CONNECT_HOSTS || "")
+      .split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)];
   function connectDomain(host) {
     return CONNECT_DOMAINS.find((d) => host === d || host.endsWith("." + d)) || null;
   }
@@ -1707,7 +1745,10 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
         shared_user_ids: safeJson(r.shared_user_ids, []), cookies: safeJson(r.cookies, []) };
       if (await canAccess(userId, e)) accessible.push(e);
     }
+    const catForDomain = { "instagram.com": "instagram", "whop.com": "whop",
+      "contentrewards.com": "content-rewards" }[domain];
     return accessible.filter((e) => {
+      if (catForDomain && e.category === catForDomain) return true;
       try {
         const h = new URL(e.url).hostname;
         if (h === domain || h.endsWith("." + domain)) return true;
@@ -1716,7 +1757,8 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
         const d = String(c.domain || "").replace(/^\./, "");
         return d === domain || d.endsWith("." + domain) || domain.endsWith("." + d);
       });
-    });
+    }).map((e) => ({ ...e, hasSession: (e.cookies || []).some((c) =>
+      /^(sessionid|ds_user_id)$/.test(String(c.name || "")) && c.value) }));
   }
   function pickerPage({ entry, sig, target, domain, saved }) {
     const skip = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
@@ -1727,7 +1769,7 @@ if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
         <input type="hidden" name="current" value="${entry.id}">
         <input type="hidden" name="chosen" value="${e.id}">
         <input type="hidden" name="target" value="${escHtml(target.href)}">
-        <button type="submit">${escHtml(e.name)}</button>
+        <button type="submit">${escHtml(e.name)}<span style="display:block;font-size:13px;font-weight:400;color:#9ca3af;margin-top:4px">${e.hasSession ? "Login save hai — authorize isi saved login mein khulega" : "Is entry mein login save nahi lag raha — pehle is entry ko khol kar login karo"}</span></button>
       </form>`).join("");
     return `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1738,8 +1780,8 @@ margin:10px 0;padding:16px 18px;font-size:17px;font-weight:700;text-align:left;c
 border:1px solid #333;border-radius:14px;background:#161616;color:#fff}
 button:hover{background:#222}a{color:#7dd3fc}</style></head><body>
 <h2>${escHtml(domain)} account connect karo</h2>
-<p>Apna saved login chuno — yehi account connect hoga, panel ke andar hi.
-Login dobara nahi karna parega.</p>
+<p>Apna saved login chuno — authorize wala link usi saved login ke andar khulega
+aur Approve wahi aa jayega. Login dobara nahi karna parega.</p>
 ${buttons}
 <p><a href="${escHtml(skip)}">Saved account ke baghair continue karo (yahan login karna parega)</a></p>
 </body></html>`;
@@ -1982,23 +2024,42 @@ ${buttons}
         if (!chosen) { sendJson(res, 404, { error: "Saved entry nahi mili" }); return true; }
         const entry = pickAuth.entry;
         const domain = connectDomain(target.hostname) || target.hostname;
-        const keep = (entry.cookies || []).filter((c) => {
-          const d = String(c.domain || "").replace(/^\./, "");
-          return !(d === domain || d.endsWith("." + domain));
-        });
-        const copied = (chosen.cookies || []).filter((c) => {
-          const d = String(c.domain || "").replace(/^\./, "");
-          return d === domain || d.endsWith("." + domain) || domain.endsWith("." + d);
-        });
-        entry.cookies = [...keep, ...copied];
-        await saveJar(entry);
-        if (chosen.storage && chosen.storage[target.origin]) {
-          entry.storage = { ...(entry.storage || {}), [target.origin]: chosen.storage[target.origin] };
-          await saveStorage(entry);
+        // User spec: the authorize link opens INSIDE the chosen saved
+        // entry, where that login/session is saved. Do NOT copy its
+        // cookies into the origin entry (that polluted the origin jar
+        // and new IG cookies were saved to the wrong entry). Instead
+        // switch the viewer context to the chosen entry for the
+        // authorize leg; the proxy route switches back to the origin
+        // entry when Instagram redirects to the origin site (callback),
+        // so each leg carries its own entry's session.
+        let originHost = "", originOrigin = "";
+        try {
+          const ou = new URL(entry.url);
+          originHost = ou.hostname; originOrigin = ou.origin;
+        } catch {}
+        // Clean any connect-domain cookies copied into the origin jar
+        // by the old flow, so jars stay unpolluted from now on.
+        if (originHost !== domain && !originHost.endsWith("." + domain)) {
+          const cleaned = (entry.cookies || []).filter((c) => {
+            const d = String(c.domain || "").replace(/^\./, "");
+            return !(d === domain || d.endsWith("." + domain));
+          });
+          if (cleaned.length !== (entry.cookies || []).length) {
+            entry.cookies = cleaned;
+            await saveJar(entry).catch(() => {});
+          }
         }
+        const pend = pendingReturns.get(flowKey(entry.id, domain));
+        connectLinks.set(flowKey(entry.id, domain), {
+          originId: entry.id, chosenId: chosen.id, domain,
+          originHost, originOrigin, authorizeOrigin: target.origin,
+          returnUrl: pend && pend.exp > Date.now() ? pend.returnUrl : null,
+          createdAt: Date.now(), exp: Date.now() + 30 * 60 * 1000,
+        });
         startFlow(entry.id, domain);
-        const sig = body.get("sig");
-        const dest = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
+        startFlow(chosen.id, domain);
+        const chosenSig = makeSig(pickAuth.userId, chosen.id);
+        const dest = proxyPrefix(chosen.id, target.origin, chosenSig) + target.pathname +
           (target.search ? target.search + "&" : "?") + "__ls_pick=done" + target.hash;
         res.writeHead(302, { location: dest, "cache-control": "no-store" });
         res.end();
@@ -2016,6 +2077,9 @@ ${buttons}
         const sig = sigAuth ? sigAuth.sig : makeSig(userId, entry.id);
         const pickMark = target.searchParams.get("__ls_pick");
         if (pickMark) target.searchParams.delete("__ls_pick");
+        const explicitMark = target.searchParams.get("__ls_explicit");
+        if (explicitMark) target.searchParams.delete("__ls_explicit");
+        const explicitAttempt = pickMark === "done" || !!explicitMark;
         // Connect redirect intercept: document navigation to a social
         // connect domain different from this entry's own site.
         const domain = connectDomain(target.hostname);
@@ -2024,6 +2088,44 @@ ${buttons}
         const isDoc = ["iframe", "document", ""].includes(String(req.headers["sec-fetch-dest"] || "")) &&
           String(req.headers.accept || "").includes("text/html");
         if (pickMark && domain) startFlow(entry.id, domain); // skip link
+        // Connect context switches (see connectLinks): authorize leg
+        // runs inside the chosen saved entry; the callback leg back to
+        // the origin site runs inside the origin entry, so each request
+        // carries that entry's own saved session and jars stay clean.
+        if (isDoc && req.method === "GET") {
+          const asChosen = linkForChosen(entry.id);
+          const backToOrigin = asChosen && target.origin !== asChosen.authorizeOrigin &&
+            (target.origin === asChosen.originOrigin ||
+             (asChosen.originHost && asChosen.originHost !== asChosen.domain &&
+              (target.hostname === asChosen.originHost ||
+               target.hostname.endsWith("." + asChosen.originHost.replace(/^www\./, "")))));
+          if (backToOrigin) {
+            connectFlows.set(flowKey(asChosen.originId, asChosen.domain), {
+              exp: Date.now() + 30 * 60 * 1000,
+              returnUrl: asChosen.returnUrl, returned: false,
+            });
+            const dest = proxyPrefix(asChosen.originId, target.origin,
+              makeSig(userId, asChosen.originId)) + target.pathname + target.search + target.hash;
+            res.writeHead(302, { location: dest, "cache-control": "no-store" });
+            res.end();
+            return true;
+          }
+          const asOrigin = domain ? linkForOrigin(entry.id, domain) : null;
+          if (asOrigin && target.origin !== asOrigin.originOrigin &&
+              Date.now() - asOrigin.createdAt < 5 * 60 * 1000) {
+            // Origin site bounced straight back to the connect domain
+            // during the same attempt: go into the chosen saved entry
+            // again instead of authorize under the origin entry. After
+            // 5 minutes the picker shows again so he can choose any
+            // saved login afresh.
+            const dest = proxyPrefix(asOrigin.chosenId, target.origin,
+              makeSig(userId, asOrigin.chosenId)) + target.pathname +
+              (target.search ? target.search + "&" : "?") + "__ls_pick=done" + target.hash;
+            res.writeHead(302, { location: dest, "cache-control": "no-store" });
+            res.end();
+            return true;
+          }
+        }
         // In-flow navigations (referer already on the connect domain, e.g.
         // Instagram authorize -> login -> approve redirects) must never
         // re-show the picker.
@@ -2071,7 +2173,7 @@ ${buttons}
             }
           }
         }
-        await proxyRequest(req, res, entry, target, sig, returnBanner);
+        await proxyRequest(req, res, entry, target, sig, returnBanner, { explicit: explicitAttempt });
         return true;
       }
 
