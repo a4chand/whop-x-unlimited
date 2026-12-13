@@ -1086,8 +1086,38 @@ try{if(C.returnBanner){var showBanner=function(){try{
     delete headers.connection;
     delete headers.authorization; // panel credential never leaves
     delete headers.cookie; // replaced with this entry's jar only
+    // Never leak the panel platform's forwarding headers upstream: sites
+    // with bot/rate defenses (Instagram) see a datacenter IP plus a
+    // forwarded-for chain that changes per user — a strong bot signal
+    // that helps trigger 429s on the shared egress IP.
+    for (const k of Object.keys(headers)) {
+      if (k.startsWith("x-forwarded-") || k.startsWith("cf-") ||
+          k.startsWith("x-railway-") || k.startsWith("x-vercel-") ||
+          k === "x-real-ip" || k === "forwarded" || k === "via" ||
+          k === "true-client-ip") delete headers[k];
+    }
     headers["accept-encoding"] = "gzip, deflate, br"; // decoded below for rewriting
     if (!headers["accept-language"]) headers["accept-language"] = "en-US,en;q=0.9";
+    // Align client hints with the real UA when the browser didn't send
+    // them (some in-app WebViews omit sec-ch-ua); a UA/hints mismatch is
+    // another bot signal. Only synthesised from the UA itself.
+    const ua = String(headers["user-agent"] || "");
+    const chromeVer = ua.match(/Chrome\/(\d+)/);
+    if (chromeVer && !headers["sec-ch-ua"]) {
+      headers["sec-ch-ua"] = `"Chromium";v="${chromeVer[1]}", "Google Chrome";v="${chromeVer[1]}", "Not-A.Brand";v="99"`;
+      headers["sec-ch-ua-mobile"] = /Mobile|Android/.test(ua) ? "?1" : "?0";
+      headers["sec-ch-ua-platform"] = /Android/.test(ua) ? '"Android"'
+        : /Windows/.test(ua) ? '"Windows"'
+        : /Macintosh/.test(ua) ? '"macOS"' : '"Linux"';
+    }
+    // Document navigations from the sandboxed iframe sometimes arrive
+    // without the sec-fetch-* set a normal Chrome navigation sends.
+    if (String(headers.accept || "").includes("text/html")) {
+      if (!headers["sec-fetch-dest"]) headers["sec-fetch-dest"] = "document";
+      if (!headers["sec-fetch-mode"]) headers["sec-fetch-mode"] = "navigate";
+      if (!headers["sec-fetch-user"]) headers["sec-fetch-user"] = "?1";
+      if (!headers["upgrade-insecure-requests"]) headers["upgrade-insecure-requests"] = "1";
+    }
     headers.host = target.host;
     const jar = jarCookieHeader(entry.cookies, target);
     if (jar) headers.cookie = jar;
@@ -1133,7 +1163,105 @@ try{if(C.returnBanner){var showBanner=function(){try{
     if (!Number.isFinite(secs) || secs <= 0) secs = 30;
     return Math.min(300, Math.max(10, secs));
   }
-  function rateLimitPage(status, secs) {
+  /* ---- Instagram traffic diet + shared cooldown ----
+     Every entry/user shares the panel server's single egress IP, and one
+     Instagram page load fans out into dozens of upstream requests
+     (document, JS chunks, GraphQL, logging/telemetry beacons, images).
+     That burst — plus the user clicking "Dobara try karo" — keeps
+     Instagram's 429 alive indefinitely. So for Instagram hosts only:
+       * telemetry/logging beacons are dropped locally (204, no upstream);
+       * upstream requests go through a global gate (concurrency cap +
+         start spacing, document/authorize first);
+       * identical in-flight asset GETs are deduped into one upstream hit;
+       * on a 429 a shared server-side cooldown starts: during it,
+         documents get the wait page and XHRs a local 429 WITHOUT hitting
+         Instagram at all, so clicking cannot extend the limit. After it
+         expires exactly one document probe goes through. */
+  const IG_EXTRA_HOSTS = new Set(String(process.env.LOGIN_SAVER_IG_HOSTS || "")
+    .split(",").map((h) => h.trim().toLowerCase()).filter(Boolean));
+  function isIgHost(host) {
+    host = String(host || "").toLowerCase();
+    return host === "instagram.com" || host.endsWith(".instagram.com") ||
+      host === "cdninstagram.com" || host.endsWith(".cdninstagram.com") ||
+      IG_EXTRA_HOSTS.has(host);
+  }
+  function isIgCdn(host) {
+    host = String(host || "").toLowerCase();
+    return host === "cdninstagram.com" || host.endsWith(".cdninstagram.com");
+  }
+  function isIgTelemetry(target) {
+    const host = target.hostname.toLowerCase();
+    if (host === "facebook.com" || host.endsWith(".facebook.com")) {
+      return /^\/tr(\/|$)/.test(target.pathname); // Meta pixel
+    }
+    if (!isIgHost(host) || isIgCdn(host)) return false;
+    return /^\/(ajax\/bz|logging|logging_client_events|beacon|pixel)(\/|$)/.test(target.pathname) ||
+      /\/logging(_client_events)?(\/|$)/.test(target.pathname);
+  }
+  const igGate = { active: 0, queue: [], lastStart: 0,
+    cooldownUntil: 0, consec429: 0, last429At: 0, probe: false };
+  const IG_MAX_CONCURRENT = 6;
+  function igPump() {
+    while (igGate.active < IG_MAX_CONCURRENT && igGate.queue.length) {
+      const item = igGate.queue.shift();
+      if (item.done) continue;
+      item.done = true;
+      const wait = Math.max(0, igGate.lastStart + item.spacing - Date.now());
+      igGate.active++;
+      igGate.lastStart = Date.now() + wait;
+      let released = false;
+      const release = () => {
+        if (released) return; released = true;
+        igGate.active = Math.max(0, igGate.active - 1);
+        igPump();
+      };
+      // Never let a long stream hold a slot forever.
+      setTimeout(release, 30000).unref?.();
+      if (wait > 0) setTimeout(() => item.resolve(release), wait);
+      else item.resolve(release);
+    }
+  }
+  function igAcquire(priority, spacing) {
+    return new Promise((resolve) => {
+      const item = { priority, spacing, resolve, done: false };
+      const at = igGate.queue.findIndex((q) => q.priority < priority);
+      if (at === -1) igGate.queue.push(item); else igGate.queue.splice(at, 0, item);
+      // Queue is a diet, not a wall: after 25s go anyway rather than
+      // breaking the page.
+      setTimeout(() => {
+        if (!item.done) { item.done = true; resolve(() => {}); }
+      }, 25000).unref?.();
+      igPump();
+    });
+  }
+  function igRecord429(headers) {
+    const now = Date.now();
+    // A burst of in-flight 429s is one event, not many: don't let it
+    // escalate/extend the cooldown repeatedly.
+    if (now - igGate.last429At < 5000 && igGate.cooldownUntil > now) {
+      return Math.ceil((igGate.cooldownUntil - now) / 1000);
+    }
+    igGate.last429At = now;
+    igGate.consec429++;
+    const raw = String((headers || {})["retry-after"] || "").trim();
+    let secs = parseInt(raw, 10);
+    if (!Number.isFinite(secs) && raw) {
+      const t = Date.parse(raw);
+      if (Number.isFinite(t)) secs = Math.round((t - now) / 1000);
+    }
+    if (!Number.isFinite(secs) || secs <= 0) {
+      secs = [60, 120, 300, 600][Math.min(igGate.consec429 - 1, 3)];
+    }
+    secs = Math.min(900, Math.max(Number(process.env.LOGIN_SAVER_IG_COOLDOWN_MIN_S || 30), secs));
+    igGate.cooldownUntil = Math.max(igGate.cooldownUntil, now + secs * 1000);
+    return Math.ceil((igGate.cooldownUntil - now) / 1000);
+  }
+  function igCooldownRemaining() {
+    return Math.max(0, Math.ceil((igGate.cooldownUntil - Date.now()) / 1000));
+  }
+  const inFlightAssets = new Map(); // url -> Promise, dedupe identical GETs
+
+  function rateLimitPage(status, secs, opts = {}) {
     return `<!doctype html><html lang="ur"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Thodi der ruko</title></head>
@@ -1142,6 +1270,8 @@ try{if(C.returnBanner){var showBanner=function(){try{
 <h2 style="font-size:24px;margin:0 0 12px">Thodi der ruko bhai ⏳</h2>
 <p style="color:#ccc;line-height:1.6">Website ne abhi zyada requests ki wajah se thodi der ke liye rok lagayi hai (error ${status}).<br>
 Ghabrana nahi — tumhara login aur connect wala kaam save hai, kuch kharab nahi hua.</p>
+${opts.cooldown ? `<p style="color:#ccc;line-height:1.6">Rok khatam hone tak panel Instagram ko bilkul request nahi bhejega, taaki rok aur lambi na ho. Time pura hote hi ye page khud ek dafa try karega.</p>` : ""}
+${opts.ig ? `<p style="color:#999;line-height:1.6;font-size:14px">Agar ye baar baar aaye to ek dafa <b>Chrome</b> mein contentrewards.com khol kar wahi account login karo aur Settings &gt; Connects se Instagram connect kar lo. Connection account par save hota hai, is liye panel mein bhi connected dikhega. Panel wala connect bhi rok khatam hote hi khud try karega.</p>` : ""}
 <p id="cd" style="font-size:18px;font-weight:700;color:#00ff88"></p>
 <button id="retry" style="background:#00ff88;color:#000;font-weight:800;font-size:17px;border:0;border-radius:12px;padding:14px 28px;cursor:pointer">Dobara try karo</button>
 <p style="color:#888;font-size:13px;margin-top:16px">Baar baar click mat karo, is se rok aur lambi ho jati hai.</p>
@@ -1152,7 +1282,7 @@ var tries=0; try{tries=parseInt(sessionStorage.getItem(key)||"0",10)||0;}catch(e
 var cd=document.getElementById("cd"), btn=document.getElementById("retry");
 function go(){try{sessionStorage.setItem(key,String(tries+1));}catch(e){} location.reload();}
 btn.onclick=go;
-if(tries<2){var left=secs;
+if(${opts.cooldown ? "true" : "tries<2"}){var left=secs;
  cd.textContent=left+" second mein khud dobara try hoga…";
  var iv=setInterval(function(){left--;
    if(left<=0){clearInterval(iv);go();}
@@ -1161,7 +1291,103 @@ if(tries<2){var left=secs;
 </script></body></html>`;
   }
 
-  function proxyRequest(req, res, entry, target, sig, returnBanner) {
+  async function proxyRequest(req, res, entry, target, sig, returnBanner) {
+    const ig = isIgHost(target.hostname);
+    const isDocument = req.method === "GET" &&
+      (req.headers["sec-fetch-dest"] === "document" ||
+       String(req.headers.accept || "").includes("text/html"));
+    // Telemetry/logging beacons: answer locally, never burn rate budget.
+    if (isIgTelemetry(target)) {
+      req.resume();
+      res.writeHead(204, { "cache-control": "no-store" }); res.end();
+      return;
+    }
+    const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname)
+      || /\/rsrc\.php\//.test(target.pathname);
+    const cacheHit = req.method === "GET" && cacheablePath &&
+      (() => { const h = staticCache.get(target.href); return h && h.exp > Date.now(); })();
+    if (ig && !cacheHit && !isIgCdn(target.hostname)) {
+      const remaining = igCooldownRemaining();
+      if (remaining > 0) {
+        // Cooldown: do NOT hit Instagram. Clicking/reloading here can
+        // never extend Instagram's limit.
+        req.resume();
+        if (isDocument) {
+          const page = rateLimitPage(429, remaining + 2, { cooldown: true, ig: true });
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "retry-after": String(remaining),
+            "content-length": Buffer.byteLength(page),
+          });
+          res.end(page);
+        } else {
+          res.writeHead(429, {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "retry-after": String(remaining),
+          });
+          res.end(JSON.stringify({ error: "rate_limited_cooldown", retry_after: remaining }));
+        }
+        return;
+      }
+      if (isDocument && igGate.probe) {
+        // One probe at a time after a cooldown; others wait locally.
+        req.resume();
+        const page = rateLimitPage(429, 8, { cooldown: true, ig: true });
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": "8",
+          "content-length": Buffer.byteLength(page),
+        });
+        res.end(page);
+        return;
+      }
+    }
+    // Dedupe identical in-flight asset GETs (preload + script tag +
+    // retry often ask for the same chunk at once).
+    let dedupeDone = null;
+    if (req.method === "GET" && cacheablePath && !cacheHit) {
+      const existing = inFlightAssets.get(target.href);
+      if (existing) {
+        await Promise.race([existing,
+          new Promise((r) => setTimeout(r, 10000))]);
+        const hit = staticCache.get(target.href);
+        if (hit && hit.exp > Date.now()) {
+          return proxyRequestInner(req, res, entry, target, sig, returnBanner);
+        }
+      }
+      let resolveDedupe;
+      const p = new Promise((r) => { resolveDedupe = r; });
+      inFlightAssets.set(target.href, p);
+      dedupeDone = () => {
+        if (inFlightAssets.get(target.href) === p) inFlightAssets.delete(target.href);
+        resolveDedupe();
+      };
+    }
+    let release = null;
+    let myProbe = false;
+    try {
+      if (ig && !cacheHit) {
+        const priority = isDocument ? 10
+          : /graphql|api/.test(target.pathname) ? 5 : 1;
+        const spacing = isDocument ? 50
+          : (isIgCdn(target.hostname) || cacheablePath) ? 15 : 120;
+        if (isDocument && igGate.consec429 > 0 && igCooldownRemaining() === 0) {
+          igGate.probe = true; myProbe = true;
+        }
+        release = await igAcquire(priority, spacing);
+      }
+      await proxyRequestInner(req, res, entry, target, sig, returnBanner);
+    } finally {
+      if (release) release();
+      if (myProbe) igGate.probe = false;
+      if (dedupeDone) dedupeDone();
+    }
+  }
+
+  function proxyRequestInner(req, res, entry, target, sig, returnBanner) {
     // Static asset cache hit: public JS/CSS/fonts/images only (see store
     // conditions below). Served with this request's CORS headers.
     // Prefetch/prerender fan-out only burns the shared egress IP's rate
@@ -1261,10 +1487,18 @@ if(tries<2){var left=secs;
           const isDocument = req.method === "GET" &&
             (req.headers["sec-fetch-dest"] === "document" ||
              String(req.headers.accept || "").includes("text/html"));
+          const igTarget = isIgHost(target.hostname);
+          if (igTarget && pres.statusCode === 429) igRecord429(pres.headers);
+          if (igTarget && isDocument && pres.statusCode < 400) {
+            igGate.consec429 = 0; igGate.cooldownUntil = 0;
+          }
           if (isDocument && [429, 502, 503, 504].includes(pres.statusCode)) {
             pres.resume(); // drain + discard upstream error body
-            const secs = retryAfterSeconds(pres.headers);
-            const page = rateLimitPage(pres.statusCode, secs);
+            const secs = pres.statusCode === 429 && igTarget
+              ? igCooldownRemaining() + 2
+              : retryAfterSeconds(pres.headers);
+            const page = rateLimitPage(pres.statusCode, secs,
+              { cooldown: pres.statusCode === 429 && igTarget, ig: igTarget });
             res.writeHead(200, {
               "content-type": "text/html; charset=utf-8",
               "cache-control": "no-store",
@@ -1288,10 +1522,13 @@ if(tries<2){var left=secs;
             res.writeHead(pres.statusCode, out);
             // Tee cacheable public static assets into the in-memory cache.
             const cc = String(pres.headers["cache-control"] || "");
+            const igStatic = isIgHost(target.hostname) &&
+              (isIgCdn(target.hostname) || /\/rsrc\.php\//.test(target.pathname));
             const mayCache = req.method === "GET" && cacheablePath &&
               pres.statusCode === 200 &&
-              !/no-store|no-cache/i.test(cc) &&
-              (/immutable/i.test(cc) || (parseInt((cc.match(/max-age=(\d+)/) || [])[1] || "0", 10) >= 300));
+              !/no-store/i.test(cc) &&
+              (igStatic || (!/no-cache/i.test(cc) &&
+                (/immutable/i.test(cc) || (parseInt((cc.match(/max-age=(\d+)/) || [])[1] || "0", 10) >= 300))));
             if (mayCache) {
               const chunks = []; let size = 0;
               pres.on("data", (c) => { size += c.length; if (size <= 4 * 1024 * 1024) chunks.push(c); });
