@@ -77,11 +77,35 @@
   /* Panel renders the sidebar twice: desktop (hidden on mobile) and the
      mobile side drawer opened by the three-lines button. Inject the
      Login Saver link into EVERY copy, otherwise it never shows on mobile. */
+  function isSidebarNavAnchor(anchor) {
+    /* Sidebar links are labelled exactly "New Slots" / "History". The
+       Dashboard "Recent Campaigns" header also has a "View All" link to
+       /history — Login Saver must NOT be injected next to that one. */
+    var label = (anchor.textContent || "").trim();
+    return label === "New Slots" || label === "History";
+  }
+  function fixDashboardViewAll() {
+    /* Dashboard "Recent Campaigns" header link: label it
+       "View All History" (href /history = orders History, unchanged). */
+    document.querySelectorAll('a[href="/history"]').forEach(function (a) {
+      var label = (a.textContent || "").trim();
+      if (/^View All\b/.test(label) && label.indexOf("View All History") !== 0) {
+        a.textContent = "View All History \u2192";
+      }
+    });
+  }
   function injectNav() {
     if (!token()) return;
+    /* Remove any Login Saver link an older version injected in the wrong
+       place (e.g. next to the Dashboard "View All" link). */
+    document.querySelectorAll('a[data-a4-login-saver-nav="1"]').forEach(function (link) {
+      var prev = link.previousElementSibling;
+      if (!prev || prev.tagName !== "A" || !isSidebarNavAnchor(prev)) link.remove();
+    });
     var anchors = document.querySelectorAll('a[href="/slots-items"], a[href="/history"]');
     var doneParents = [];
     anchors.forEach(function (anchor) {
+      if (!isSidebarNavAnchor(anchor)) return;
       if (!anchor.parentNode || doneParents.indexOf(anchor.parentNode) !== -1) return;
       if (anchor.parentNode.querySelector('a[data-a4-login-saver-nav="1"]')) return;
       doneParents.push(anchor.parentNode);
@@ -604,7 +628,7 @@
       var stale = document.getElementById(id);
       if (stale) stale.remove();
     });
-    injectNav(); renderPage();
+    injectNav(); fixDashboardViewAll(); renderPage();
   }
   function start() {
     tick();
