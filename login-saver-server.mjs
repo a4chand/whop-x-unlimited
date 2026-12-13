@@ -923,16 +923,42 @@ function cleanUrl(u){try{u=String(u);
  if(/^https?:\\\/\\\//i.test(u)){var a=new URL(u);return a.pathname+a.search+a.hash;}
  return u;}catch(e){return u;}}
 ["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=cleanUrl(u);return o.apply(this,arguments);}catch(e){try{return o.call(this,s,t);}catch(e2){return undefined;}}};});
-document.addEventListener("submit",function(e){try{var f=e.target;if(f&&f.action)f.action=rw(f.action);}catch(err){}},true);
+document.addEventListener("submit",function(e){try{var f=e.target;if(f){if(f.target==="_blank"||f.target==="_new")f.target="_self";if(f.action)f.action=rw(f.action);}}catch(err){}},true);
 document.addEventListener("click",function(e){try{var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;
  if(a){var h=a.getAttribute("href");
-  if(h&&isConnect(h)&&(a.target==="_blank"||a.target==="_new")){e.preventDefault();location.href=rw(h);return;}
+  /* target=_blank is a popup: blocked/invisible in the mobile panel
+     WebView, so the click appears to do nothing. Navigate this iframe
+     through the proxy instead (connect links then hit the saved-account
+     picker / authorize / cooldown flow in-panel). */
+  if(h&&(a.target==="_blank"||a.target==="_new")&&!/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(h)){e.preventDefault();location.href=rw(h);return;}
   var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
 var CONNECT_HOSTS=["instagram.com","facebook.com","tiktok.com","youtube.com","accounts.google.com","x.com","twitter.com","discord.com","twitch.tv","spotify.com","linkedin.com","snapchat.com","pinterest.com"];
 function isConnect(u){try{var a=new URL(u,location.href);return CONNECT_HOSTS.some(function(d){return a.hostname===d||a.hostname.endsWith("."+d);});}catch(e){return false;}}
+/* Connect dialogs (Content Rewards "Open Instagram") use window.open:
+   commonly a blank popup opened synchronously, then popup.location set
+   to the authorize URL after an API call — or a same-site redirect URL.
+   The old shim only intercepted direct connect-host URLs, so the popup
+   escaped the sandboxed iframe: blocked/invisible in the mobile panel
+   app, dialog stuck, nothing opens automatically or manually. Route
+   every popup navigation into this iframe through the proxy and return
+   a fake window so caller code (location assignment, postMessage,
+   focus/close, closed polling) keeps working. */
+function fakeWindow(){function go(u){try{location.href=rw(String(u));}catch(e){}}
+ var loc={assign:go,replace:go,reload:function(){},toString:function(){return location.href;}};
+ Object.defineProperty(loc,"href",{configurable:true,get:function(){return location.href;},set:go});
+ var w={closed:false,opener:window,focus:function(){},blur:function(){},
+  postMessage:function(){},addEventListener:function(){},removeEventListener:function(){},
+  document:{write:function(){},writeln:function(){},open:function(){},close:function(){},title:""}};
+ w.close=function(){w.closed=true;};
+ Object.defineProperty(w,"location",{configurable:true,get:function(){return loc;},set:go});
+ w.window=w;w.self=w;w.top=w;w.parent=w;return w;}
 var wo=window.open;
-if(wo){window.open=function(u){try{if(u&&isConnect(String(u))){location.href=rw(String(u));return window;}
- if(u)arguments[0]=rw(String(u));}catch(e){}return wo.apply(this,arguments);};}
+if(wo){window.open=function(u){try{
+  var s=(u===undefined||u===null)?"":String(u);
+  if(!s||s==="about:blank")return fakeWindow();
+  if(/^(data:|blob:|javascript:|mailto:|tel:|sms:)/i.test(s))return wo.apply(this,arguments);
+  location.href=rw(s);return fakeWindow();
+ }catch(e){try{return wo.apply(this,arguments);}catch(e2){return fakeWindow();}}}};
 /* dynamic subresources: Next.js/Turbopack chunk loaders, lazy images etc.
    create elements and assign src/href — rewrite those assignments too,
    otherwise they hit the panel root (404) or escape the session. */
