@@ -1,0 +1,1032 @@
+// A4 Chand Multiple Login Saver — server side (additive, no bundle changes).
+//
+// Why a proxy: the user wants saved websites to open INSIDE the panel, with
+// each entry keeping its OWN login (same website added twice with two
+// different Gmails must show account 1 on entry 1 and account 2 on entry 2),
+// permanently, online, until he deletes the entry or logs out. A plain
+// iframe cannot do that (one shared browser session per site, and most sites
+// block framing), so each entry gets a server-side session:
+//   - entries + cookie jar + web-storage snapshot live in Postgres
+//     (table login_saver_entries, created IF NOT EXISTS), scoped to the
+//     signed-in panel user;
+//   - Open loads /api/login-saver/p/:id/<origin>/<path> in a sandboxed
+//     iframe inside the panel; this module forwards to the real site with
+//     that entry's cookies only, stores Set-Cookie back into that entry's
+//     jar, and rewrites URLs so navigation stays inside the panel.
+// Passwords/OTPs are never stored — only the session cookies the site sets.
+//
+// Auth matches the API bundle: Bearer token = base64url({userId,ts}) + "." +
+// base64url(HMAC-SHA256(SESSION_SECRET, payload)). For iframe navigation
+// (which cannot set Authorization) the client first POSTs
+// /api/login-saver/session with the Bearer token and gets an HttpOnly cookie
+// scoped to /api/login-saver holding the same token.
+//
+// No npm deps (repo has no package.json): Postgres is spoken directly over
+// the wire protocol (TLS + SCRAM-SHA-256 / MD5 / cleartext auth, simple
+// query protocol with rigorously escaped literals).
+
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import dns from "node:dns";
+import crypto from "node:crypto";
+
+/* ============================ Postgres client ============================ */
+
+function parseDbUrl(raw) {
+  const u = new URL(raw);
+  return {
+    user: decodeURIComponent(u.username || "postgres"),
+    password: decodeURIComponent(u.password || ""),
+    host: u.hostname,
+    port: Number(u.port || 5432),
+    database: decodeURIComponent(u.pathname.replace(/^\//, "")) || "postgres",
+    sslmode: (u.searchParams.get("sslmode") || "").toLowerCase(),
+  };
+}
+
+function escLit(v) {
+  if (v === null || v === undefined) return "NULL";
+  return "E'" + String(v).replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+}
+function escInt(v) {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n)) throw new Error("bad integer");
+  return String(n);
+}
+
+class PgClient {
+  constructor(cfg) {
+    this.cfg = cfg;
+    this.sock = null;
+    this.buf = Buffer.alloc(0);
+    this.waiters = [];
+    this.queue = Promise.resolve();
+    this.ready = null;
+  }
+
+  query(sql) {
+    const run = () => this._query(sql);
+    const p = this.queue.then(run, run);
+    this.queue = p.catch(() => {});
+    return p;
+  }
+
+  async _query(sql) {
+    await this._connect();
+    const rows = [];
+    let fields = null;
+    const done = new Promise((resolve, reject) => {
+      this._pending = { rows, get fields() { return fields; }, set fields(f) { fields = f; }, resolve, reject };
+    });
+    const body = Buffer.from(sql + "\0", "utf8");
+    const head = Buffer.alloc(5);
+    head[0] = 0x51; // 'Q'
+    head.writeInt32BE(body.length + 4, 1);
+    this.sock.write(Buffer.concat([head, body]));
+    return done;
+  }
+
+  _connect() {
+    if (this.ready) return this.ready;
+    this.ready = this._doConnect().catch((e) => { this.ready = null; throw e; });
+    return this.ready;
+  }
+
+  async _doConnect() {
+    const { host, port, sslmode } = this.cfg;
+    const local = host === "localhost" || host === "127.0.0.1" || host === "::1";
+    const wantSsl = sslmode === "require" || sslmode === "verify-ca" || sslmode === "verify-full" ||
+      (sslmode !== "disable" && !local);
+    let sock = net.connect(port, host);
+    await new Promise((resolve, reject) => {
+      sock.once("connect", resolve);
+      sock.once("error", reject);
+    });
+    if (wantSsl) {
+      const req = Buffer.alloc(8);
+      req.writeInt32BE(8, 0);
+      req.writeInt32BE(80877103, 4); // SSLRequest
+      sock.write(req);
+      const ans = await new Promise((resolve, reject) => {
+        sock.once("data", (d) => resolve(d.toString("utf8", 0, 1)));
+        sock.once("error", reject);
+      });
+      if (ans === "S") {
+        sock = tls.connect({ socket: sock, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: sslmode.startsWith("verify") });
+        await new Promise((resolve, reject) => {
+          sock.once("secureConnect", resolve);
+          sock.once("error", reject);
+        });
+      } else if (sslmode === "require" || sslmode.startsWith("verify")) {
+        sock.destroy();
+        throw new Error("Postgres server refused TLS");
+      }
+    }
+    this.sock = sock;
+    this.buf = Buffer.alloc(0);
+    sock.on("data", (d) => this._onData(d));
+    sock.on("error", (e) => this._fail(e));
+    sock.on("close", () => this._fail(new Error("Postgres connection closed")));
+
+    // StartupMessage
+    const params = Buffer.from(
+      `user\0${this.cfg.user}\0database\0${this.cfg.database}\0client_encoding\0UTF8\0\0`, "utf8");
+    const head = Buffer.alloc(8);
+    head.writeInt32BE(params.length + 8, 0);
+    head.writeInt32BE(196608, 4); // protocol 3.0
+    const authed = new Promise((resolve, reject) => { this._authWait = { resolve, reject }; });
+    sock.write(Buffer.concat([head, params]));
+    await authed;
+  }
+
+  _fail(e) {
+    if (this._authWait) { this._authWait.reject(e); this._authWait = null; }
+    if (this._pending) { this._pending.reject(e); this._pending = null; }
+    this.ready = null;
+    if (this.sock) { try { this.sock.destroy(); } catch {} this.sock = null; }
+  }
+
+  _send(type, body) {
+    const head = Buffer.alloc(5);
+    head[0] = type.charCodeAt(0);
+    head.writeInt32BE(body.length + 4, 1);
+    this.sock.write(Buffer.concat([head, body]));
+  }
+
+  _onData(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    for (;;) {
+      if (this.buf.length < 5) return;
+      const type = String.fromCharCode(this.buf[0]);
+      const len = this.buf.readInt32BE(1);
+      if (this.buf.length < 1 + len) return;
+      const body = this.buf.subarray(5, 1 + len);
+      this.buf = this.buf.subarray(1 + len);
+      this._onMessage(type, body);
+    }
+  }
+
+  _onMessage(type, body) {
+    if (type === "R") { this._onAuth(body); return; }
+    if (type === "T") { // RowDescription
+      const n = body.readInt16BE(0);
+      const fields = [];
+      let off = 2;
+      for (let i = 0; i < n; i++) {
+        const end = body.indexOf(0, off);
+        fields.push(body.toString("utf8", off, end));
+        off = end + 1 + 18;
+      }
+      if (this._pending) this._pending.fields = fields;
+      return;
+    }
+    if (type === "D") { // DataRow
+      const n = body.readInt16BE(0);
+      let off = 2;
+      const row = {};
+      const fields = (this._pending && this._pending.fields) || [];
+      for (let i = 0; i < n; i++) {
+        const l = body.readInt32BE(off); off += 4;
+        row[fields[i] || String(i)] = l < 0 ? null : body.toString("utf8", off, off + l);
+        if (l > 0) off += l;
+      }
+      if (this._pending) this._pending.rows.push(row);
+      return;
+    }
+    if (type === "E") { // ErrorResponse
+      const msg = body.toString("utf8").split("\0").filter((p) => p.startsWith("M")).map((p) => p.slice(1)).join(" ") || "Postgres error";
+      if (this._authWait) { this._authWait.reject(new Error(msg)); this._authWait = null; }
+      else if (this._pending) this._pending.error = new Error(msg);
+      return;
+    }
+    if (type === "Z") { // ReadyForQuery
+      if (this._authWait) { this._authWait.resolve(); this._authWait = null; }
+      else if (this._pending) {
+        const p = this._pending; this._pending = null;
+        if (p.error) p.reject(p.error); else p.resolve(p.rows);
+      }
+      return;
+    }
+    // S (ParameterStatus), K (BackendKeyData), N (Notice), C (CommandComplete),
+    // 1/2 (Parse/Bind complete), n, I, s, v, W — nothing to do.
+  }
+
+  _onAuth(body) {
+    const code = body.readInt32BE(0);
+    const { user, password } = this.cfg;
+    if (code === 0) return; // AuthenticationOk; ReadyForQuery follows
+    if (code === 3) { // cleartext
+      this._send("p", Buffer.from(password + "\0", "utf8"));
+      return;
+    }
+    if (code === 5) { // MD5
+      const salt = body.subarray(4, 8);
+      const inner = crypto.createHash("md5").update(password + user).digest("hex");
+      const outer = "md5" + crypto.createHash("md5").update(Buffer.concat([Buffer.from(inner), salt])).digest("hex");
+      this._send("p", Buffer.from(outer + "\0", "utf8"));
+      return;
+    }
+    if (code === 10) { // SASL — offer SCRAM-SHA-256
+      this._scramNonce = crypto.randomBytes(18).toString("base64");
+      const first = `n,,n=,r=${this._scramNonce}`;
+      const mech = Buffer.from("SCRAM-SHA-256\0", "utf8");
+      const msg = Buffer.from(first, "utf8");
+      const lenB = Buffer.alloc(4); lenB.writeInt32BE(msg.length, 0);
+      this._scramFirstBare = `n=,r=${this._scramNonce}`;
+      this._send("p", Buffer.concat([mech, lenB, msg]));
+      return;
+    }
+    if (code === 11) { // SASLContinue: server-first-message
+      const serverFirst = body.toString("utf8", 4);
+      const parts = Object.fromEntries(serverFirst.split(",").map((p) => [p[0], p.slice(2)]));
+      const salt = Buffer.from(parts.s, "base64");
+      const iter = Number(parts.i);
+      const salted = crypto.pbkdf2Sync(password, salt, iter, 32, "sha256");
+      const clientKey = crypto.createHmac("sha256", salted).update("Client Key").digest();
+      const storedKey = crypto.createHash("sha256").update(clientKey).digest();
+      const finalNoProof = `c=biws,r=${parts.r}`;
+      const authMessage = `${this._scramFirstBare},${serverFirst},${finalNoProof}`;
+      const sig = crypto.createHmac("sha256", storedKey).update(authMessage).digest();
+      const proof = Buffer.from(clientKey.map((b, i) => b ^ sig[i])).toString("base64");
+      this._send("p", Buffer.from(`${finalNoProof},p=${proof}`, "utf8"));
+      return;
+    }
+    if (code === 12) return; // SASLFinal; AuthenticationOk follows
+    if (this._authWait) {
+      this._authWait.reject(new Error("Unsupported Postgres auth method " + code));
+      this._authWait = null;
+    }
+  }
+}
+
+/* ============================ panel auth ============================ */
+
+function verifyPanelToken(token, secret) {
+  try {
+    if (!token || typeof token !== "string") return null;
+    const [payload, signature, extra] = token.split(".");
+    if (!payload || !signature || extra !== undefined) return null;
+    const expected = crypto.createHmac("sha256", secret).update(payload).digest();
+    const actual = Buffer.from(signature, "base64url");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!Number.isSafeInteger(parsed.userId) || parsed.userId <= 0) return null;
+    return parsed.userId;
+  } catch { return null; }
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+/* ============================ SSRF guard ============================ */
+
+const ALLOW_PRIVATE = process.env.LOGIN_SAVER_ALLOW_PRIVATE === "1"; // local tests only
+
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 192 && b === 0) ||
+      (a === 198 && (b === 18 || b === 19)) || (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224;
+  }
+  const s = ip.toLowerCase();
+  if (s === "::1" || s === "::") return true;
+  if (s.startsWith("::ffff:")) return isPrivateIp(s.slice(7));
+  const head = s.split(":")[0];
+  const h = parseInt(head || "0", 16);
+  return (h & 0xfe00) === 0xfc00 || (h & 0xffc0) === 0xfe80 || (h & 0xff00) === 0xff00;
+}
+
+// DNS lookup that refuses private/loopback/link-local/metadata targets.
+// Passed to http(s).request so the validated address is the one connected
+// to (no check-then-resolve-again gap), while TLS SNI/cert checks still use
+// the real hostname.
+function safeLookup(hostname, options, callback) {
+  if (typeof options === "function") { callback = options; options = {}; }
+  const done = (err, address, family) => {
+    if (options && options.all) {
+      if (err) return callback(err);
+      return callback(null, [{ address, family }]);
+    }
+    callback(err, address, family);
+  };
+  const check = (address, family) => {
+    if (!ALLOW_PRIVATE && isPrivateIp(address)) {
+      const e = new Error("Blocked private address");
+      e.code = "ESSRF";
+      return done(e);
+    }
+    done(null, address, family);
+  };
+  if (net.isIP(hostname)) return check(hostname, net.isIPv6(hostname) ? 6 : 4);
+  const lower = hostname.toLowerCase();
+  if (!ALLOW_PRIVATE && (lower === "localhost" || lower.endsWith(".localhost") ||
+      lower.endsWith(".local") || lower.endsWith(".internal") || lower === "metadata.google.internal")) {
+    const e = new Error("Blocked host");
+    e.code = "ESSRF";
+    return done(e);
+  }
+  dns.lookup(hostname, { all: true, verbatim: true }, (err, addrs) => {
+    if (err) return done(err);
+    if (!addrs.length) return done(new Error("DNS: no addresses"));
+    if (!ALLOW_PRIVATE && addrs.some((a) => isPrivateIp(a.address))) {
+      const e = new Error("Blocked private address");
+      e.code = "ESSRF";
+      return done(e);
+    }
+    check(addrs[0].address, addrs[0].family);
+  });
+}
+
+function validTargetUrl(u) {
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    if (!ALLOW_PRIVATE && net.isIP(parsed.hostname) && isPrivateIp(parsed.hostname)) return null;
+    return parsed;
+  } catch { return null; }
+}
+
+/* ============================ cookie jar ============================ */
+
+function domainMatches(host, domain, hostOnly) {
+  host = host.toLowerCase(); domain = domain.toLowerCase();
+  if (hostOnly) return host === domain;
+  return host === domain || host.endsWith("." + domain);
+}
+function pathMatches(reqPath, cookiePath) {
+  if (reqPath === cookiePath) return true;
+  if (!reqPath.startsWith(cookiePath)) return false;
+  return cookiePath.endsWith("/") || reqPath[cookiePath.length] === "/";
+}
+function defaultPath(pathname) {
+  if (!pathname || pathname[0] !== "/") return "/";
+  const i = pathname.lastIndexOf("/");
+  return i <= 0 ? "/" : pathname.slice(0, i);
+}
+
+// Apply Set-Cookie headers (array of strings) from a response for `url`
+// into jar (array). Returns the mutated jar. Deletions/expiry honoured.
+function jarApplySetCookie(jar, setCookies, url) {
+  const now = Date.now();
+  for (const raw of setCookies || []) {
+    const parts = String(raw).split(";");
+    const first = parts.shift() || "";
+    const eq = first.indexOf("=");
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (!name || name.length > 256 || value.length > 8192) continue;
+    let domain = url.hostname.toLowerCase();
+    let hostOnly = true;
+    let path = defaultPath(url.pathname);
+    let expires = null;
+    let secure = false, httpOnly = false, deleteIt = false;
+    for (const attr of parts) {
+      const [k, ...rest] = attr.split("=");
+      const key = k.trim().toLowerCase();
+      const val = rest.join("=").trim();
+      if (key === "domain" && val) {
+        const d = val.replace(/^\./, "").toLowerCase();
+        // Only accept a Domain the response host actually belongs to.
+        if (domainMatches(url.hostname, d, false)) { domain = d; hostOnly = false; }
+      } else if (key === "path" && val.startsWith("/")) path = val;
+      else if (key === "max-age") {
+        const secs = Number(val);
+        if (Number.isFinite(secs)) { if (secs <= 0) deleteIt = true; else expires = now + secs * 1000; }
+      } else if (key === "expires") {
+        const t = Date.parse(val);
+        if (Number.isFinite(t)) { if (t <= now) deleteIt = true; else if (expires === null) expires = t; }
+      } else if (key === "secure") secure = true;
+      else if (key === "httponly") httpOnly = true;
+    }
+    const idx = jar.findIndex((c) => c.name === name && c.domain === domain && c.path === path);
+    if (deleteIt) { if (idx >= 0) jar.splice(idx, 1); continue; }
+    const cookie = { name, value, domain, path, expires, secure, httpOnly, hostOnly };
+    if (idx >= 0) jar[idx] = cookie; else jar.push(cookie);
+  }
+  // Prune expired + cap size (keep most recently set).
+  const alive = jar.filter((c) => !c.expires || c.expires > now);
+  return alive.slice(-300);
+}
+
+function jarCookieHeader(jar, url) {
+  const now = Date.now();
+  const pairs = jar
+    .filter((c) => (!c.expires || c.expires > now) &&
+      domainMatches(url.hostname, c.domain, c.hostOnly) &&
+      pathMatches(url.pathname || "/", c.path) &&
+      (!c.secure || url.protocol === "https:"))
+    .sort((a, b) => b.path.length - a.path.length)
+    .map((c) => `${c.name}=${c.value}`);
+  return pairs.join("; ");
+}
+
+/* ============================ handler ============================ */
+
+const PROXY_RE = /^\/api\/login-saver\/p\/(\d+)\/([A-Za-z0-9_-]+)(\/.*)?$/;
+
+function originToB64(origin) { return Buffer.from(origin, "utf8").toString("base64url"); }
+function b64ToOrigin(b64) {
+  try {
+    const s = Buffer.from(b64, "base64url").toString("utf8");
+    const u = validTargetUrl(s);
+    return u && u.origin === s ? s : null;
+  } catch { return null; }
+}
+function proxyPrefix(entryId, origin) {
+  return `/api/login-saver/p/${entryId}/${originToB64(origin)}`;
+}
+
+export function createLoginSaver({ databaseUrl, sessionSecret }) {
+  const pg = new PgClient(parseDbUrl(databaseUrl));
+  let tableReady = null;
+  const verifiedUsers = new Map(); // userId -> expiry ms
+
+  function ensureTable() {
+    if (!tableReady) {
+      tableReady = pg.query(
+        `CREATE TABLE IF NOT EXISTS login_saver_entries (
+           id BIGSERIAL PRIMARY KEY,
+           user_id BIGINT NOT NULL,
+           name TEXT NOT NULL,
+           url TEXT NOT NULL,
+           cookies JSONB NOT NULL DEFAULT '[]'::jsonb,
+           storage JSONB NOT NULL DEFAULT '{}'::jsonb,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+           updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+         );
+         CREATE INDEX IF NOT EXISTS login_saver_entries_user_idx
+           ON login_saver_entries (user_id, id)`
+      ).catch((e) => { tableReady = null; throw e; });
+    }
+    return tableReady;
+  }
+
+  async function authUser(req) {
+    let token = "";
+    const h = req.headers.authorization || "";
+    if (h.startsWith("Bearer ")) token = h.slice(7);
+    if (!token) token = parseCookies(req.headers.cookie)["a4_ls_session"] || "";
+    const userId = verifyPanelToken(token, sessionSecret);
+    if (!userId) return null;
+    const exp = verifiedUsers.get(userId) || 0;
+    if (exp > Date.now()) return userId;
+    try {
+      const rows = await pg.query(`SELECT id FROM users WHERE id = ${escInt(userId)} LIMIT 1`);
+      if (!rows.length) return null;
+    } catch {
+      // users table unreachable/missing: token signature is still the same
+      // credential the API bundle trusts; do not lock the section out.
+    }
+    verifiedUsers.set(userId, Date.now() + 5 * 60 * 1000);
+    return userId;
+  }
+
+  async function getEntry(userId, id) {
+    await ensureTable();
+    const rows = await pg.query(
+      `SELECT id, name, url, cookies, storage FROM login_saver_entries
+       WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)} LIMIT 1`);
+    if (!rows.length) return null;
+    const r = rows[0];
+    return {
+      id: Number(r.id), name: r.name, url: r.url,
+      cookies: safeJson(r.cookies, []), storage: safeJson(r.storage, {}),
+    };
+  }
+  function safeJson(v, fallback) {
+    try { const p = typeof v === "string" ? JSON.parse(v) : v; return p ?? fallback; }
+    catch { return fallback; }
+  }
+  async function saveJar(entry) {
+    await pg.query(
+      `UPDATE login_saver_entries SET cookies = ${escLit(JSON.stringify(entry.cookies))}::jsonb,
+       updated_at = now() WHERE id = ${escInt(entry.id)}`);
+  }
+  async function saveStorage(entry) {
+    await pg.query(
+      `UPDATE login_saver_entries SET storage = ${escLit(JSON.stringify(entry.storage))}::jsonb,
+       updated_at = now() WHERE id = ${escInt(entry.id)}`);
+  }
+
+  function sendJson(res, status, obj) {
+    const body = JSON.stringify(obj);
+    res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
+    res.end(body);
+  }
+  function readBody(req, limit = 65536) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on("data", (c) => {
+        size += c.length;
+        if (size > limit) { reject(new Error("Body too large")); req.destroy(); return; }
+        chunks.push(c);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks)));
+      req.on("error", reject);
+    });
+  }
+  async function readJson(req, limit) {
+    const buf = await readBody(req, limit);
+    if (!buf.length) return {};
+    return JSON.parse(buf.toString("utf8"));
+  }
+
+  function entryView(e) {
+    const u = validTargetUrl(e.url);
+    return {
+      id: e.id, name: e.name, url: e.url,
+      openPath: u ? proxyPrefix(e.id, u.origin) + (u.pathname || "/") + u.search : null,
+      hasSession: Array.isArray(e.cookies) && e.cookies.length > 0,
+    };
+  }
+
+  /* ---------------- URL rewriting ---------------- */
+  function rewriteUrlValue(value, current, entryId) {
+    if (!value) return value;
+    const v = value.trim();
+    if (/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(v)) return value;
+    try {
+      if (/^https?:\/\//i.test(v)) {
+        const u = new URL(v);
+        return proxyPrefix(entryId, u.origin) + u.pathname + u.search + u.hash;
+      }
+      if (v.startsWith("//")) {
+        const u = new URL(current.protocol + v);
+        return proxyPrefix(entryId, u.origin) + u.pathname + u.search + u.hash;
+      }
+      if (v.startsWith("/")) {
+        return proxyPrefix(entryId, current.origin) + v;
+      }
+    } catch { return value; }
+    return value; // relative: resolves inside proxy path naturally
+  }
+
+  function rewriteHtml(html, current, entryId, entry) {
+    let out = html.replace(
+      /\b(href|src|action|poster|formaction|data-src|data-href)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+      (m, attr, q, dq, sq) => {
+        const val = dq !== undefined ? dq : sq;
+        const quote = q[0];
+        return `${attr}=${quote}${rewriteUrlValue(val, current, entryId)}${quote}`;
+      });
+    out = out.replace(/\bsrcset\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, q, dq, sq) => {
+      const val = dq !== undefined ? dq : sq;
+      const rewritten = val.split(",").map((part) => {
+        const t = part.trim().split(/\s+/);
+        if (t[0]) t[0] = rewriteUrlValue(t[0], current, entryId);
+        return t.join(" ");
+      }).join(", ");
+      return `srcset=${q[0]}${rewritten}${q[0]}`;
+    });
+    out = rewriteCss(out, current, entryId);
+    // Drop any CSP meta that would block framing/inline behaviour.
+    out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
+    const inject = `<script>${injectScript(entryId, current, entry)}</script>`;
+    if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
+    else if (/<body[^>]*>/i.test(out)) out = out.replace(/<body[^>]*>/i, (m) => m + inject);
+    else out = inject + out;
+    return out;
+  }
+
+  function rewriteCss(css, current, entryId) {
+    return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, q, val) =>
+      `url(${q}${rewriteUrlValue(val, current, entryId)}${q})`);
+  }
+
+  // Runtime shim injected into proxied HTML: keeps fetch/XHR/WebSocket/forms/
+  // history inside proxy space, gives the site per-entry localStorage (synced
+  // online to the entry row) and per-entry document.cookie (jar-backed), so
+  // two entries of the same site never share a session — and the site can
+  // never read the panel's own storage (iframe is sandboxed, opaque origin).
+  function injectScript(entryId, current, entry) {
+    const prefix = proxyPrefix(entryId, current.origin);
+    const cookieStr = jarCookieHeader(entry.cookies.filter((c) => !c.httpOnly), current);
+    const storageData = (entry.storage && entry.storage[current.origin]) || {};
+    const cfg = JSON.stringify({ id: entryId, prefix, origin: current.origin, cookies: cookieStr, storage: storageData });
+    return `(function(){try{
+var C=${cfg};
+function rw(u){try{if(!u||typeof u!=="string")return u;
+ if(/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(u))return u;
+ if(/^https?:\\/\\//i.test(u)){var a=new URL(u);return "/api/login-saver/p/"+C.id+"/"+btoa(a.origin).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"")+a.pathname+a.search+a.hash;}
+ if(u.indexOf("//")===0)return rw(location.protocol+u);
+ if(u.charAt(0)==="/")return C.prefix+u;
+ return u;}catch(e){return u;}}
+var of=window.fetch;
+if(of){window.fetch=function(input,init){try{
+ if(typeof input==="string"){input=rw(input);}
+ else if(input&&input.url){var nu=rw(input.url);if(nu!==input.url)input=new Request(nu,input);}
+ init=init||{};if(!init.credentials)init.credentials="include";
+}catch(e){}return of.call(this,input,init);};}
+var xo=XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open=function(m,u){try{arguments[1]=rw(u);this.withCredentials=true;}catch(e){}return xo.apply(this,arguments);};
+var OW=window.WebSocket;
+if(OW){window.WebSocket=function(u,p){try{var a=new URL(u,location.href);
+ if(a.protocol==="ws:"||a.protocol==="wss:"){var httpOrigin=(a.protocol==="wss:"?"https://":"http://")+a.host;
+  u=(location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/login-saver/p/"+C.id+"/"+btoa(httpOrigin).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"")+a.pathname+a.search;}
+}catch(e){}return p!==undefined?new OW(u,p):new OW(u);};
+ window.WebSocket.prototype=OW.prototype;
+ ["CONNECTING","OPEN","CLOSING","CLOSED"].forEach(function(k){window.WebSocket[k]=OW[k];});}
+["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=rw(String(u));}catch(e){}return o.apply(this,arguments);};});
+document.addEventListener("submit",function(e){try{var f=e.target;if(f&&f.action)f.action=rw(f.action);}catch(err){}},true);
+document.addEventListener("click",function(e){try{var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;
+ if(a){var h=a.getAttribute("href");var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
+var wo=window.open;
+if(wo){window.open=function(u){try{if(u)arguments[0]=rw(String(u));}catch(e){}return wo.apply(this,arguments);};}
+/* per-entry web storage, synced online */
+function makeStorage(initial,sync){var data={};Object.keys(initial||{}).forEach(function(k){data[k]=String(initial[k]);});
+ var timer=null;function changed(){if(!sync)return;clearTimeout(timer);
+  timer=setTimeout(function(){try{fetch("/api/login-saver/storage/"+C.id,{method:"POST",credentials:"include",
+   headers:{"content-type":"application/json"},body:JSON.stringify({origin:C.origin,data:data}),keepalive:true}).catch(function(){});}catch(e){}},400);}
+ var store={getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(data,k)?data[k]:null;},
+  setItem:function(k,v){data[String(k)]=String(v);changed();},
+  removeItem:function(k){delete data[String(k)];changed();},
+  clear:function(){data={};changed();},
+  key:function(i){return Object.keys(data)[i]||null;}};
+ Object.defineProperty(store,"length",{get:function(){return Object.keys(data).length;}});
+ return store;}
+try{Object.defineProperty(window,"localStorage",{value:makeStorage(C.storage,true),configurable:true});}catch(e){}
+try{Object.defineProperty(window,"sessionStorage",{value:makeStorage({},false),configurable:true});}catch(e){}
+/* per-entry document.cookie backed by the server jar */
+var cookieCache=C.cookies||"";
+try{Object.defineProperty(document,"cookie",{configurable:true,
+ get:function(){return cookieCache;},
+ set:function(v){try{var pair=String(v).split(";")[0];var eq=pair.indexOf("=");
+   if(eq>0){var nm=pair.slice(0,eq).trim();var parts=cookieCache?cookieCache.split("; "):[];
+    parts=parts.filter(function(p){return p.split("=")[0]!==nm;});parts.push(pair.trim());
+    cookieCache=parts.join("; ");}
+   var cur=C.origin+"/";try{var m=location.pathname.match(/^\/api\/login-saver\/p\/\d+\/([A-Za-z0-9_-]+)(\/.*)?$/);
+    if(m){var o=atob(m[1].replace(/-/g,"+").replace(/_/g,"/"));cur=o+(m[2]||"/");}}catch(e2){}
+   fetch("/api/login-saver/cookie/"+C.id,{method:"POST",credentials:"include",
+    headers:{"content-type":"application/json"},
+    body:JSON.stringify({url:cur,cookie:String(v)}),
+    keepalive:true}).catch(function(){});}catch(e){}}});}catch(e){}
+}catch(e){}})();`;
+  }
+
+  /* ---------------- proxy ---------------- */
+  function upstreamHeaders(req, target, entry) {
+    const headers = { ...req.headers };
+    delete headers.host;
+    delete headers.connection;
+    delete headers.authorization; // panel credential never leaves
+    delete headers.cookie; // replaced with this entry's jar only
+    delete headers["accept-encoding"]; // identity, so HTML can be rewritten
+    headers.host = target.host;
+    const jar = jarCookieHeader(entry.cookies, target);
+    if (jar) headers.cookie = jar;
+    if (headers.origin) headers.origin = target.origin;
+    if (headers.referer) {
+      // Map a proxied referer back to the real target URL.
+      try {
+        const r = new URL(headers.referer);
+        const m = r.pathname.match(PROXY_RE);
+        if (m) {
+          const o = b64ToOrigin(m[2]);
+          if (o) headers.referer = o + (m[3] || "/") + r.search;
+        }
+      } catch { delete headers.referer; }
+    }
+    return headers;
+  }
+
+  function proxyRequest(req, res, entry, target) {
+    return new Promise((resolve) => {
+      const lib = target.protocol === "https:" ? https : http;
+      const preq = lib.request({
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (target.protocol === "https:" ? 443 : 80),
+        path: target.pathname + target.search,
+        method: req.method,
+        headers: upstreamHeaders(req, target, entry),
+        lookup: safeLookup,
+        timeout: 60000,
+      }, async (pres) => {
+        try {
+          // Persist this entry's session cookies BEFORE the browser follows
+          // any redirect / next request, so the login is never lost.
+          const setCookies = typeof pres.headers["set-cookie"] === "string"
+            ? [pres.headers["set-cookie"]] : pres.headers["set-cookie"];
+          if (setCookies && setCookies.length) {
+            entry.cookies = jarApplySetCookie(entry.cookies, setCookies, target);
+            await saveJar(entry).catch((e) => console.error("login-saver jar save failed", e.message));
+          }
+          const out = { ...pres.headers };
+          delete out["set-cookie"]; // jar is server-side only
+          delete out["x-frame-options"];
+          delete out["content-security-policy"];
+          delete out["content-security-policy-report-only"];
+          delete out["content-encoding"];
+          if (out.location) {
+            try {
+              const loc = new URL(out.location, target);
+              out.location = proxyPrefix(entry.id, loc.origin) + loc.pathname + loc.search + loc.hash;
+            } catch { /* keep as-is */ }
+          }
+          // Sandboxed iframe has an opaque origin: allow its fetch/XHR back
+          // to this same proxy with credentials.
+          if (req.headers.origin) {
+            out["access-control-allow-origin"] = req.headers.origin;
+            out["access-control-allow-credentials"] = "true";
+            out["access-control-expose-headers"] = "*";
+            out.vary = "Origin";
+          }
+          const type = String(out["content-type"] || "");
+          const isHtml = type.includes("text/html");
+          const isCss = type.includes("text/css");
+          const isJs = type.includes("javascript") || type.includes("ecmascript");
+          if (!isHtml && !isCss && !isJs) {
+            res.writeHead(pres.statusCode, out);
+            pres.pipe(res);
+            pres.on("end", resolve);
+            pres.on("error", resolve);
+            return;
+          }
+          const chunks = [];
+          let size = 0;
+          let overflow = false;
+          pres.on("data", (c) => {
+            size += c.length;
+            if (!overflow && size > 8 * 1024 * 1024) {
+              overflow = true;
+              delete out["content-length"];
+              res.writeHead(pres.statusCode, out);
+              for (const b of chunks) res.write(b);
+              chunks.length = 0;
+            }
+            if (!overflow) chunks.push(c);
+            else res.write(c);
+          });
+          pres.on("end", () => {
+            if (overflow) { res.end(); resolve(); return; }
+            let text = Buffer.concat(chunks).toString("utf8");
+            if (isHtml) text = rewriteHtml(text, target, entry.id, entry);
+            else if (isCss) text = rewriteCss(text, target, entry.id);
+            else if (isJs) text = text.split(target.origin).join(proxyPrefix(entry.id, target.origin));
+            delete out["content-length"];
+            res.writeHead(pres.statusCode, out);
+            res.end(text);
+            resolve();
+          });
+          pres.on("error", () => { if (!res.headersSent) { res.writeHead(502); } res.end(); resolve(); });
+        } catch (e) {
+          if (!res.headersSent) { res.writeHead(502, { "content-type": "text/plain" }); }
+          res.end("Login Saver proxy error: " + e.message);
+          resolve();
+        }
+      });
+      preq.on("timeout", () => preq.destroy(new Error("Upstream timeout")));
+      preq.on("error", (e) => {
+        if (!res.headersSent) {
+          const blocked = e.code === "ESSRF";
+          res.writeHead(blocked ? 403 : 502, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;background:#050505;color:#f5f5f5;padding:24px">
+            <h2>Ye website panel ke andar open nahi ho saki</h2>
+            <p>${blocked ? "Security ki wajah se ye address block hai." : "Website se connection nahi ban saka (" + String(e.message).replace(/[<>&"]/g, "") + ")."}</p>
+            <p>Upar wale <b>Chrome mein kholo</b> button se try karo.</p></body>`);
+        } else res.end();
+        resolve();
+      });
+      req.pipe(preq);
+    });
+  }
+
+  /* ---------------- routes ---------------- */
+  async function handle(req, res, url) {
+    const pathname = url.pathname;
+    if (!pathname.startsWith("/api/login-saver/")) return false;
+
+    // CORS preflight from the sandboxed (opaque-origin) iframe carries no
+    // credentials; answer headers only, no data.
+    if (req.method === "OPTIONS" && req.headers["access-control-request-method"]) {
+      res.writeHead(204, {
+        "access-control-allow-origin": req.headers.origin || "*",
+        "access-control-allow-credentials": "true",
+        "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+        "access-control-allow-headers": req.headers["access-control-request-headers"] || "*",
+        "access-control-max-age": "600",
+      });
+      res.end();
+      return true;
+    }
+
+    try {
+      const userId = await authUser(req);
+      if (!userId) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+      await ensureTable();
+
+      if (pathname === "/api/login-saver/session" && req.method === "POST") {
+        const h = req.headers.authorization || "";
+        const token = h.startsWith("Bearer ") ? h.slice(7) : "";
+        if (!verifyPanelToken(token, sessionSecret)) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+        const secure = (req.headers["x-forwarded-proto"] || "").includes("https");
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": `a4_ls_session=${token}; Path=/api/login-saver; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}${secure ? "; Secure" : ""}`,
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return true;
+      }
+
+      if (pathname === "/api/login-saver/entries" && req.method === "GET") {
+        const rows = await pg.query(
+          `SELECT id, name, url, cookies FROM login_saver_entries
+           WHERE user_id = ${escInt(userId)} ORDER BY id`);
+        sendJson(res, 200, { entries: rows.map((r) => entryView({
+          id: Number(r.id), name: r.name, url: r.url, cookies: safeJson(r.cookies, []),
+        })) });
+        return true;
+      }
+
+      if (pathname === "/api/login-saver/entries" && req.method === "POST") {
+        const body = await readJson(req);
+        const name = String(body.name || "").trim().slice(0, 120);
+        const target = validTargetUrl(String(body.url || "").trim());
+        if (!name) { sendJson(res, 400, { error: "Naam likho" }); return true; }
+        if (!target) { sendJson(res, 400, { error: "Sahi URL paste karo" }); return true; }
+        const count = await pg.query(
+          `SELECT count(*) AS n FROM login_saver_entries WHERE user_id = ${escInt(userId)}`);
+        if (Number(count[0].n) >= 100) { sendJson(res, 400, { error: "Bohat zyada entries hain" }); return true; }
+        const rows = await pg.query(
+          `INSERT INTO login_saver_entries (user_id, name, url)
+           VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)})
+           RETURNING id, name, url, cookies`);
+        sendJson(res, 201, { entry: entryView({
+          id: Number(rows[0].id), name: rows[0].name, url: rows[0].url, cookies: [],
+        }) });
+        return true;
+      }
+
+      if (pathname === "/api/login-saver/import" && req.method === "POST") {
+        const body = await readJson(req);
+        const list = Array.isArray(body.entries) ? body.entries.slice(0, 100) : [];
+        const existing = await pg.query(
+          `SELECT name, url FROM login_saver_entries WHERE user_id = ${escInt(userId)}`);
+        const seen = new Set(existing.map((r) => r.name + "\n" + r.url));
+        let imported = 0;
+        for (const item of list) {
+          const name = String(item?.name || "").trim().slice(0, 120);
+          const target = validTargetUrl(String(item?.url || "").trim());
+          if (!name || !target || seen.has(name + "\n" + target.href)) continue;
+          await pg.query(
+            `INSERT INTO login_saver_entries (user_id, name, url)
+             VALUES (${escInt(userId)}, ${escLit(name)}, ${escLit(target.href)})`);
+          imported++;
+        }
+        sendJson(res, 200, { ok: true, imported });
+        return true;
+      }
+
+      const entryMatch = pathname.match(/^\/api\/login-saver\/entries\/(\d+)(\/clear-session)?$/);
+      if (entryMatch) {
+        const id = Number(entryMatch[1]);
+        const entry = await getEntry(userId, id);
+        if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        if (entryMatch[2] && req.method === "POST") {
+          entry.cookies = [];
+          entry.storage = {};
+          await pg.query(
+            `UPDATE login_saver_entries SET cookies = '[]'::jsonb, storage = '{}'::jsonb,
+             updated_at = now() WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+        if (req.method === "PUT") {
+          const body = await readJson(req);
+          const name = String(body.name || "").trim().slice(0, 120);
+          const target = validTargetUrl(String(body.url || "").trim());
+          if (!name || !target) { sendJson(res, 400, { error: "Naam aur sahi URL chahiye" }); return true; }
+          await pg.query(
+            `UPDATE login_saver_entries SET name = ${escLit(name)}, url = ${escLit(target.href)},
+             updated_at = now() WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
+          sendJson(res, 200, { entry: entryView({ ...entry, name, url: target.href }) });
+          return true;
+        }
+        if (req.method === "DELETE") {
+          await pg.query(
+            `DELETE FROM login_saver_entries WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+      }
+
+      const cookieMatch = pathname.match(/^\/api\/login-saver\/cookie\/(\d+)$/);
+      if (cookieMatch && req.method === "POST") {
+        const entry = await getEntry(userId, Number(cookieMatch[1]));
+        if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        const body = await readJson(req);
+        const target = validTargetUrl(String(body.url || ""));
+        if (!target || typeof body.cookie !== "string") { sendJson(res, 400, { error: "Bad cookie" }); return true; }
+        entry.cookies = jarApplySetCookie(entry.cookies, [body.cookie], target);
+        await saveJar(entry);
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      const storageMatch = pathname.match(/^\/api\/login-saver\/storage\/(\d+)$/);
+      if (storageMatch && req.method === "POST") {
+        const entry = await getEntry(userId, Number(storageMatch[1]));
+        if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        const body = await readJson(req, 700 * 1024);
+        const target = validTargetUrl(String(body.origin || ""));
+        if (!target || !body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
+          sendJson(res, 400, { error: "Bad storage" }); return true;
+        }
+        const clean = {};
+        let total = 0;
+        for (const [k, v] of Object.entries(body.data).slice(0, 200)) {
+          const val = String(v).slice(0, 65536);
+          total += k.length + val.length;
+          if (total > 512 * 1024) break;
+          clean[String(k).slice(0, 512)] = val;
+        }
+        entry.storage = { ...(entry.storage || {}), [target.origin]: clean };
+        await saveStorage(entry);
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      const proxyMatch = pathname.match(PROXY_RE);
+      if (proxyMatch) {
+        const entry = await getEntry(userId, Number(proxyMatch[1]));
+        if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        const origin = b64ToOrigin(proxyMatch[2]);
+        if (!origin) { sendJson(res, 400, { error: "Bad target" }); return true; }
+        const target = new URL(origin + (proxyMatch[3] || "/") + url.search);
+        if (!validTargetUrl(target.href)) { sendJson(res, 403, { error: "Blocked target" }); return true; }
+        await proxyRequest(req, res, entry, target);
+        return true;
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+      return true;
+    } catch (e) {
+      console.error("login-saver error", e);
+      if (!res.headersSent) sendJson(res, 500, { error: "Login Saver server error" });
+      else res.end();
+      return true;
+    }
+  }
+
+  /* ---------------- websocket upgrade ---------------- */
+  async function handleUpgrade(req, socket, head) {
+    const url = new URL(req.url, "http://localhost");
+    const m = url.pathname.match(PROXY_RE);
+    if (!m) return false;
+    try {
+      const userId = await authUser(req);
+      if (!userId) { socket.destroy(); return true; }
+      const entry = await getEntry(userId, Number(m[1]));
+      const origin = b64ToOrigin(m[2]);
+      if (!entry || !origin) { socket.destroy(); return true; }
+      const target = new URL(origin + (m[3] || "/") + url.search);
+      if (!validTargetUrl(target.href)) { socket.destroy(); return true; }
+      const isTls = target.protocol === "https:";
+      const connectOpts = {
+        host: target.hostname,
+        port: target.port || (isTls ? 443 : 80),
+        lookup: safeLookup,
+      };
+      const upstream = isTls
+        ? tls.connect({ ...connectOpts, servername: net.isIP(target.hostname) ? undefined : target.hostname })
+        : net.connect(connectOpts);
+      upstream.on("error", () => socket.destroy());
+      upstream.on(isTls ? "secureConnect" : "connect", () => {
+        const headers = upstreamHeaders(req, target, entry);
+        headers.connection = "Upgrade";
+        headers.upgrade = req.headers.upgrade || "websocket";
+        const lines = [`GET ${target.pathname + target.search} HTTP/1.1`];
+        for (const [k, v] of Object.entries(headers)) {
+          if (Array.isArray(v)) v.forEach((x) => lines.push(`${k}: ${x}`));
+          else if (v !== undefined) lines.push(`${k}: ${v}`);
+        }
+        upstream.write(lines.join("\r\n") + "\r\n\r\n");
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      });
+      socket.on("error", () => upstream.destroy());
+      return true;
+    } catch (e) {
+      console.error("login-saver ws error", e);
+      socket.destroy();
+      return true;
+    }
+  }
+
+  return { handle, handleUpgrade, close() { if (pg.sock) { try { pg.sock.destroy(); } catch {} pg.sock = null; pg.ready = null; } } };
+}

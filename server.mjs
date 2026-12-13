@@ -12,7 +12,8 @@ import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process"; import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
+import { spawn } from "node:child_process";
+import { createLoginSaver } from "./login-saver-server.mjs"; // A4 Chand Multiple Login Saver (in-panel, per-entry online sessions) import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = DIR; // index.html, assets, manifest, icons live here
@@ -297,8 +298,10 @@ function autoEditorUpstreamPath(pathname, search) {
   return null;
 }
 
+const loginSaver = createLoginSaver({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
+  if (url.pathname.startsWith("/api/login-saver/")) { loginSaver.handle(req, res, url).catch((e) => { console.error("login-saver", e); if (!res.headersSent) { res.writeHead(500); } res.end(); }); return; }
   if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
     const proxy = http.request({ host: "127.0.0.1", port: API_PORT, path: url.pathname + url.search, method: req.method, headers: { ...req.headers, host: `127.0.0.1:${API_PORT}` } }, (pres) => {
       res.writeHead(pres.statusCode, pres.headers);
@@ -347,4 +350,5 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "cache-control": cc, "permissions-policy": "camera=(self), microphone=(self)" });
   fs.createReadStream(p).pipe(res);
 });
+server.on("upgrade", (req, socket, head) => { loginSaver.handleUpgrade(req, socket, head).then((handled) => { if (!handled) socket.destroy(); }).catch(() => socket.destroy()); });
 server.listen(PORT, "0.0.0.0", () => console.log(`A4CHAND V2 running at http://localhost:${PORT}  (API on ${API_PORT})`));
