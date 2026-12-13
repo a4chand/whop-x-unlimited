@@ -872,7 +872,9 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     const prefix = proxyPrefix(entryId, current.origin, sig);
     const cookieStr = jarCookieHeader(entry.cookies.filter((c) => !c.httpOnly), current);
     const storageData = (entry.storage && entry.storage[current.origin]) || {};
-    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData, chunkBase: chunkBase || "/_next/", returnBanner: returnBanner || null });
+    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData, chunkBase: chunkBase || "/_next/", returnBanner: returnBanner || null,
+      connectHosts: CONNECT_DOMAINS,
+      prefetchHosts: ["instagram.com", ...String(process.env.LOGIN_SAVER_CONNECT_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)] });
     return `(function(){try{
 var C=${cfg};
 /* Turbopack (Next.js) keys chunk registrations by stripping its chunk
@@ -951,17 +953,109 @@ function cleanUrl(u){try{u=String(u);
  if(/^https?:\\\/\\\//i.test(u)){var a=new URL(u);return a.pathname+a.search+a.hash;}
  return u;}catch(e){return u;}}
 ["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=cleanUrl(u);return o.apply(this,arguments);}catch(e){try{return o.call(this,s,t);}catch(e2){return undefined;}}};});
-document.addEventListener("submit",function(e){try{var f=e.target;if(f){if(f.target==="_blank"||f.target==="_new")f.target="_self";if(f.action)f.action=rw(f.action);}}catch(err){}},true);
+document.addEventListener("submit",function(e){try{var f=e.target;if(f){
+  var rawAction=f.getAttribute&&f.getAttribute("action");
+  if(rawAction&&(!f.method||String(f.method).toLowerCase()==="get")&&connectDomainOf(rawAction)){
+   e.preventDefault();e.stopPropagation();
+   showConnectPopup(new URL(rawAction,C.origin+location.pathname).href);return;}
+  if(f.target==="_blank"||f.target==="_new")f.target="_self";if(f.action)f.action=rw(f.action);}}catch(err){}},true);
 document.addEventListener("click",function(e){try{var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;
  if(a){var h=a.getAttribute("href");
+  if(h&&!/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(h)&&connectDomainOf(h)){
+   e.preventDefault();e.stopPropagation();
+   showConnectPopup(new URL(h,C.origin+location.pathname+location.search).href);return;}
   /* target=_blank is a popup: blocked/invisible in the mobile panel
      WebView, so the click appears to do nothing. Navigate this iframe
      through the proxy instead (connect links then hit the saved-account
      picker / authorize / cooldown flow in-panel). */
   if(h&&(a.target==="_blank"||a.target==="_new")&&!/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(h)){e.preventDefault();location.href=rw(h);return;}
   var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
-var CONNECT_HOSTS=["instagram.com","facebook.com","tiktok.com","youtube.com","accounts.google.com","x.com","twitter.com","discord.com","twitch.tv","spotify.com","linkedin.com","snapchat.com","pinterest.com"];
+var CONNECT_HOSTS=C.connectHosts||["instagram.com","facebook.com","tiktok.com","youtube.com","accounts.google.com","x.com","twitter.com","discord.com","twitch.tv","spotify.com","linkedin.com","snapchat.com","pinterest.com"];
 function isConnect(u){try{var a=new URL(u,location.href);return CONNECT_HOSTS.some(function(d){return a.hostname===d||a.hostname.endsWith("."+d);});}catch(e){return false;}}
+/* Saved-account POPUP overlay (user spec 2026-12-13: "alag page nahi
+   open hona chahiye; jab Instagram connect par click karein to automatic
+   show ho jana chahiye ke konsa open ho"). Connect navigation is
+   intercepted IN-PAGE and a popup with small cards for each saved
+   login appears over the current screen (e.g. Content Rewards
+   Connects) — no page change. Clicking a card posts connect-pick,
+   which opens the authorize link inside that saved entry. Paths the
+   shim cannot intercept (site JS setting location.href, server 302)
+   still land on the server picker page, styled as the same popup. */
+function connectDomainOf(u){try{
+ var a=new URL(String(u),C.origin+location.pathname+location.search);
+ if(a.protocol!=="http:"&&a.protocol!=="https:")return null;
+ var cur=new URL(C.origin).hostname;
+ for(var i=0;i<CONNECT_HOSTS.length;i++){var d=CONNECT_HOSTS[i];
+  if((a.hostname===d||a.hostname.endsWith("."+d))&&cur!==d&&!cur.endsWith("."+d))return d;}
+}catch(e){}return null;}
+var lsSavedCache={},lsPopupTarget=null;
+function lsFetchSaved(domain){
+ if(lsSavedCache[domain])return Promise.resolve(lsSavedCache[domain]);
+ return of.call(window,"/api/login-saver/connect-entries/"+C.id+"?sig="+encodeURIComponent(C.sig)+"&domain="+encodeURIComponent(domain),{credentials:"omit"})
+  .then(function(r){return r.json();})
+  .then(function(j){var sv=(j&&j.saved)||[];lsSavedCache[domain]=sv;return sv;});}
+function lsIgIcon(size){return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="2.5" width="19" height="19" rx="5.5"/><circle cx="12" cy="12" r="4.2"/><circle cx="17.4" cy="6.6" r="1.15" fill="#fff" stroke="none"/></svg>';}
+function lsEsc(v){return String(v).replace(/[<>&"']/g,function(c){return {"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&#39;"}[c];});}
+function closeConnectPopup(){var o=document.getElementById("__ls_popup");if(o)o.remove();}
+function showConnectPopup(targetHref){
+ var domain=connectDomainOf(targetHref);if(!domain)return false;
+ lsPopupTarget=targetHref;closeConnectPopup();
+ var isIg=domain==="instagram.com";
+ var ov=document.createElement("div");ov.id="__ls_popup";
+ ov.style.cssText="position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.58);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;font-family:system-ui,sans-serif";
+ try{ov.style.backdropFilter="blur(3px)";ov.style.webkitBackdropFilter="blur(3px)";}catch(e){}
+ ov.innerHTML='<style>@keyframes __lsPop{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}'
+  +'#__ls_popup .__ls_card{animation:__lsPop .18s ease-out}'
+  +'#__ls_popup .__ls_acct:active{transform:scale(.98);background:#26262a}</style>'
+  +'<div class="__ls_card" style="position:relative;width:100%;max-width:400px;max-height:88vh;overflow:auto;background:#111113;color:#fff;border:1px solid #2c2c30;border-radius:22px;padding:20px;box-sizing:border-box;box-shadow:0 18px 50px rgba(0,0,0,.6)">'
+  +'<button id="__ls_close" aria-label="Band karo" style="position:absolute;top:10px;right:10px;width:38px;height:38px;border:0;border-radius:50%;background:#26262a;color:#fff;font-size:17px;cursor:pointer">\\u2715</button>'
+  +'<div style="display:flex;gap:13px;align-items:center;margin-bottom:6px;padding-right:38px">'
+  +'<div style="flex:none;width:52px;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)">'+lsIgIcon(30)+'</div>'
+  +'<div><div style="font-size:19px;font-weight:800;line-height:1.25">'+(isIg?"Konsa Instagram connect karein?":lsEsc(domain)+" account connect karo")+'</div>'
+  +'<div style="font-size:13.5px;color:#a1a1aa;line-height:1.45;margin-top:3px">Saved login par click karo \\u2014 authorize usi saved login ke andar khulega, Approve wahi aa jayega.</div></div></div>'
+  +'<div id="__ls_cards" style="margin-top:14px"><div style="color:#a1a1aa;font-size:15px;padding:14px 4px">Saved '+(isIg?"Instagram":"account")+' load ho rahe hain\\u2026</div></div>'
+  +'<div style="text-align:center;margin-top:14px"><a href="#" id="__ls_skip" style="color:#7dd3fc;font-size:13.5px;text-decoration:none">Saved account ke baghair continue karo</a></div>'
+  +'</div>';
+ (document.body||document.documentElement).appendChild(ov);
+ ov.addEventListener("click",function(e){if(e.target===ov)closeConnectPopup();});
+ document.getElementById("__ls_close").onclick=closeConnectPopup;
+ document.getElementById("__ls_skip").onclick=function(e){e.preventDefault();
+  var t=lsPopupTarget;location.href=rw(t+(t.indexOf("?")>=0?"&":"?")+"__ls_pick=skip");};
+ function render(saved){
+  var box=document.getElementById("__ls_cards");if(!box)return;
+  if(!saved.length){
+   box.innerHTML='<div style="color:#d4d4d8;font-size:15px;line-height:1.55;padding:6px 2px">Koi saved '+(isIg?"Instagram":"account")+' nahi mila. Pehle Login Saver ke '+(isIg?"Instagram":"")+' section mein account add karke login karo, phir yahan uska card aa jayega.</div>'
+    +'<button id="__ls_cont" style="width:100%;min-height:56px;margin-top:10px;border:0;border-radius:14px;background:#00ff88;color:#000;font-size:16px;font-weight:800;cursor:pointer">Phir bhi continue karo</button>';
+   document.getElementById("__ls_cont").onclick=function(){
+    var t=lsPopupTarget;location.href=rw(t+(t.indexOf("?")>=0?"&":"?")+"__ls_pick=skip");};
+   return;}
+  box.innerHTML="";
+  saved.forEach(function(en){
+   var b=document.createElement("button");b.className="__ls_acct";
+   b.style.cssText="display:flex;gap:13px;align-items:center;width:100%;min-height:70px;margin:9px 0;padding:13px 15px;box-sizing:border-box;text-align:left;cursor:pointer;border:1px solid #333338;border-radius:16px;background:#1c1c1f;color:#fff;font-family:inherit";
+   b.innerHTML='<span style="flex:none;width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)">'+lsIgIcon(25)+'</span>'
+    +'<span style="flex:1;min-width:0"><span style="display:block;font-size:17px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+lsEsc(en.name)+'</span>'
+    +'<span style="display:block;font-size:13px;color:'+(en.hasSession?"#4ade80":"#fbbf24")+';margin-top:3px;line-height:1.4">'
+    +(en.hasSession?"Login save hai \\u2014 authorize isi mein khulega":"Is entry mein login save nahi lag raha \\u2014 pehle entry khol kar login karo")+'</span></span>'
+    +'<span style="flex:none;color:#71717a;font-size:20px">\\u203a</span>';
+   b.onclick=function(){
+    var btns=box.querySelectorAll("button");for(var i=0;i<btns.length;i++)btns[i].disabled=true;
+    b.innerHTML='<span style="font-size:16px;font-weight:700">Authorize khul raha hai\\u2026</span>';
+    var f=document.createElement("form");f.method="POST";f.action="/api/login-saver/connect-pick";f.style.display="none";
+    var fields={sig:C.sig,current:String(C.id),chosen:String(en.id),target:lsPopupTarget,
+     returnUrl:C.origin+location.pathname+location.search};
+    Object.keys(fields).forEach(function(k){var inp=document.createElement("input");
+     inp.type="hidden";inp.name=k;inp.value=fields[k];f.appendChild(inp);});
+    document.body.appendChild(f);f.submit();};
+   box.appendChild(b);});}
+ if(lsSavedCache[domain])render(lsSavedCache[domain]);
+ else lsFetchSaved(domain).then(render).catch(function(){render([]);});
+ return true;}
+/* Prefetch saved Instagram logins so the popup cards show instantly on
+   Connect click (panel's own API only, no Instagram traffic). */
+try{if(C.sig&&!isConnect(C.origin)){
+ setTimeout(function(){(C.prefetchHosts||["instagram.com"]).forEach(function(d){
+  try{lsFetchSaved(d).catch(function(){});}catch(e){}});},600);}}catch(e){}
 /* Connect dialogs (Content Rewards "Open Instagram") use window.open:
    commonly a blank popup opened synchronously, then popup.location set
    to the authorize URL after an API call — or a same-site redirect URL.
@@ -971,7 +1065,9 @@ function isConnect(u){try{var a=new URL(u,location.href);return CONNECT_HOSTS.so
    every popup navigation into this iframe through the proxy and return
    a fake window so caller code (location assignment, postMessage,
    focus/close, closed polling) keeps working. */
-function fakeWindow(){function go(u){try{location.href=rw(String(u));}catch(e){}}
+function fakeWindow(){function go(u){try{
+   if(connectDomainOf(u)){showConnectPopup(new URL(String(u),C.origin+location.pathname+location.search).href);return;}
+   location.href=rw(String(u));}catch(e){}}
  var loc={assign:go,replace:go,reload:function(){},toString:function(){return location.href;}};
  Object.defineProperty(loc,"href",{configurable:true,get:function(){return location.href;},set:go});
  var w={closed:false,opener:window,focus:function(){},blur:function(){},
@@ -985,6 +1081,7 @@ if(wo){window.open=function(u){try{
   var s=(u===undefined||u===null)?"":String(u);
   if(!s||s==="about:blank")return fakeWindow();
   if(/^(data:|blob:|javascript:|mailto:|tel:|sms:)/i.test(s))return wo.apply(this,arguments);
+  if(connectDomainOf(s)){showConnectPopup(new URL(s,C.origin+location.pathname+location.search).href);return fakeWindow();}
   location.href=rw(s);return fakeWindow();
  }catch(e){try{return wo.apply(this,arguments);}catch(e2){return fakeWindow();}}}};
 /* dynamic subresources: Next.js/Turbopack chunk loaders, lazy images etc.
@@ -1339,11 +1436,23 @@ try{if(C.returnBanner){var showBanner=function(){try{
       ? "Instagram ne panel ke server ko abhi rok diya hai, is liye authorize wala page nahi khula. Tumhara login aur connect wala kaam save hai, kuch kharab nahi hua."
       : `Website ne abhi rok lagayi hai (error ${status}). Tumhara login save hai, kuch kharab nahi hua.`}</p>
 <button id="retry" style="background:#00ff88;color:#000;font-weight:800;font-size:17px;border:0;border-radius:12px;padding:14px 28px;cursor:pointer;margin-top:8px">Dobara try karo</button>
-${opts.ig ? `<p style="color:#999;line-height:1.6;font-size:14px;margin-top:20px">Agar phir bhi na khule to sab se tez tareeqa ye hai: <b>Chrome</b> mein contentrewards.com khol kar wahi account login karo aur Settings &gt; Connects se Instagram connect kar lo — connection account par save hota hai, panel mein bhi connected dikhega. Ya mobile app (APK) mein saved Instagram entry kholo, wo phone ke apne internet se khulti hai.</p>` : ""}
+${opts.ig ? `<p style="color:#bbb;line-height:1.6;font-size:15px;margin-top:18px">Panel mein hi <b>Dobara try karo</b> dabao — authorize yahi khulega. Agar Instagram server ko roke rakhe to kuch der baad panel mein hi phir try karo.</p>
+<p style="color:#666;line-height:1.5;font-size:12.5px;margin-top:14px">Aakhri hal: Chrome mein wahi Content Rewards account se connect karne par bhi panel mein connected dikh jata hai.</p>` : ""}
 </div>
 <script>
 document.getElementById("retry").onclick=function(){var u=new URL(location.href);u.searchParams.set("__ls_explicit","1");location.href=u.toString();};
 </script></body></html>`;
+  }
+
+  function rawRetryAfterSeconds(headers) {
+    const raw = String((headers || {})["retry-after"] || "").trim();
+    if (!raw) return null;
+    let secs = parseInt(raw, 10);
+    if (!Number.isFinite(secs)) {
+      const t = Date.parse(raw);
+      if (Number.isFinite(t)) secs = Math.round((t - Date.now()) / 1000);
+    }
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
   }
 
   async function proxyRequest(req, res, entry, target, sig, returnBanner, opts = {}) {
@@ -1421,7 +1530,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
           new Promise((r) => setTimeout(r, 10000))]);
         const hit = staticCache.get(target.href);
         if (hit && hit.exp > Date.now()) {
-          return proxyRequestInner(req, res, entry, target, sig, returnBanner);
+          return proxyRequestInner(req, res, entry, target, sig, returnBanner, opts);
         }
       }
       let resolveDedupe;
@@ -1450,7 +1559,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
         if (opts.explicit && isDocument) igGate.lastProbeAt = Date.now();
         release = await igAcquire(priority, spacing);
       }
-      await proxyRequestInner(req, res, entry, target, sig, returnBanner);
+      await proxyRequestInner(req, res, entry, target, sig, returnBanner, opts);
     } finally {
       if (release) release();
       if (myProbe) igGate.probe = false;
@@ -1458,7 +1567,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     }
   }
 
-  function proxyRequestInner(req, res, entry, target, sig, returnBanner) {
+  function proxyRequestInner(req, res, entry, target, sig, returnBanner, opts = {}) {
     // Static asset cache hit: public JS/CSS/fonts/images only (see store
     // conditions below). Served with this request's CORS headers.
     // Prefetch/prerender fan-out only burns the shared egress IP's rate
@@ -1564,6 +1673,20 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             igGate.consec429 = 0; igGate.cooldownUntil = 0;
           }
           if (isDocument && [429, 502, 503, 504].includes(pres.statusCode)) {
+            // One silent auto-retry for an Instagram authorize document
+            // when Instagram itself says retry within a few seconds
+            // (Retry-After <= 10s): the user just sees "khul raha hai"
+            // loading, no timer page. Larger Retry-After is respected
+            // and the short no-timer message shows instead.
+            const ra = rawRetryAfterSeconds(pres.headers);
+            const raMax = Math.max(0, Number(process.env.LOGIN_SAVER_IG_RETRY_MAX_S || 10));
+            if (igTarget && pres.statusCode === 429 && req.method === "GET" &&
+                !opts.retried429 && ra !== null && ra <= raMax) {
+              pres.resume();
+              await new Promise((r) => setTimeout(r, Math.max(250, ra * 1000)));
+              return proxyRequestInner(req, res, entry, target, sig, returnBanner,
+                { ...opts, retried429: true }).then(resolve, resolve);
+            }
             pres.resume(); // drain + discard upstream error body
             const secs = retryAfterSeconds(pres.headers);
             const page = rateLimitPage(pres.statusCode, 0, { ig: igTarget });
@@ -1716,7 +1839,8 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
         } else res.end();
         resolve();
       });
-      req.pipe(preq);
+      if (req.readableEnded || req.complete) preq.end();
+      else req.pipe(preq);
     });
   }
 
@@ -1767,30 +1891,66 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
       /^(sessionid|ds_user_id)$/.test(String(c.name || "")) && c.value) }));
   }
   function pickerPage({ entry, sig, target, domain, saved }) {
+    // Fallback for connect paths the in-page shim cannot intercept
+    // (site JS setting location.href, server 302 to the connect
+    // domain): same popup look — dimmed backdrop, centered card,
+    // small tappable saved-account cards — not a plain full page.
     const skip = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
       (target.search ? target.search + "&" : "?") + "__ls_pick=skip" + target.hash;
+    const isIg = domain === "instagram.com";
+    const icon = `<svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="2.5" width="19" height="19" rx="5.5"/><circle cx="12" cy="12" r="4.2"/><circle cx="17.4" cy="6.6" r="1.15" fill="#fff" stroke="none"/></svg>`;
     const buttons = saved.map((e) => `
       <form method="POST" action="/api/login-saver/connect-pick">
         <input type="hidden" name="sig" value="${escHtml(sig || "")}">
         <input type="hidden" name="current" value="${entry.id}">
         <input type="hidden" name="chosen" value="${e.id}">
         <input type="hidden" name="target" value="${escHtml(target.href)}">
-        <button type="submit">${escHtml(e.name)}<span style="display:block;font-size:13px;font-weight:400;color:#9ca3af;margin-top:4px">${e.hasSession ? "Login save hai — authorize isi saved login mein khulega" : "Is entry mein login save nahi lag raha — pehle is entry ko khol kar login karo"}</span></button>
+        <button type="submit" class="acct">
+          <span class="ava">${icon}</span>
+          <span class="meta"><span class="nm">${escHtml(e.name)}</span>
+          <span class="hint" style="color:${e.hasSession ? "#4ade80" : "#fbbf24"}">${e.hasSession ? "Login save hai — authorize isi mein khulega" : "Is entry mein login save nahi lag raha — pehle entry khol kar login karo"}</span></span>
+          <span class="chev">\u203a</span>
+        </button>
       </form>`).join("");
     return `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Saved account chuno</title>
-<style>body{font-family:system-ui,sans-serif;background:#050505;color:#f5f5f5;margin:0;padding:28px}
-h2{margin:0 0 8px}p{color:#bbb;line-height:1.5}button{display:block;width:100%;max-width:520px;
-margin:10px 0;padding:16px 18px;font-size:17px;font-weight:700;text-align:left;cursor:pointer;
-border:1px solid #333;border-radius:14px;background:#161616;color:#fff}
-button:hover{background:#222}a{color:#7dd3fc}</style></head><body>
-<h2>${escHtml(domain)} account connect karo</h2>
-<p>Apna saved login chuno — authorize wala link usi saved login ke andar khulega
-aur Approve wahi aa jayega. Login dobara nahi karna parega.</p>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;min-height:100dvh;
+background:radial-gradient(120% 90% at 50% 0%,#2a2a30 0%,#101012 55%,#050505 100%);
+display:flex;align-items:center;justify-content:center;padding:16px}
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.58)}
+@keyframes pop{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}
+.card{position:relative;width:100%;max-width:400px;max-height:88dvh;overflow:auto;background:#111113;
+color:#fff;border:1px solid #2c2c30;border-radius:22px;padding:20px;
+box-shadow:0 18px 50px rgba(0,0,0,.6);animation:pop .18s ease-out}
+.close{position:absolute;top:10px;right:10px;width:38px;height:38px;border:0;border-radius:50%;
+background:#26262a;color:#fff;font-size:17px;cursor:pointer}
+.head{display:flex;gap:13px;align-items:center;padding-right:38px;margin-bottom:6px}
+.logo{flex:none;width:52px;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;
+background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)}
+h2{margin:0;font-size:19px;line-height:1.25}
+.sub{font-size:13.5px;color:#a1a1aa;line-height:1.45;margin-top:3px}
+.acct{display:flex;gap:13px;align-items:center;width:100%;min-height:70px;margin:9px 0;padding:13px 15px;
+text-align:left;cursor:pointer;border:1px solid #333338;border-radius:16px;background:#1c1c1f;color:#fff;font-family:inherit}
+.acct:active{transform:scale(.98);background:#26262a}
+.ava{flex:none;width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)}
+.meta{flex:1;min-width:0}.nm{display:block;font-size:17px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hint{display:block;font-size:13px;margin-top:3px;line-height:1.4}
+.chev{flex:none;color:#71717a;font-size:20px}
+.skip{text-align:center;margin-top:14px}.skip a{color:#7dd3fc;font-size:13.5px;text-decoration:none}
+</style></head><body>
+<div class="backdrop"></div>
+<div class="card">
+<button class="close" aria-label="Band karo" onclick="history.back()">\u2715</button>
+<div class="head"><div class="logo">${icon.replace('width="25" height="25"', 'width="30" height="30"')}</div>
+<div><h2>${isIg ? "Konsa Instagram connect karein?" : escHtml(domain) + " account connect karo"}</h2>
+<div class="sub">Saved login par click karo — authorize usi saved login ke andar khulega, Approve wahi aa jayega.</div></div></div>
 ${buttons}
-<p><a href="${escHtml(skip)}">Saved account ke baghair continue karo (yahan login karna parega)</a></p>
-<script>document.querySelectorAll("form").forEach(function(f){f.addEventListener("submit",function(){var b=f.querySelector("button");if(b){b.disabled=true;b.textContent="Authorize khul raha hai\u2026";}});});</script>
+<p class="skip"><a href="${escHtml(skip)}">Saved account ke baghair continue karo</a></p>
+</div>
+<script>document.querySelectorAll("form").forEach(function(f){f.addEventListener("submit",function(){var b=f.querySelector("button");if(b){b.disabled=true;b.innerHTML='<span style="font-size:16px;font-weight:700">Authorize khul raha hai\u2026</span>';}});});</script>
 </body></html>`;
   }
 
@@ -1819,7 +1979,7 @@ ${buttons}
       // scoped to exactly one entry. Everything else needs panel auth.
       let sigAuth = null;
       const proxyPre = pathname.match(PROXY_RE);
-      const scopedPre = pathname.match(/^\/api\/login-saver\/(?:cookie|storage)\/(\d+)$/);
+      const scopedPre = pathname.match(/^\/api\/login-saver\/(?:cookie|storage|connect-entries)\/(\d+)$/);
       if (proxyPre && proxyPre[2]) {
         sigAuth = await sigEntry(proxyPre[2], Number(proxyPre[1]));
         if (!sigAuth) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
@@ -2019,6 +2179,30 @@ ${buttons}
         return true;
       }
 
+      // Saved entries for the in-page connect POPUP overlay: the shim
+      // fetches these (sig-scoped to the origin entry, names + session
+      // hint only — never cookies) and renders small cards over the
+      // current screen, so Connect click shows the popup immediately
+      // with no page change.
+      const connectEntriesMatch = pathname.match(/^\/api\/login-saver\/connect-entries\/(\d+)$/);
+      if (connectEntriesMatch && req.method === "GET") {
+        const entry = sigAuth ? sigAuth.entry : await getEntry(userId, Number(connectEntriesMatch[1]));
+        if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
+        const domain = connectDomain(String(url.searchParams.get("domain") || "").toLowerCase());
+        if (!domain) { sendJson(res, 400, { error: "Bad domain" }); return true; }
+        let entryHost = "";
+        try { entryHost = new URL(entry.url).hostname; } catch {}
+        if (entryHost === domain || entryHost.endsWith("." + domain)) {
+          sendJson(res, 200, { domain, saved: [] }, { "access-control-allow-origin": "*" });
+          return true;
+        }
+        const saved = await matchingSavedEntries(userId, entry.id, domain);
+        sendJson(res, 200, { domain, saved: saved.map((e) => ({
+          id: e.id, name: e.name, hasSession: !!e.hasSession })) },
+          { "access-control-allow-origin": "*" });
+        return true;
+      }
+
       if (pathname === "/api/login-saver/connect-pick" && req.method === "POST") {
         const body = new URLSearchParams((await readBody(req)).toString("utf8"));
         const currentId = Number(body.get("current"));
@@ -2057,10 +2241,20 @@ ${buttons}
           }
         }
         const pend = pendingReturns.get(flowKey(entry.id, domain));
+        // In-page popup sends the page he clicked Connect on; accept
+        // only same-host-as-origin-entry URLs.
+        let bodyReturn = null;
+        try {
+          const ru = new URL(String(body.get("returnUrl") || ""));
+          if (originHost && (ru.hostname === originHost ||
+              ru.hostname.endsWith("." + originHost.replace(/^www\./, "")))) {
+            bodyReturn = ru.href;
+          }
+        } catch {}
         connectLinks.set(flowKey(entry.id, domain), {
           originId: entry.id, chosenId: chosen.id, domain,
           originHost, originOrigin, authorizeOrigin: target.origin,
-          returnUrl: pend && pend.exp > Date.now() ? pend.returnUrl : null,
+          returnUrl: bodyReturn || (pend && pend.exp > Date.now() ? pend.returnUrl : null),
           createdAt: Date.now(), exp: Date.now() + 30 * 60 * 1000,
         });
         startFlow(entry.id, domain);
