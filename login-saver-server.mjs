@@ -908,8 +908,16 @@ try{var __tbCache=null;
 /* Present the clean target URL ("/login", not "/api/login-saver/p/.../login")
    so SPA routers (Next/React Router) match routes like in Chrome. All
    network traffic still goes through the proxy via rw() below. */
-try{var __m=location.pathname.match(/^\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+\\.[A-Za-z0-9_-]+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
- if(__m)history.replaceState(history.state,"",(__m[1]||"/")+location.search+location.hash);}catch(e){}
+/* NOTE: sig is exp.user.mac (two dots) -- the old one-dot regex here
+   never matched, so the clean URL was never presented and SPA routers
+   that key off location.pathname (Instagram Comet) rendered their
+   "page isn't available" route: Log in / Sign up clicks dead. Strip
+   the known prefix first, generic regex as fallback. */
+try{var __clean=null;
+ if(location.pathname.indexOf(C.prefix)===0)__clean=location.pathname.slice(C.prefix.length)||"/";
+ else{var __m=location.pathname.match(/^\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+(?:\\.[A-Za-z0-9_-]+)+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
+  if(__m)__clean=__m[1]||"/";}
+ if(__clean!==null)history.replaceState(history.state,"",__clean+location.search+location.hash);}catch(e){}
 function b64(o){return btoa(o).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");}
 function rw(u){try{if(!u||typeof u!=="string")return u;
  if(/^(data:|blob:|javascript:|mailto:|tel:|sms:|about:|#)/i.test(u))return u;
@@ -948,7 +956,7 @@ if(OW){var WS=function(u,p){try{var a=new URL(u,location.href);
  ["CONNECTING","OPEN","CLOSING","CLOSED"].forEach(function(k){WS[k]=OW[k];});
  try{Object.defineProperty(window,"WebSocket",{value:WS,configurable:true,writable:true});}catch(e){window.WebSocket=WS;}}
 function cleanUrl(u){try{u=String(u);
- var m=u.match(/^(?:https?:\\/\\/[^/]+)?\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+\\.[A-Za-z0-9_-]+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
+ var m=u.match(/^(?:https?:\\/\\/[^/]+)?\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+(?:\\.[A-Za-z0-9_-]+)+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
  if(m)return m[1]||"/";
  if(/^https?:\\\/\\\//i.test(u)){var a=new URL(u);return a.pathname+a.search+a.hash;}
  return u;}catch(e){return u;}}
@@ -969,6 +977,20 @@ document.addEventListener("click",function(e){try{var a=e.target&&e.target.close
      through the proxy instead (connect links then hit the saved-account
      picker / authorize / cooldown flow in-panel). */
   if(h&&(a.target==="_blank"||a.target==="_new")&&!/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(h)){e.preventDefault();location.href=rw(h);return;}
+  /* Instagram (Comet) anchor clicks: the DOM href has already been
+     rewritten to the proxy path, React's router reads it, matches no
+     route and the click appears dead (Log in / Sign up did nothing).
+     On Instagram origins, take the click ourselves and do a real
+     document navigation through the proxy -- the login/signup page
+     then loads fully, session jar intact. */
+  if(/instagram\.com$/i.test(new URL(C.origin).hostname)&&
+     !/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(h)){
+   e.preventDefault();e.stopPropagation();
+   var cp=cleanUrl(h);
+   if(cp.charAt(0)!=="/"){location.href=rw(h);return;}
+   history.pushState({},"",cp);
+   window.dispatchEvent(new PopStateEvent("popstate",{state:{}}));
+   return;}
   var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
 var CONNECT_HOSTS=C.connectHosts||["instagram.com","facebook.com","tiktok.com","youtube.com","accounts.google.com","x.com","twitter.com","discord.com","twitch.tv","spotify.com","linkedin.com","snapchat.com","pinterest.com"];
 function isConnect(u){try{var a=new URL(u,location.href);return CONNECT_HOSTS.some(function(d){return a.hostname===d||a.hostname.endsWith("."+d);});}catch(e){return false;}}
@@ -1056,6 +1078,27 @@ function showConnectPopup(targetHref){
 try{if(C.sig&&!isConnect(C.origin)){
  setTimeout(function(){(C.prefetchHosts||["instagram.com"]).forEach(function(d){
   try{lsFetchSaved(d).catch(function(){});}catch(e){}});},600);}}catch(e){}
+/* Instagram Comet boot inside the proxy lands on its error route
+   ("Page isn't available", Log in / Sign up clicks dead) even though
+   the server HTML and route definitions are fine -- the initial route
+   resolution fails under the panel origin. A pushState+popstate
+   re-route makes Comet load the real route (login form, inputs,
+   Forgot password / Create new account all work; verified headless
+   against real instagram.com). Watch briefly after boot and re-route
+   once per path if the error route is showing. */
+try{if(/instagram\.com$/i.test(new URL(C.origin).hostname)){
+ var __lsRerouted={},__lsTicks=0;
+ var __lsWatch=setInterval(function(){try{
+  __lsTicks++;
+  if(__lsTicks>40){clearInterval(__lsWatch);return;}
+  var t=document.body?document.body.innerText:"";
+  var err=/Page isn't available|Sorry, this page isn't available/.test(t);
+  if(err&&!document.querySelector("input")&&!__lsRerouted[location.pathname]){
+   __lsRerouted[location.pathname]=1;
+   history.pushState({},"",location.pathname+location.search);
+   window.dispatchEvent(new PopStateEvent("popstate",{state:{}}));
+  }
+ }catch(e){}},1000);}}catch(e){}
 /* Connect dialogs (Content Rewards "Open Instagram") use window.open:
    commonly a blank popup opened synchronously, then popup.location set
    to the authorize URL after an API call — or a same-site redirect URL.
@@ -1269,6 +1312,7 @@ try{if(C.returnBanner){var showBanner=function(){try{
       if (!headers["sec-fetch-user"]) headers["sec-fetch-user"] = "?1";
       if (!headers["upgrade-insecure-requests"]) headers["upgrade-insecure-requests"] = "1";
     }
+    delete headers["transfer-encoding"];
     headers.host = target.host;
     const jar = jarCookieHeader(entry.cookies, target);
     if (jar) headers.cookie = jar;
@@ -1455,7 +1499,33 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     return Number.isFinite(secs) && secs >= 0 ? secs : null;
   }
 
+  // CORS for locally-answered proxy responses: the sandboxed iframe has
+  // an opaque origin ("null"); without ACAO echo, Instagram's GraphQL /
+  // route-definition XHRs die with CORS errors and clicks go dead.
+  function corsHeaders(req, sig) {
+    if (req.headers.origin) {
+      return { "access-control-allow-origin": req.headers.origin,
+        "access-control-allow-credentials": "true",
+        "access-control-allow-headers": "*",
+        "access-control-allow-methods": "*",
+        "access-control-expose-headers": "*", vary: "Origin" };
+    }
+    return sig ? { "access-control-allow-origin": "*",
+      "access-control-expose-headers": "*" } : {};
+  }
+
   async function proxyRequest(req, res, entry, target, sig, returnBanner, opts = {}) {
+    // Buffer write bodies BEFORE any gate/cooldown delay: while awaiting
+    // the IG gate the client body finishes arriving, req.complete flips
+    // true, and the inner proxy then ended the upstream request with a
+    // content-length header but no body -- Instagram hung up (502, no
+    // CORS), GraphQL/route XHRs died, Comet rendered its error route
+    // and Log in / Sign up clicks did nothing.
+    if (!opts.bodyBuffer && req.method !== "GET" && req.method !== "HEAD") {
+      const chunks = []; let size = 0;
+      for await (const c of req) { size += c.length; if (size <= 16 * 1024 * 1024) chunks.push(c); }
+      opts = { ...opts, bodyBuffer: Buffer.concat(chunks) };
+    }
     const ig = isIgHost(target.hostname);
     const isDocument = req.method === "GET" &&
       (req.headers["sec-fetch-dest"] === "document" ||
@@ -1463,7 +1533,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     // Telemetry/logging beacons: answer locally, never burn rate budget.
     if (isIgTelemetry(target)) {
       req.resume();
-      res.writeHead(204, { "cache-control": "no-store" }); res.end();
+      res.writeHead(204, { "cache-control": "no-store", ...corsHeaders(req, sig) }); res.end();
       return;
     }
     const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname)
@@ -1501,6 +1571,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             "content-type": "application/json",
             "cache-control": "no-store",
             "retry-after": String(remaining),
+            ...corsHeaders(req, sig),
           });
           res.end(JSON.stringify({ error: "rate_limited_cooldown", retry_after: remaining }));
         }
@@ -1547,8 +1618,8 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
       if (ig && !cacheHit) {
         const priority = isDocument ? 10
           : /graphql|api/.test(target.pathname) ? 5 : 1;
-        const spacing = isDocument ? 50
-          : (isIgCdn(target.hostname) || cacheablePath) ? 15 : 120;
+        const spacing = isDocument ? 0
+          : (isIgCdn(target.hostname) || cacheablePath) ? 5 : 30;
         if (isDocument && igGate.consec429 > 0 &&
             (igCooldownRemaining() === 0 || opts.explicit)) {
           igGate.probe = true; myProbe = true;
@@ -1573,7 +1644,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     // Prefetch/prerender fan-out only burns the shared egress IP's rate
     // budget (Instagram 429s); the real navigation will fetch it anyway.
     if (/prefetch|prerender/i.test(String(req.headers.purpose || req.headers["sec-purpose"] || ""))) {
-      res.writeHead(204, { "cache-control": "no-store" }); res.end();
+      res.writeHead(204, { "cache-control": "no-store", ...corsHeaders(req, sig) }); res.end();
       return Promise.resolve();
     }
     const cacheablePath = /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico)$/i.test(target.pathname)
@@ -1593,19 +1664,28 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     }
     return new Promise((resolve) => {
       const lib = target.protocol === "https:" ? https : http;
+      const upHeaders = upstreamHeaders(req, target, entry);
+      if (opts.bodyBuffer) upHeaders["content-length"] = String(opts.bodyBuffer.length);
       const preq = lib.request({
         protocol: target.protocol,
         hostname: target.hostname,
         port: target.port || (target.protocol === "https:" ? 443 : 80),
         path: target.pathname + target.search,
         method: req.method,
-        headers: upstreamHeaders(req, target, entry),
+        headers: upHeaders,
         // A custom agent would bypass an env-configured egress proxy
         // (NODE_USE_ENV_PROXY); only reuse connections when direct.
+        // Non-GET never reuses a pooled socket: Instagram closes idle
+        // keep-alive connections aggressively, and a GraphQL/login POST
+        // on a stale socket dies with "socket hang up" (502, no CORS
+        // headers) -- Comet then renders its error route and every
+        // click (Log in / Sign up) is dead. Fresh socket for writes.
         agent: (process.env.https_proxy || process.env.HTTPS_PROXY ||
                 process.env.http_proxy || process.env.HTTP_PROXY)
           ? undefined
-          : (target.protocol === "https:" ? httpsAgent : httpAgent),
+          : (req.method !== "GET" && req.method !== "HEAD")
+            ? false
+            : (target.protocol === "https:" ? httpsAgent : httpAgent),
         lookup: safeLookup,
         timeout: 60000,
       }, async (pres) => {
@@ -1822,7 +1902,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
           src.on("error", () => { try { flush(true); } catch {} res.end(); resolve(); });
           pres.on("error", () => { res.end(); resolve(); });
         } catch (e) {
-          if (!res.headersSent) { res.writeHead(502, { "content-type": "text/plain" }); }
+          if (!res.headersSent) { res.writeHead(502, { "content-type": "text/plain", ...corsHeaders(req, sig) }); }
           res.end("Login Saver proxy error: " + e.message);
           resolve();
         }
@@ -1831,7 +1911,7 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
       preq.on("error", (e) => {
         if (!res.headersSent) {
           const blocked = e.code === "ESSRF";
-          res.writeHead(blocked ? 403 : 502, { "content-type": "text/html; charset=utf-8" });
+          res.writeHead(blocked ? 403 : 502, { "content-type": "text/html; charset=utf-8", ...corsHeaders(req, sig) });
           res.end(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;background:#050505;color:#f5f5f5;padding:24px">
             <h2>Ye website panel ke andar open nahi ho saki</h2>
             <p>${blocked ? "Security ki wajah se ye address block hai." : "Website se connection nahi ban saka (" + String(e.message).replace(/[<>&"]/g, "") + ")."}</p>
@@ -1839,7 +1919,8 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
         } else res.end();
         resolve();
       });
-      if (req.readableEnded || req.complete) preq.end();
+      if (opts.bodyBuffer) preq.end(opts.bodyBuffer);
+      else if (req.readableEnded || req.complete) preq.end();
       else req.pipe(preq);
     });
   }
