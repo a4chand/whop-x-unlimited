@@ -787,9 +787,14 @@ function cleanUrl(u){try{u=String(u);
 ["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=cleanUrl(u);return o.apply(this,arguments);}catch(e){try{return o.call(this,s,t);}catch(e2){return undefined;}}};});
 document.addEventListener("submit",function(e){try{var f=e.target;if(f&&f.action)f.action=rw(f.action);}catch(err){}},true);
 document.addEventListener("click",function(e){try{var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;
- if(a){var h=a.getAttribute("href");var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
+ if(a){var h=a.getAttribute("href");
+  if(h&&isConnect(h)&&(a.target==="_blank"||a.target==="_new")){e.preventDefault();location.href=rw(h);return;}
+  var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
+var CONNECT_HOSTS=["instagram.com","facebook.com","tiktok.com","youtube.com","accounts.google.com","x.com","twitter.com","discord.com","twitch.tv","spotify.com","linkedin.com","snapchat.com","pinterest.com"];
+function isConnect(u){try{var a=new URL(u,location.href);return CONNECT_HOSTS.some(function(d){return a.hostname===d||a.hostname.endsWith("."+d);});}catch(e){return false;}}
 var wo=window.open;
-if(wo){window.open=function(u){try{if(u)arguments[0]=rw(String(u));}catch(e){}return wo.apply(this,arguments);};}
+if(wo){window.open=function(u){try{if(u&&isConnect(String(u))){location.href=rw(String(u));return window;}
+ if(u)arguments[0]=rw(String(u));}catch(e){}return wo.apply(this,arguments);};}
 /* dynamic subresources: Next.js/Turbopack chunk loaders, lazy images etc.
    create elements and assign src/href — rewrite those assignments too,
    otherwise they hit the panel root (404) or escape the session. */
@@ -1114,6 +1119,68 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     });
   }
 
+  /* -------- saved-account picker for connect/OAuth redirects --------
+     When a proxied page (e.g. Content Rewards Settings > Connects)
+     navigates to a social connect domain, offer the user's saved
+     entries for that domain by name. Picking one copies that entry's
+     cookies/storage for the domain into the current entry's jar, then
+     continues the redirect chain inside the panel, so approval returns
+     to the originating site connected. No real account is touched
+     until the user picks it. */
+  const CONNECT_DOMAINS = ["instagram.com", "facebook.com", "tiktok.com",
+    "youtube.com", "accounts.google.com", "x.com", "twitter.com",
+    "discord.com", "twitch.tv", "spotify.com", "linkedin.com",
+    "snapchat.com", "pinterest.com"];
+  function connectDomain(host) {
+    return CONNECT_DOMAINS.find((d) => host === d || host.endsWith("." + d)) || null;
+  }
+  function escHtml(v) {
+    return String(v).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  async function matchingSavedEntries(userId, currentId, domain) {
+    const rows = await pg.query(
+      `SELECT id, name, url, cookies FROM login_saver_entries
+       WHERE user_id = ${escInt(userId)} AND id <> ${escInt(currentId)} ORDER BY id`);
+    return rows.map((r) => ({
+      id: Number(r.id), name: r.name, url: r.url, cookies: safeJson(r.cookies, []),
+    })).filter((e) => {
+      try {
+        const h = new URL(e.url).hostname;
+        if (h === domain || h.endsWith("." + domain)) return true;
+      } catch {}
+      return (e.cookies || []).some((c) => {
+        const d = String(c.domain || "").replace(/^\./, "");
+        return d === domain || d.endsWith("." + domain) || domain.endsWith("." + d);
+      });
+    });
+  }
+  function pickerPage({ entry, sig, target, domain, saved }) {
+    const skip = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
+      (target.search ? target.search + "&" : "?") + "__ls_pick=skip" + target.hash;
+    const buttons = saved.map((e) => `
+      <form method="POST" action="/api/login-saver/connect-pick">
+        <input type="hidden" name="sig" value="${escHtml(sig || "")}">
+        <input type="hidden" name="current" value="${entry.id}">
+        <input type="hidden" name="chosen" value="${e.id}">
+        <input type="hidden" name="target" value="${escHtml(target.href)}">
+        <button type="submit">${escHtml(e.name)}</button>
+      </form>`).join("");
+    return `<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Saved account chuno</title>
+<style>body{font-family:system-ui,sans-serif;background:#050505;color:#f5f5f5;margin:0;padding:28px}
+h2{margin:0 0 8px}p{color:#bbb;line-height:1.5}button{display:block;width:100%;max-width:520px;
+margin:10px 0;padding:16px 18px;font-size:17px;font-weight:700;text-align:left;cursor:pointer;
+border:1px solid #333;border-radius:14px;background:#161616;color:#fff}
+button:hover{background:#222}a{color:#7dd3fc}</style></head><body>
+<h2>${escHtml(domain)} account connect karo</h2>
+<p>Apna saved login chuno — yehi account connect hoga, panel ke andar hi.
+Login dobara nahi karna parega.</p>
+${buttons}
+<p><a href="${escHtml(skip)}">Saved account ke baghair continue karo (yahan login karna parega)</a></p>
+</body></html>`;
+  }
+
   /* ---------------- routes ---------------- */
   async function handle(req, res, url) {
     const pathname = url.pathname;
@@ -1153,7 +1220,11 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
         sigAuth.sig = url.searchParams.get("sig");
       }
       const userId = sigAuth ? sigAuth.userId : await authUser(req);
-      if (!userId) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+      // connect-pick verifies its entry sig in the route itself (picker
+      // form posts from the opaque-origin iframe with no panel cookie).
+      if (!userId && pathname !== "/api/login-saver/connect-pick") {
+        sendJson(res, 401, { error: "Unauthorized" }); return true;
+      }
       if (sigAuth && !proxyPre && !scopedPre) {
         sendJson(res, 403, { error: "Forbidden" }); return true;
       }
@@ -1290,6 +1361,40 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
         return true;
       }
 
+      if (pathname === "/api/login-saver/connect-pick" && req.method === "POST") {
+        const body = new URLSearchParams((await readBody(req)).toString("utf8"));
+        const currentId = Number(body.get("current"));
+        const chosenId = Number(body.get("chosen"));
+        const pickAuth = await sigEntry(body.get("sig"), currentId);
+        if (!pickAuth) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+        const target = validTargetUrl(String(body.get("target") || ""));
+        if (!target) { sendJson(res, 400, { error: "Bad target" }); return true; }
+        const chosen = await getEntry(pickAuth.userId, chosenId);
+        if (!chosen) { sendJson(res, 404, { error: "Saved entry nahi mili" }); return true; }
+        const entry = pickAuth.entry;
+        const domain = connectDomain(target.hostname) || target.hostname;
+        const keep = (entry.cookies || []).filter((c) => {
+          const d = String(c.domain || "").replace(/^\./, "");
+          return !(d === domain || d.endsWith("." + domain));
+        });
+        const copied = (chosen.cookies || []).filter((c) => {
+          const d = String(c.domain || "").replace(/^\./, "");
+          return d === domain || d.endsWith("." + domain) || domain.endsWith("." + d);
+        });
+        entry.cookies = [...keep, ...copied];
+        await saveJar(entry);
+        if (chosen.storage && chosen.storage[target.origin]) {
+          entry.storage = { ...(entry.storage || {}), [target.origin]: chosen.storage[target.origin] };
+          await saveStorage(entry);
+        }
+        const sig = body.get("sig");
+        const dest = proxyPrefix(entry.id, target.origin, sig) + target.pathname +
+          (target.search ? target.search + "&" : "?") + "__ls_pick=done" + target.hash;
+        res.writeHead(302, { location: dest, "cache-control": "no-store" });
+        res.end();
+        return true;
+      }
+
       const proxyMatch = pathname.match(PROXY_RE);
       if (proxyMatch) {
         const entry = sigAuth ? sigAuth.entry : await getEntry(userId, Number(proxyMatch[1]));
@@ -1299,6 +1404,25 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
         const target = new URL(origin + (proxyMatch[4] || "/") + url.search);
         if (!validTargetUrl(target.href)) { sendJson(res, 403, { error: "Blocked target" }); return true; }
         const sig = sigAuth ? sigAuth.sig : makeSig(userId, entry.id);
+        const pickMark = target.searchParams.get("__ls_pick");
+        if (pickMark) target.searchParams.delete("__ls_pick");
+        // Connect redirect intercept: document navigation to a social
+        // connect domain different from this entry's own site.
+        const domain = connectDomain(target.hostname);
+        let entryHost = "";
+        try { entryHost = new URL(entry.url).hostname; } catch {}
+        const isDoc = ["iframe", "document", ""].includes(String(req.headers["sec-fetch-dest"] || "")) &&
+          String(req.headers.accept || "").includes("text/html");
+        if (!pickMark && domain && req.method === "GET" && isDoc &&
+            !(entryHost === domain || entryHost.endsWith("." + domain))) {
+          const saved = await matchingSavedEntries(userId, entry.id, domain);
+          if (saved.length) {
+            const html = pickerPage({ entry, sig, target, domain, saved });
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+            res.end(html);
+            return true;
+          }
+        }
         await proxyRequest(req, res, entry, target, sig);
         return true;
       }
