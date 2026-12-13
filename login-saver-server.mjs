@@ -937,16 +937,47 @@ function rwSrcset(v){try{v=String(v);if(/^\\s*data:/i.test(v))return v;var parts
   if(url)parts.push(rw(url)+(desc?" "+desc:""));i=j;}
  return parts.join(", ");}catch(e){return v;}}
 var of=window.fetch;
-if(of){window.fetch=function(input,init){try{
+/* document.cookie writes sync to the server jar asynchronously; a
+   login submit fired immediately after JS sets a cookie (ig_did,
+   csrftoken) would otherwise reach Instagram without it. Track the
+   syncs and let proxied fetch/XHR wait for them (briefly) first.
+   Responses may also carry x-ls-cookies (non-HttpOnly Set-Cookie
+   pairs the proxy stripped): apply them to document.cookie so
+   x-csrftoken built from it never goes stale vs the jar. */
+window.__lsCookieSyncs=[];
+function lsWaitCookieSyncs(){try{
+ var pending=window.__lsCookieSyncs.filter(function(p){return !p.done;});
+ if(!pending.length)return null;
+ return Promise.race([Promise.all(pending.map(function(p){return p.promise;})),
+  new Promise(function(r){setTimeout(r,3000);})]);
+}catch(e){return null;}}
+function lsApplyResponseCookies(getHeader){try{
+ var v=getHeader("x-ls-cookies");if(!v)return;
+ var pairs=JSON.parse(decodeURIComponent(v));
+ if(window.__lsApplyCookies)window.__lsApplyCookies(pairs);
+}catch(e){}}
+if(of){window.fetch=function(input,init){var self=this;try{
  if(typeof input==="string"){input=rw(input);}
  else if(typeof URL!=="undefined"&&input instanceof URL){input=rw(input.href);}
  else if(input&&input.url){var nu=rw(input.url);if(nu!==input.url)input=new Request(nu,input);}
  init=init||{};
  if(isProxy(typeof input==="string"?input:(input&&input.url)||""))init.credentials="omit";
  else if(!init.credentials)init.credentials="include";
-}catch(e){}return of.call(this,input,init);};}
+}catch(e){}
+ var go=function(){return of.call(self,input,init).then(function(r){
+  try{lsApplyResponseCookies(function(n){return r.headers.get(n);});}catch(e){}
+  return r;});};
+ var wait=lsWaitCookieSyncs();
+ return wait?wait.then(go,go):go();};}
 var xo=XMLHttpRequest.prototype.open;
 XMLHttpRequest.prototype.open=function(m,u){try{var nu=rw(u);arguments[1]=nu;this.withCredentials=!isProxy(nu);}catch(e){}return xo.apply(this,arguments);};
+var xs=XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.send=function(){var self=this,args=arguments;try{
+ this.addEventListener("load",function(){try{
+  lsApplyResponseCookies(function(n){return self.getResponseHeader(n);});}catch(e){}});
+ var wait=lsWaitCookieSyncs();
+ if(wait){wait.then(function(){xs.apply(self,args);},function(){xs.apply(self,args);});return;}
+}catch(e){}return xs.apply(this,args);};
 var OW=window.WebSocket;
 if(OW){var WS=function(u,p){try{var a=new URL(u,location.href);
  if(a.protocol==="ws:"||a.protocol==="wss:"){var httpOrigin=(a.protocol==="wss:"?"https://":"http://")+a.host;
@@ -1224,7 +1255,7 @@ try{void window.caches;}catch(e){
 /* per-entry web storage, synced online */
 function makeStorage(initial,sync){var data={};Object.keys(initial||{}).forEach(function(k){data[k]=String(initial[k]);});
  var timer=null;function changed(){if(!sync)return;clearTimeout(timer);
-  timer=setTimeout(function(){try{fetch("/api/login-saver/storage/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
+  timer=setTimeout(function(){try{(of||fetch)("/api/login-saver/storage/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
    headers:{"content-type":"application/json"},body:JSON.stringify({origin:C.origin,data:data}),keepalive:true}).catch(function(){});}catch(e){}},400);}
  var store={getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(data,k)?data[k]:null;},
   setItem:function(k,v){data[String(k)]=String(v);changed();},
@@ -1242,6 +1273,18 @@ try{Object.defineProperty(window,"localStorage",{value:makeStorage(C.storage,tru
 try{Object.defineProperty(window,"sessionStorage",{value:makeStorage({},false),configurable:true});}catch(e){}
 /* per-entry document.cookie backed by the server jar */
 var cookieCache=C.cookies||"";
+/* Apply non-HttpOnly Set-Cookie pairs the proxy forwards in
+   x-ls-cookies, so document.cookie (and x-csrftoken built from it)
+   matches the jar cookie actually sent upstream. */
+window.__lsApplyCookies=function(pairs){try{
+ var parts=cookieCache?cookieCache.split("; "):[];
+ (pairs||[]).forEach(function(pair){var eq=String(pair).indexOf("=");
+  if(eq<=0)return;var nm=String(pair).slice(0,eq).trim();
+  var val=String(pair).slice(eq+1).trim();
+  parts=parts.filter(function(p){return p.split("=")[0]!==nm;});
+  if(val)parts.push(nm+"="+val);});
+ cookieCache=parts.join("; ");
+}catch(e){}};
 try{Object.defineProperty(document,"cookie",{configurable:true,
  get:function(){return cookieCache;},
  set:function(v){try{var pair=String(v).split(";")[0];var eq=pair.indexOf("=");
@@ -1249,10 +1292,14 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     parts=parts.filter(function(p){return p.split("=")[0]!==nm;});parts.push(pair.trim());
     cookieCache=parts.join("; ");}
    var cur=C.origin+location.pathname;
-   fetch("/api/login-saver/cookie/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
+   var rec={done:false,promise:null};
+   rec.promise=(of||fetch)("/api/login-saver/cookie/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
     headers:{"content-type":"application/json"},
     body:JSON.stringify({url:cur,cookie:String(v)}),
-    keepalive:true}).catch(function(){});}catch(e){}}});}catch(e){}
+    keepalive:true}).then(function(){rec.done=true;},function(){rec.done=true;});
+   window.__lsCookieSyncs.push(rec);
+   if(window.__lsCookieSyncs.length>50)window.__lsCookieSyncs=window.__lsCookieSyncs.slice(-50);
+  }catch(e){}}});}catch(e){}
 /* Back from a connect flow (e.g. Instagram Approve -> callback here):
    one-tap return to the page he started from (Settings > Connects). */
 try{if(C.returnBanner){var showBanner=function(){try{
@@ -1392,6 +1439,33 @@ try{if(C.returnBanner){var showBanner=function(){try{
     if (!isIgHost(host) || isIgCdn(host)) return false;
     return /^\/(ajax\/bz|logging|logging_client_events|beacon|pixel)(\/|$)/.test(target.pathname) ||
       /\/logging(_client_events)?(\/|$)/.test(target.pathname);
+  }
+  // Auth-critical Instagram requests: the login submit itself (modern IG
+  // web login is a Bloks async action, older flows POST
+  // /api/v1/web/accounts/login/ajax/), checkpoint/challenge code entry,
+  // and the login/challenge/authorize documents. These are explicit user
+  // actions — answering them locally during cooldown with a fake 429
+  // JSON made Instagram's own JS show "Can't find account / Try again"
+  // even with correct credentials, because the login never reached
+  // Instagram at all (user report 2026-12-13). They must always be
+  // forwarded (silently spaced, see proxyRequest), never faked.
+  function isIgAuthRequest(target, method, bodyBuffer) {
+    if (!isIgHost(target.hostname) || isIgCdn(target.hostname)) return false;
+    const p = target.pathname;
+    if (method === "GET") {
+      return /^\/(accounts\/login|accounts\/onetap|challenge|oauth\/authorize)(\/|$)/.test(p);
+    }
+    if (/^\/(accounts\/login|api\/v1\/web\/accounts\/login|api\/v1\/challenge|challenge|auth)(\/|$)/.test(p)) return true;
+    if (/^\/async\/wbloks\//.test(p)) {
+      const appid = target.searchParams.get("appid") || "";
+      if (/caa|login|challenge|auth/i.test(appid)) return true;
+      // Bloks action appid sometimes rides in the POST body instead.
+      if (bodyBuffer && bodyBuffer.length <= 262144) {
+        const s = bodyBuffer.toString("utf8", 0, Math.min(bodyBuffer.length, 65536));
+        if (/bloks\.caa|caa_login|login_params|challenge/i.test(s)) return true;
+      }
+    }
+    return false;
   }
   const igGate = { active: 0, queue: [], lastStart: 0,
     cooldownUntil: 0, consec429: 0, last429At: 0, lastProbeAt: 0, probe: false };
@@ -1550,9 +1624,25 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
       // keep Instagram's limit alive; that spacing is never shown as a
       // timer.
       const nowMs = Date.now();
-      const explicitProbe = opts.explicit && isDocument && remaining > 0 &&
-        nowMs - igGate.lastProbeAt >= explicitProbeMs();
-      if (explicitProbe) igGate.lastProbeAt = nowMs;
+      // Login submit / challenge / login+authorize documents are
+      // explicit user actions too: forward them even in cooldown
+      // (silently spaced like explicit probes; if the spacing has not
+      // elapsed yet, hold the request briefly server-side instead of
+      // answering with a fake local 429 that Instagram's JS renders
+      // as "Can't find account / Try again").
+      const authReq = isIgAuthRequest(target, req.method, opts.bodyBuffer);
+      if (authReq && remaining > 0) {
+        const waitMs = igGate.lastProbeAt + explicitProbeMs() - nowMs;
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, Math.min(waitMs, 10000)));
+        igGate.lastProbeAt = Date.now();
+        opts = { ...opts, explicit: true, authReq: true };
+      } else if (authReq) {
+        opts = { ...opts, authReq: true };
+      }
+      const explicitProbe = authReq && remaining > 0 ||
+        (opts.explicit && isDocument && remaining > 0 &&
+         nowMs - igGate.lastProbeAt >= explicitProbeMs());
+      if (explicitProbe && !authReq) igGate.lastProbeAt = nowMs;
       if (remaining > 0 && !explicitProbe) {
         // Cooldown: do NOT hit Instagram. Clicking/reloading here can
         // never extend Instagram's limit.
@@ -1577,8 +1667,10 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
         }
         return;
       }
-      if (isDocument && igGate.probe) {
+      if (isDocument && igGate.probe && !authReq) {
         // One probe at a time after a cooldown; others wait locally.
+        // Auth documents (login/challenge) are exempt: blocking the
+        // checkpoint page after a login submit strands the user.
         req.resume();
         const page = rateLimitPage(429, 0, { ig: true });
         res.writeHead(200, {
@@ -1616,9 +1708,9 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
     let myProbe = false;
     try {
       if (ig && !cacheHit) {
-        const priority = isDocument ? 10
+        const priority = (isDocument || opts.authReq) ? 10
           : /graphql|api/.test(target.pathname) ? 5 : 1;
-        const spacing = isDocument ? 0
+        const spacing = (isDocument || opts.authReq) ? 0
           : (isIgCdn(target.hostname) || cacheablePath) ? 5 : 30;
         if (isDocument && igGate.consec429 > 0 &&
             (igCooldownRemaining() === 0 || opts.explicit)) {
@@ -1707,6 +1799,26 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
           delete out.connection;
           delete out["keep-alive"];
           delete out["set-cookie"]; // jar is server-side only
+          // But the page's document.cookie must stay fresh: Instagram
+          // rotates csrftoken / sets ig_did etc. via XHR Set-Cookie,
+          // and its JS reads document.cookie to build x-csrftoken.
+          // With set-cookie stripped and no update path, the header
+          // went stale vs the jar cookie actually sent upstream --
+          // CSRF mismatch, login rejected as "try again". Hand the
+          // non-HttpOnly pairs to the shim in a custom header (same
+          // values a real browser would expose via document.cookie).
+          if (setCookies && setCookies.length) {
+            const pairs = [];
+            for (const raw of setCookies) {
+              if (/;\s*httponly/i.test(raw)) continue;
+              const pair = String(raw).split(";")[0].trim();
+              if (pair.includes("=") && pair.length <= 1024) pairs.push(pair);
+            }
+            if (pairs.length) {
+              const encoded = encodeURIComponent(JSON.stringify(pairs.slice(0, 20)));
+              if (encoded.length <= 8192) out["x-ls-cookies"] = encoded;
+            }
+          }
           delete out["x-frame-options"];
           delete out["content-security-policy"];
           delete out["content-security-policy-report-only"];
@@ -1748,9 +1860,25 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             (req.headers["sec-fetch-dest"] === "document" ||
              String(req.headers.accept || "").includes("text/html"));
           const igTarget = isIgHost(target.hostname);
-          if (igTarget && pres.statusCode === 429 && isDocument) igRecord429(pres.headers);
+          if (igTarget && pres.statusCode === 429 && (isDocument || opts.authReq)) igRecord429(pres.headers);
           if (igTarget && isDocument && pres.statusCode < 400) {
             igGate.consec429 = 0; igGate.cooldownUntil = 0;
+          }
+          // Login/challenge submit that Instagram itself 429s with a
+          // short Retry-After: one silent retry of the same buffered
+          // body (a 429 means it was not processed). Without this the
+          // user just sees Instagram JS render "Try again" and has to
+          // retype/re-click, which keeps the limit alive.
+          if (igTarget && opts.authReq && req.method === "POST" &&
+              pres.statusCode === 429 && !opts.retried429 && opts.bodyBuffer) {
+            const ra = rawRetryAfterSeconds(pres.headers);
+            const raMax = Math.max(0, Number(process.env.LOGIN_SAVER_IG_RETRY_MAX_S || 10));
+            if (ra !== null && ra <= raMax) {
+              pres.resume();
+              await new Promise((r) => setTimeout(r, Math.max(250, ra * 1000)));
+              return proxyRequestInner(req, res, entry, target, sig, returnBanner,
+                { ...opts, retried429: true }).then(resolve, resolve);
+            }
           }
           if (isDocument && [429, 502, 503, 504].includes(pres.statusCode)) {
             // One silent auto-retry for an Instagram authorize document
