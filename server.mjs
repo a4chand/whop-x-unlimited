@@ -13,7 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { createLoginSaver } from "./login-saver-server.mjs"; // A4 Chand Multiple Login Saver (in-panel, per-entry online sessions) import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
+import { createLoginSaver } from "./login-saver-server.mjs"; // A4 Chand Multiple Login Saver (in-panel, per-entry online sessions)
+import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = DIR; // index.html, assets, manifest, icons live here
