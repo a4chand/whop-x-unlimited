@@ -668,18 +668,43 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     // SRI hashes no longer match rewritten CSS/JS — browsers would block
     // those resources entirely (unstyled page, dead clicks). Drop them.
     out = out.replace(/\sintegrity\s*=\s*("[^"]*"|'[^']*')/gi, "");
-    out = out.replace(
-      /\b(href|src|action|poster|formaction|data-src|data-href|background|cite|data|longdesc|manifest|ping|xlink:href)\s*=\s*("([^"]*)"|'([^']*)')/gi,
-      (m, attr, q, dq, sq) => {
-        const val = dq !== undefined ? dq : sq;
-        const quote = q[0];
-        return `${attr}=${quote}${rewriteUrlValue(val, current, entryId, sig)}${quote}`;
+    // Rewrite ONLY subresource attributes (script/link/img/media) in the
+    // server HTML. Rewriting anchor hrefs (and other React-rendered
+    // attributes) makes the DOM disagree with the flight data: React
+    // hydration fails (#418), discards the server tree and client-renders
+    // a SECOND copy below it — the visible page stays the dead server
+    // copy and no click performs (contentrewards.com /c/* app pages:
+    // Submissions tabs, Join, Settings>Connects all dead, while the
+    // marketing homepage happened to recover). Anchors keep their real
+    // href; the shim rewrites them at click time and Next's router
+    // fetches RSC through the fetch shim. Forms likewise via the submit
+    // shim. Images/media are rewritten so they load through the entry
+    // session; the shim's MutationObserver re-proxies any attribute
+    // React later resets to an escaped URL.
+    const SUBRESOURCE_ATTRS = {
+      script: ["src"], link: ["href", "imagesrcset"],
+      img: ["src", "srcset"], source: ["src", "srcset"],
+      video: ["src", "poster"], audio: ["src"], track: ["src"],
+      embed: ["src"], iframe: ["src"], input: ["src"], object: ["data"],
+    };
+    out = out.replace(/<([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g,
+      (m, tag, attrs) => {
+        const allowed = SUBRESOURCE_ATTRS[tag.toLowerCase()];
+        if (!allowed || !attrs) return m;
+        const rewritten = attrs.replace(
+          /\b(href|src|srcset|imagesrcset|poster|data)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+          (am, attr, q, dq, sq) => {
+            const name = attr.toLowerCase();
+            if (!allowed.includes(name)) return am;
+            const val = dq !== undefined ? dq : sq;
+            if (name === "srcset" || name === "imagesrcset") {
+              if (/^\s*data:/i.test(val)) return am;
+              return `${attr}=${q[0]}${rewriteSrcset(val, (u) => rewriteUrlValue(u, current, entryId, sig))}${q[0]}`;
+            }
+            return `${attr}=${q[0]}${rewriteUrlValue(val, current, entryId, sig)}${q[0]}`;
+          });
+        return `<${tag}${rewritten}>`;
       });
-    out = out.replace(/\b(srcset|imagesrcset)\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, attr, q, dq, sq) => {
-      const val = dq !== undefined ? dq : sq;
-      if (/^\s*data:/i.test(val)) return m;
-      return `${attr}=${q[0]}${rewriteSrcset(val, (u) => rewriteUrlValue(u, current, entryId, sig))}${q[0]}`;
-    });
     // <base> would send relative URLs to the real site; drop it. The shim
     // presents the clean target URL, which is the correct base, and
     // relative attributes above are already rewritten into proxy space.
@@ -724,19 +749,41 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
   // NOTE: this is a template literal — every backslash meant for the
   // generated code must be doubled, or the shim dies with SyntaxError and
   // NOTHING is shimmed (that was a real bug: one single-escaped regex).
-  function injectScript(entryId, current, entry, sig) {
+  function injectScript(entryId, current, entry, sig, chunkBase) {
     const prefix = proxyPrefix(entryId, current.origin, sig);
     const cookieStr = jarCookieHeader(entry.cookies.filter((c) => !c.httpOnly), current);
     const storageData = (entry.storage && entry.storage[current.origin]) || {};
-    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData });
+    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData, chunkBase: chunkBase || "/_next/" });
     return `(function(){try{
 var C=${cfg};
-/* Turbopack (Next.js) keys chunk registrations by stripping its hardcoded
-   chunk base path ("https://<site>/_next/") from script srcs. Our script
-   srcs are proxy paths, so without this the entry chunk waits forever for
-   dependencies and the page never hydrates (looks right, clicks dead —
-   exactly the contentrewards.com failure). Point it at the proxy prefix. */
-try{window.TURBOPACK_CHUNK_BASE_PATH=C.prefix+"/_next/";}catch(e){}
+/* Turbopack (Next.js) keys chunk registrations by stripping its chunk
+   base path from script srcs. Our script srcs are proxy paths, so without
+   this the entry chunk waits forever for dependencies and the page never
+   hydrates (looks right, clicks dead). The base is NOT always "/_next/":
+   contentrewards.com serves its app under "/c/_next/" while marketing
+   pages use "/_next/" — hardcoding "/_next/" left every /c/* app page
+   (Submissions tabs, Join, Settings>Connects) with dead clicks while the
+   homepage worked. Server detects the real base from the HTML
+   (C.chunkBase); the getter also derives it from the Turbopack runtime
+   script's own src when read during its execution, as a safety net. */
+try{var __tbCache=null;
+ Object.defineProperty(window,"TURBOPACK_CHUNK_BASE_PATH",{configurable:true,enumerable:true,
+  get:function(){try{var cs=document.currentScript;
+    if(cs&&cs.src){var p=new URL(cs.src).pathname;var i=p.indexOf("/_next/");
+     if(i>=0&&p.indexOf(C.prefix)===0)__tbCache=p.slice(0,i+7);}
+   }catch(e){}
+   return __tbCache||(C.prefix+C.chunkBase);},
+  /* The runtime may assign its hardcoded absolute base
+     ("https://<site>/c/_next/"); translate any assignment into proxy
+     space or chunk-registration keys stop matching our relative
+     proxy script srcs and hydration stalls — intermittently, depending
+     on async chunk execution order. */
+  set:function(v){try{var p=new URL(String(v),location.href).pathname;
+    var i=p.indexOf("/_next/");
+    if(i>=0){__tbCache=C.prefix+p.slice(0,i+7);return;}
+   }catch(e){}
+   __tbCache=v;}});}catch(e){
+  try{window.TURBOPACK_CHUNK_BASE_PATH=C.prefix+C.chunkBase;}catch(e2){}}
 /* Present the clean target URL ("/login", not "/api/login-saver/p/.../login")
    so SPA routers (Next/React Router) match routes like in Chrome. All
    network traffic still goes through the proxy via rw() below. */
@@ -1074,7 +1121,13 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
             pending = pending.slice(cut);
             // Inject shim once, as early as possible in <head>.
             if (isHtml && !shimDone) {
-              const shim = "<script>" + injectScript(entry.id, target, entry, sig) + "</script>";
+              // Detect the site's real Next.js chunk base from this
+              // segment's asset URLs ("/_next/" vs "/c/_next/" etc.) so
+              // Turbopack chunk registration keys match (see shim note).
+              let chunkBase = "/_next/";
+              const cm = seg.match(/(?:src|href)\s*=\s*["'](?:https?:\/\/[^"']*?)?(\/[^"']*?\/_next\/)/i);
+              if (cm) chunkBase = cm[1];
+              const shim = "<script>" + injectScript(entry.id, target, entry, sig, chunkBase) + "</script>";
               if (/<head(\s[^>]*)?>/i.test(seg)) {
                 seg = seg.replace(/<head(\s[^>]*)?>/i, (m) => m + shim);
                 shimDone = true;
