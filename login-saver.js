@@ -74,111 +74,33 @@
   var INPUT = "width:100%;box-sizing:border-box;padding:12px;margin-bottom:10px;border-radius:10px;border:1px solid #333;background:#000;color:#fff;font-size:15px;";
 
   /* ---------- sidebar nav injection ---------- */
+  /* Panel renders the sidebar twice: desktop (hidden on mobile) and the
+     mobile side drawer opened by the three-lines button. Inject the
+     Login Saver link into EVERY copy, otherwise it never shows on mobile. */
   function injectNav() {
     if (!token()) return;
-    if (document.querySelector('a[data-a4-login-saver-nav="1"]')) return;
-    var anchor = document.querySelector('a[href="/slots-items"]') ||
-                 document.querySelector('a[href="/history"]');
-    if (!anchor || !anchor.parentNode) return;
-    var link = anchor.cloneNode(true);
-    link.setAttribute("href", ROUTE);
-    link.setAttribute("data-a4-login-saver-nav", "1");
-    link.removeAttribute("aria-current");
-    var walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
-    var replaced = false, node;
-    while ((node = walker.nextNode())) {
-      if (node.nodeValue && node.nodeValue.trim()) {
-        node.nodeValue = replaced ? "" : TITLE;
-        replaced = true;
+    var anchors = document.querySelectorAll('a[href="/slots-items"], a[href="/history"]');
+    var doneParents = [];
+    anchors.forEach(function (anchor) {
+      if (!anchor.parentNode || doneParents.indexOf(anchor.parentNode) !== -1) return;
+      if (anchor.parentNode.querySelector('a[data-a4-login-saver-nav="1"]')) return;
+      doneParents.push(anchor.parentNode);
+      var link = anchor.cloneNode(true);
+      link.setAttribute("href", ROUTE);
+      link.setAttribute("data-a4-login-saver-nav", "1");
+      link.removeAttribute("aria-current");
+      var walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
+      var replaced = false, node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeValue && node.nodeValue.trim()) {
+          node.nodeValue = replaced ? "" : TITLE;
+          replaced = true;
+        }
       }
-    }
-    if (!replaced) link.appendChild(document.createTextNode(TITLE));
-    link.title = TITLE;
-    anchor.parentNode.insertBefore(link, anchor.nextSibling);
-  }
-
-  /* ---------- mobile bottom nav (options must show on mobile) ---------- */
-  function injectMobileNav() {
-    if (!token()) return;
-    if (document.getElementById("a4-mobile-nav")) return;
-    if (!document.getElementById("a4-mobile-nav-style")) {
-      var st = document.createElement("style");
-      st.id = "a4-mobile-nav-style";
-      st.textContent =
-        "#a4-mobile-nav{display:none}" +
-        "@media (max-width:820px){" +
-        "#a4-mobile-nav{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:9400;" +
-        "background:#0b0b0b;border-top:1px solid #2a2a2a;padding:6px 4px calc(6px + env(safe-area-inset-bottom));gap:2px}" +
-        "#a4-mobile-nav a,#a4-mobile-nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;" +
-        "color:#f5f5f5;text-decoration:none;background:transparent;border:0;font-size:11px;font-weight:700;" +
-        "padding:7px 2px;border-radius:10px;cursor:pointer;font-family:inherit;min-width:0}" +
-        "#a4-mobile-nav a span,#a4-mobile-nav button span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}" +
-        "#a4-mobile-nav a.a4-active{color:#00ff88;background:rgba(0,255,136,.12)}" +
-        "body{padding-bottom:74px}" +
-        "}";
-      document.head.appendChild(st);
-    }
-    var bar = el("nav", "");
-    bar.id = "a4-mobile-nav";
-    var items = [
-      { href: "/dashboard", label: "Dashboard", icon: "⌂" },
-      { href: "/history", label: "Orders", icon: "▤" },
-      { href: "/slots-items", label: "New Slots", icon: "＋" },
-      { href: ROUTE, label: "Login Saver", icon: "🔐" },
-    ];
-    items.forEach(function (it) {
-      var a = el("a", "");
-      a.href = it.href;
-      if (location.pathname === it.href) a.className = "a4-active";
-      a.appendChild(el("span", "font-size:18px;line-height:1;", it.icon));
-      a.appendChild(el("span", "", it.label));
-      bar.appendChild(a);
+      if (!replaced) link.appendChild(document.createTextNode(TITLE));
+      link.title = TITLE;
+      anchor.parentNode.insertBefore(link, anchor.nextSibling);
     });
-    var menuBtn = el("button", "");
-    menuBtn.type = "button";
-    menuBtn.appendChild(el("span", "font-size:18px;line-height:1;", "☰"));
-    menuBtn.appendChild(el("span", "", "Menu"));
-    menuBtn.addEventListener("click", openMobileMenu);
-    bar.appendChild(menuBtn);
-    document.body.appendChild(bar);
-  }
-  function openMobileMenu() {
-    var old = document.getElementById("a4-mobile-menu");
-    if (old) { old.remove(); return; }
-    var sheet = el("div",
-      "position:fixed;inset:0;z-index:9450;background:rgba(0,0,0,.7);display:flex;align-items:flex-end;");
-    sheet.id = "a4-mobile-menu";
-    var box = el("div",
-      "width:100%;max-height:82vh;overflow-y:auto;background:#0b0b0b;border-top:1px solid #2a2a2a;" +
-      "border-radius:18px 18px 0 0;padding:16px 16px calc(20px + env(safe-area-inset-bottom));color:#f5f5f5;");
-    box.appendChild(el("div", "font-weight:800;font-size:17px;margin-bottom:12px;", "Saare Options"));
-    var seen = {};
-    var links = [];
-    document.querySelectorAll('a[href^="/"]').forEach(function (a) {
-      var href = a.getAttribute("href");
-      var label = (a.textContent || "").trim().replace(/\s+/g, " ");
-      if (!href || href === "/" || !label || seen[href]) return;
-      seen[href] = 1;
-      links.push({ href: href, label: label.slice(0, 60) });
-    });
-    [{ href: "/dashboard", label: "Dashboard" }, { href: "/history", label: "Orders History" },
-     { href: "/slots-items", label: "New Slots" }, { href: ROUTE, label: TITLE }].forEach(function (it) {
-      if (!seen[it.href]) { seen[it.href] = 1; links.push(it); }
-    });
-    links.forEach(function (it) {
-      var a = el("a",
-        "display:block;padding:14px 12px;margin-bottom:8px;border:1px solid #2a2a2a;border-radius:12px;" +
-        "background:#121212;color:#f5f5f5;text-decoration:none;font-weight:700;font-size:15px;", it.label);
-      a.href = it.href;
-      box.appendChild(a);
-    });
-    var close = el("button", "width:100%;" + BTN2, "Band karo");
-    close.type = "button";
-    close.addEventListener("click", function () { sheet.remove(); });
-    box.appendChild(close);
-    sheet.appendChild(box);
-    sheet.addEventListener("click", function (e) { if (e.target === sheet) sheet.remove(); });
-    document.body.appendChild(sheet);
   }
 
   /* ---------- section page ---------- */
@@ -197,7 +119,7 @@
     if (document.getElementById("a4-login-saver-page")) return;
     document.title = TITLE;
 
-    var page = el("div", "position:fixed;inset:0;z-index:9000;overflow-y:auto;background:#050505;color:#f5f5f5;font-family:inherit;padding:20px 16px 110px;");
+    var page = el("div", "position:fixed;inset:0;z-index:9000;overflow-y:auto;background:#050505;color:#f5f5f5;font-family:inherit;padding:20px 16px 40px;");
     page.id = "a4-login-saver-page";
     var wrap = el("div", "max-width:760px;margin:0 auto;");
     page.appendChild(wrap);
@@ -616,7 +538,13 @@
       .then(loadEntries);
   }
 
-  function tick() { injectNav(); injectMobileNav(); renderPage(); }
+  function tick() {
+    ["a4-mobile-nav", "a4-mobile-menu", "a4-mobile-nav-style"].forEach(function (id) {
+      var stale = document.getElementById(id);
+      if (stale) stale.remove();
+    });
+    injectNav(); renderPage();
+  }
   function start() {
     tick();
     new MutationObserver(function () { tick(); })
