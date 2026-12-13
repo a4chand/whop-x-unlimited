@@ -316,8 +316,9 @@
       frame.title = entry.name;
       frame.style.cssText = "flex:1;width:100%;border:0;background:#fff;";
       frame.setAttribute("sandbox",
-        "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock");
-      frame.setAttribute("allow", "camera; microphone; clipboard-read; clipboard-write; fullscreen");
+        "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-presentation");
+      frame.setAttribute("allow", "camera; microphone; clipboard-read; clipboard-write; fullscreen; autoplay; encrypted-media; picture-in-picture");
+      frame.setAttribute("referrerpolicy", "same-origin");
       viewer.appendChild(frame);
       document.body.appendChild(viewer);
 

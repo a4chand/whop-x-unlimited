@@ -31,6 +31,7 @@ import net from "node:net";
 import tls from "node:tls";
 import dns from "node:dns";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 
 /* ============================ Postgres client ============================ */
 
@@ -435,7 +436,18 @@ function jarCookieHeader(jar, url) {
 
 /* ============================ handler ============================ */
 
-const PROXY_RE = /^\/api\/login-saver\/p\/(\d+)\/([A-Za-z0-9_-]+)(\/.*)?$/;
+// Proxy URLs carry a signed, entry-scoped token segment:
+//   /api/login-saver/p/<entryId>/<sig>/<originB64>/<path>
+// Why: the viewer iframe is sandboxed WITHOUT allow-same-origin (so a saved
+// site can never read the panel token / call panel APIs), which gives it an
+// opaque origin — and browsers do not send the panel session cookie on
+// subresource/form requests from an opaque origin. Without the sig, every
+// CSS/JS/image/form request 401s and the site renders broken with dead
+// clicks. The sig is HMAC(sessionSecret, userId.entryId.exp), scoped to one
+// entry, deterministic per day (so asset caching still works), valid ~7 days;
+// opening the entry again mints a fresh one. Legacy no-sig URLs still work
+// via the session cookie.
+const PROXY_RE = /^\/api\/login-saver\/p\/(\d+)\/(?:([A-Za-z0-9]+\.[A-Za-z0-9_-]+)\/)?([A-Za-z0-9_-]+)(\/.*)?$/;
 
 function originToB64(origin) { return Buffer.from(origin, "utf8").toString("base64url"); }
 function b64ToOrigin(b64) {
@@ -445,14 +457,54 @@ function b64ToOrigin(b64) {
     return u && u.origin === s ? s : null;
   } catch { return null; }
 }
-function proxyPrefix(entryId, origin) {
-  return `/api/login-saver/p/${entryId}/${originToB64(origin)}`;
+function proxyPrefix(entryId, origin, sig) {
+  return `/api/login-saver/p/${entryId}/${sig ? sig + "/" : ""}${originToB64(origin)}`;
 }
 
 export function createLoginSaver({ databaseUrl, sessionSecret }) {
   const pg = new PgClient(parseDbUrl(databaseUrl));
   let tableReady = null;
   const verifiedUsers = new Map(); // userId -> expiry ms
+
+  function makeSig(userId, entryId) {
+    const exp = (Math.floor(Date.now() / 86400000) + 7) * 86400000;
+    const mac = crypto.createHmac("sha256", sessionSecret)
+      .update(`ls1.${userId}.${entryId}.${exp}`).digest("base64url");
+    return `${exp.toString(36)}.${mac}`;
+  }
+  // Returns userId if sig is valid for this entry, else null. userId is not
+  // in the sig, so try the entry owner only via DB lookup by caller: here we
+  // verify against a candidate userId.
+  function verifySig(sig, userId, entryId) {
+    try {
+      const [exp36, mac] = String(sig || "").split(".");
+      const exp = parseInt(exp36, 36);
+      if (!Number.isFinite(exp) || exp < Date.now() || !mac) return false;
+      const expected = crypto.createHmac("sha256", sessionSecret)
+        .update(`ls1.${userId}.${entryId}.${exp}`).digest();
+      const actual = Buffer.from(mac, "base64url");
+      return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    } catch { return false; }
+  }
+  // Sig carries no userId, so resolve the entry owner from DB, then verify.
+  async function sigEntry(sig, entryId) {
+    if (!sig) return null;
+    await ensureTable();
+    const rows = await pg.query(
+      `SELECT id, user_id, name, url, cookies, storage FROM login_saver_entries
+       WHERE id = ${escInt(entryId)} LIMIT 1`);
+    if (!rows.length) return null;
+    const r = rows[0];
+    const userId = Number(r.user_id);
+    if (!verifySig(sig, userId, entryId)) return null;
+    return {
+      userId,
+      entry: {
+        id: Number(r.id), name: r.name, url: r.url,
+        cookies: safeJson(r.cookies, []), storage: safeJson(r.storage, {}),
+      },
+    };
+  }
 
   function ensureTable() {
     if (!tableReady) {
@@ -521,9 +573,9 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
        updated_at = now() WHERE id = ${escInt(entry.id)}`);
   }
 
-  function sendJson(res, status, obj) {
+  function sendJson(res, status, obj, extra) {
     const body = JSON.stringify(obj);
-    res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
+    res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), "cache-control": "no-store", ...(extra || {}) });
     res.end(body);
   }
   function readBody(req, limit = 65536) {
@@ -545,119 +597,268 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     return JSON.parse(buf.toString("utf8"));
   }
 
-  function entryView(e) {
+  function entryView(e, userId) {
     const u = validTargetUrl(e.url);
     return {
       id: e.id, name: e.name, url: e.url,
-      openPath: u ? proxyPrefix(e.id, u.origin) + (u.pathname || "/") + u.search : null,
+      openPath: u ? proxyPrefix(e.id, u.origin, userId ? makeSig(userId, e.id) : null) + (u.pathname || "/") + u.search : null,
       hasSession: Array.isArray(e.cookies) && e.cookies.length > 0,
     };
   }
 
   /* ---------------- URL rewriting ---------------- */
-  function rewriteUrlValue(value, current, entryId) {
+  function rewriteUrlValue(value, current, entryId, sig) {
     if (!value) return value;
     const v = value.trim();
     if (/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(v)) return value;
+    if (v.startsWith("/api/login-saver/p/")) return value;
     try {
       if (/^https?:\/\//i.test(v)) {
         const u = new URL(v);
-        return proxyPrefix(entryId, u.origin) + u.pathname + u.search + u.hash;
+        return proxyPrefix(entryId, u.origin, sig) + u.pathname + u.search + u.hash;
       }
       if (v.startsWith("//")) {
         const u = new URL(current.protocol + v);
-        return proxyPrefix(entryId, u.origin) + u.pathname + u.search + u.hash;
+        return proxyPrefix(entryId, u.origin, sig) + u.pathname + u.search + u.hash;
       }
       if (v.startsWith("/")) {
-        return proxyPrefix(entryId, current.origin) + v;
+        return proxyPrefix(entryId, current.origin, sig) + v;
       }
     } catch { return value; }
-    return value; // relative: resolves inside proxy path naturally
+    // Relative: resolve against the target page URL and proxy it. (The
+    // shim shows a clean target URL in the iframe, so leaving relative
+    // URLs alone would resolve them against the panel origin.)
+    try {
+      const u = new URL(v, current);
+      return proxyPrefix(entryId, u.origin, sig) + u.pathname + u.search + u.hash;
+    } catch { return value; }
   }
 
-  function rewriteHtml(html, current, entryId, entry) {
-    let out = html.replace(
-      /\b(href|src|action|poster|formaction|data-src|data-href)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+  function rewriteHtml(html, current, entryId, entry, sig) {
+    let out = html;
+    // SRI hashes no longer match rewritten CSS/JS — browsers would block
+    // those resources entirely (unstyled page, dead clicks). Drop them.
+    out = out.replace(/\sintegrity\s*=\s*("[^"]*"|'[^']*')/gi, "");
+    out = out.replace(
+      /\b(href|src|action|poster|formaction|data-src|data-href|background|cite|data|longdesc|manifest|ping|xlink:href)\s*=\s*("([^"]*)"|'([^']*)')/gi,
       (m, attr, q, dq, sq) => {
         const val = dq !== undefined ? dq : sq;
         const quote = q[0];
-        return `${attr}=${quote}${rewriteUrlValue(val, current, entryId)}${quote}`;
+        return `${attr}=${quote}${rewriteUrlValue(val, current, entryId, sig)}${quote}`;
       });
-    out = out.replace(/\bsrcset\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, q, dq, sq) => {
+    out = out.replace(/\b(srcset|imagesrcset)\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, attr, q, dq, sq) => {
       const val = dq !== undefined ? dq : sq;
+      if (/^\s*data:/i.test(val)) return m;
       const rewritten = val.split(",").map((part) => {
         const t = part.trim().split(/\s+/);
-        if (t[0]) t[0] = rewriteUrlValue(t[0], current, entryId);
+        if (t[0]) t[0] = rewriteUrlValue(t[0], current, entryId, sig);
         return t.join(" ");
       }).join(", ");
-      return `srcset=${q[0]}${rewritten}${q[0]}`;
+      return `${attr}=${q[0]}${rewritten}${q[0]}`;
     });
-    out = rewriteCss(out, current, entryId);
+    // <base> would send relative URLs to the real site; drop it. The shim
+    // presents the clean target URL, which is the correct base, and
+    // relative attributes above are already rewritten into proxy space.
+    out = out.replace(/<base\b[^>]*>/gi, "");
+    // meta refresh
+    out = out.replace(/(<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*?url=)([^"']+)(["'])/gi,
+      (m, a, u, q) => a + rewriteUrlValue(u, current, entryId, sig) + q);
+    // inline styles + style blocks only (not whole document: url(...) in
+    // JS strings/text must not be mangled)
+    out = out.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi,
+      (m, css) => m.replace(css, rewriteCss(css, current, entryId, sig)));
+    out = out.replace(/\bstyle\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, q, dq, sq) => {
+      const val = dq !== undefined ? dq : sq;
+      return `style=${q[0]}${rewriteCss(val, current, entryId, sig)}${q[0]}`;
+    });
+    // NOTE: do NOT rewrite absolute origin strings inside HTML/JS/JSON
+    // (Next.js flight data, Turbopack chunk URLs): doing so in both HTML
+    // and JS bundles corrupts module registration (React flight
+    // "enqueueModel is not a function" / error #412 on contentrewards.com).
+    // The runtime shim rewrites those URLs when actually used
+    // (fetch/XHR/script-src/img-src/anchor/form), keeping bytes faithful.
     // Drop any CSP meta that would block framing/inline behaviour.
     out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
-    const inject = `<script>${injectScript(entryId, current, entry)}</script>`;
+    const inject = `<script>${injectScript(entryId, current, entry, sig)}</script>`;
     if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
     else if (/<body[^>]*>/i.test(out)) out = out.replace(/<body[^>]*>/i, (m) => m + inject);
     else out = inject + out;
     return out;
   }
 
-  function rewriteCss(css, current, entryId) {
-    return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, q, val) =>
-      `url(${q}${rewriteUrlValue(val, current, entryId)}${q})`);
+  function rewriteCss(css, current, entryId, sig) {
+    let out = css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, q, val) =>
+      `url(${q}${rewriteUrlValue(val, current, entryId, sig)}${q})`);
+    out = out.replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, val) =>
+      `@import ${q}${rewriteUrlValue(val, current, entryId, sig)}${q}`);
+    return out;
   }
 
   // Runtime shim injected into proxied HTML: keeps fetch/XHR/WebSocket/forms/
-  // history inside proxy space, gives the site per-entry localStorage (synced
-  // online to the entry row) and per-entry document.cookie (jar-backed), so
-  // two entries of the same site never share a session — and the site can
-  // never read the panel's own storage (iframe is sandboxed, opaque origin).
-  function injectScript(entryId, current, entry) {
-    const prefix = proxyPrefix(entryId, current.origin);
+  // navigation/dynamic subresources inside proxy space (with the entry sig,
+  // since the sandboxed opaque-origin iframe sends no cookies), gives the
+  // site per-entry localStorage (synced online) and per-entry
+  // document.cookie (jar-backed). The site can never read panel storage:
+  // iframe is sandboxed without allow-same-origin.
+  // NOTE: this is a template literal — every backslash meant for the
+  // generated code must be doubled, or the shim dies with SyntaxError and
+  // NOTHING is shimmed (that was a real bug: one single-escaped regex).
+  function injectScript(entryId, current, entry, sig) {
+    const prefix = proxyPrefix(entryId, current.origin, sig);
     const cookieStr = jarCookieHeader(entry.cookies.filter((c) => !c.httpOnly), current);
     const storageData = (entry.storage && entry.storage[current.origin]) || {};
-    const cfg = JSON.stringify({ id: entryId, prefix, origin: current.origin, cookies: cookieStr, storage: storageData });
+    const cfg = JSON.stringify({ id: entryId, sig: sig || "", prefix, origin: current.origin, cookies: cookieStr, storage: storageData });
     return `(function(){try{
 var C=${cfg};
+/* Turbopack (Next.js) keys chunk registrations by stripping its hardcoded
+   chunk base path ("https://<site>/_next/") from script srcs. Our script
+   srcs are proxy paths, so without this the entry chunk waits forever for
+   dependencies and the page never hydrates (looks right, clicks dead —
+   exactly the contentrewards.com failure). Point it at the proxy prefix. */
+try{window.TURBOPACK_CHUNK_BASE_PATH=C.prefix+"/_next/";}catch(e){}
+/* Present the clean target URL ("/login", not "/api/login-saver/p/.../login")
+   so SPA routers (Next/React Router) match routes like in Chrome. All
+   network traffic still goes through the proxy via rw() below. */
+try{var __m=location.pathname.match(/^\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+\\.[A-Za-z0-9_-]+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
+ if(__m)history.replaceState(history.state,"",(__m[1]||"/")+location.search+location.hash);}catch(e){}
+function b64(o){return btoa(o).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");}
 function rw(u){try{if(!u||typeof u!=="string")return u;
- if(/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(u))return u;
- if(/^https?:\\/\\//i.test(u)){var a=new URL(u);return "/api/login-saver/p/"+C.id+"/"+btoa(a.origin).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"")+a.pathname+a.search+a.hash;}
+ if(/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(u))return u;
+ if(u.indexOf("/api/login-saver/")===0)return u;
+ if(/^https?:\\/\\//i.test(u)){var a=new URL(u);if(a.pathname.indexOf("/api/login-saver/")===0)return u;if(a.origin===location.origin)return C.prefix+a.pathname+a.search+a.hash;return "/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(a.origin)+a.pathname+a.search+a.hash;}
  if(u.indexOf("//")===0)return rw(location.protocol+u);
  if(u.charAt(0)==="/")return C.prefix+u;
- return u;}catch(e){return u;}}
+ var a2=new URL(u,C.origin+location.pathname+location.search);
+ return "/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(a2.origin)+a2.pathname+a2.search+a2.hash;
+}catch(e){return u;}}
+function isProxy(u){return typeof u==="string"&&(u.indexOf("/api/login-saver/p/")===0||u.indexOf(location.origin+"/api/login-saver/p/")===0);}
 var of=window.fetch;
 if(of){window.fetch=function(input,init){try{
  if(typeof input==="string"){input=rw(input);}
+ else if(typeof URL!=="undefined"&&input instanceof URL){input=rw(input.href);}
  else if(input&&input.url){var nu=rw(input.url);if(nu!==input.url)input=new Request(nu,input);}
- init=init||{};if(!init.credentials)init.credentials="include";
+ init=init||{};
+ if(isProxy(typeof input==="string"?input:(input&&input.url)||""))init.credentials="omit";
+ else if(!init.credentials)init.credentials="include";
 }catch(e){}return of.call(this,input,init);};}
 var xo=XMLHttpRequest.prototype.open;
-XMLHttpRequest.prototype.open=function(m,u){try{arguments[1]=rw(u);this.withCredentials=true;}catch(e){}return xo.apply(this,arguments);};
+XMLHttpRequest.prototype.open=function(m,u){try{var nu=rw(u);arguments[1]=nu;this.withCredentials=!isProxy(nu);}catch(e){}return xo.apply(this,arguments);};
 var OW=window.WebSocket;
-if(OW){window.WebSocket=function(u,p){try{var a=new URL(u,location.href);
+if(OW){var WS=function(u,p){try{var a=new URL(u,location.href);
  if(a.protocol==="ws:"||a.protocol==="wss:"){var httpOrigin=(a.protocol==="wss:"?"https://":"http://")+a.host;
-  u=(location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/login-saver/p/"+C.id+"/"+btoa(httpOrigin).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"")+a.pathname+a.search;}
+  u=(location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(httpOrigin)+a.pathname+a.search;}
 }catch(e){}return p!==undefined?new OW(u,p):new OW(u);};
- window.WebSocket.prototype=OW.prototype;
- ["CONNECTING","OPEN","CLOSING","CLOSED"].forEach(function(k){window.WebSocket[k]=OW[k];});}
-["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=rw(String(u));}catch(e){}return o.apply(this,arguments);};});
+ WS.prototype=OW.prototype;
+ ["CONNECTING","OPEN","CLOSING","CLOSED"].forEach(function(k){WS[k]=OW[k];});
+ try{Object.defineProperty(window,"WebSocket",{value:WS,configurable:true,writable:true});}catch(e){window.WebSocket=WS;}}
+function cleanUrl(u){try{u=String(u);
+ var m=u.match(/^(?:https?:\\/\\/[^/]+)?\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za-z0-9]+\\.[A-Za-z0-9_-]+\\/)?[A-Za-z0-9_-]+(\\/.*)?$/);
+ if(m)return m[1]||"/";
+ if(/^https?:\\\/\\\//i.test(u)){var a=new URL(u);return a.pathname+a.search+a.hash;}
+ return u;}catch(e){return u;}}
+["pushState","replaceState"].forEach(function(k){var o=history[k];if(o)history[k]=function(s,t,u){try{if(u)arguments[2]=cleanUrl(u);return o.apply(this,arguments);}catch(e){try{return o.call(this,s,t);}catch(e2){return undefined;}}};});
 document.addEventListener("submit",function(e){try{var f=e.target;if(f&&f.action)f.action=rw(f.action);}catch(err){}},true);
 document.addEventListener("click",function(e){try{var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;
  if(a){var h=a.getAttribute("href");var n=rw(h);if(n!==h)a.setAttribute("href",n);}}catch(err){}},true);
 var wo=window.open;
 if(wo){window.open=function(u){try{if(u)arguments[0]=rw(String(u));}catch(e){}return wo.apply(this,arguments);};}
+/* dynamic subresources: Next.js/Turbopack chunk loaders, lazy images etc.
+   create elements and assign src/href — rewrite those assignments too,
+   otherwise they hit the panel root (404) or escape the session. */
+var origAttr=new WeakMap();
+function patchSetter(proto,prop){try{var d=Object.getOwnPropertyDescriptor(proto,prop);
+ if(!d||!d.set||!d.configurable)return;
+ Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,
+  get:d.get,set:function(v){try{var o=String(v);var n=rw(o);
+   /* Turbopack loadChunk waits on the original (absolute) chunk URL key
+      and resolves it from currentScript.getAttribute("src") when the
+      chunk registers. If getAttribute returns our proxy path, the keys
+      mismatch and dynamic chunks (login page etc.) never resolve, so
+      hydration stalls. Preserve the original attribute value. */
+   if(n!==o&&(this instanceof HTMLScriptElement||this instanceof HTMLLinkElement)){
+    var m=origAttr.get(this)||{};m[prop]=o;origAttr.set(this,m);}
+   v=n;}catch(e){}return d.set.call(this,v);}});}catch(e){}}
+try{var ga=Element.prototype.getAttribute;
+ Element.prototype.getAttribute=function(n){try{var m=origAttr.get(this);
+  if(m&&Object.prototype.hasOwnProperty.call(m,String(n).toLowerCase()))return m[String(n).toLowerCase()];
+ }catch(e){}return ga.call(this,n);};}catch(e){}
+function patchSrcset(proto){try{var d=Object.getOwnPropertyDescriptor(proto,"srcset");
+ if(!d||!d.set||!d.configurable)return;
+ Object.defineProperty(proto,"srcset",{configurable:true,enumerable:d.enumerable,get:d.get,
+  set:function(v){try{if(!/^\\s*data:/i.test(String(v)))v=String(v).split(",").map(function(part){var t=part.trim().split(/\\s+/);if(t[0])t[0]=rw(t[0]);return t.join(" ");}).join(", ");}catch(e){}return d.set.call(this,v);}});}catch(e){}}
+try{
+ patchSrcset(HTMLImageElement.prototype);
+ patchSrcset(HTMLSourceElement.prototype);
+ patchSetter(HTMLScriptElement.prototype,"src");
+ patchSetter(HTMLLinkElement.prototype,"href");
+ patchSetter(HTMLImageElement.prototype,"src");
+ patchSetter(HTMLIFrameElement.prototype,"src");
+ patchSetter(HTMLSourceElement.prototype,"src");
+ patchSetter(HTMLVideoElement.prototype,"src");
+ patchSetter(HTMLVideoElement.prototype,"poster");
+ patchSetter(HTMLAudioElement.prototype,"src");
+ patchSetter(HTMLTrackElement.prototype,"src");
+ patchSetter(HTMLEmbedElement.prototype,"src");
+ patchSetter(HTMLObjectElement.prototype,"data");
+ patchSetter(HTMLFormElement.prototype,"action");
+ patchSetter(HTMLAnchorElement.prototype,"href");
+ var sa=Element.prototype.setAttribute;
+ Element.prototype.setAttribute=function(n,v){try{var ln=String(n).toLowerCase();
+  if(ln==="src"||ln==="href"||ln==="action"||ln==="poster"||ln==="data"||ln==="formaction")v=rw(String(v));
+  else if(ln==="srcset"&&!/^\\s*data:/i.test(String(v)))v=String(v).split(",").map(function(part){var t=part.trim().split(/\\s+/);if(t[0])t[0]=rw(t[0]);return t.join(" ");}).join(", ");
+ }catch(e){}return sa.call(this,n,v);};
+}catch(e){}
+/* Worker scripts must be same-origin; wrap via blob + importScripts */
+try{var OWorker=window.Worker;
+ if(OWorker){var W=function(u,o){try{var nu=rw(String(u));
+   if(isProxy(nu)||nu.charAt(0)==="/"){var abs=new URL(nu,location.href).href;
+    var blob=new Blob(["importScripts("+JSON.stringify(abs)+");"],{type:"text/javascript"});
+    return new OWorker(URL.createObjectURL(blob),o);}
+  }catch(e){}return new OWorker(u,o);};
+  W.prototype=OWorker.prototype;
+  Object.defineProperty(window,"Worker",{value:W,configurable:true,writable:true});}
+}catch(e){}
+/* APIs that throw in an opaque origin: stub so site JS degrades gracefully */
+try{void navigator.serviceWorker;}catch(e){
+ /* Access itself throws in a sandboxed opaque origin; install a stub on
+    the prototype so site code checking serviceWorker does not abort. */
+ try{var swStub={
+  register:function(){return Promise.reject(new Error("serviceWorker unavailable in panel"));},
+  getRegistration:function(){return Promise.resolve(undefined);},
+  getRegistrations:function(){return Promise.resolve([]);},
+  addEventListener:function(){},removeEventListener:function(){},
+  ready:new Promise(function(){}),controller:null};
+  Object.defineProperty(Navigator.prototype,"serviceWorker",{configurable:true,get:function(){return swStub;}});
+ }catch(e2){}}
+try{void window.indexedDB;}catch(e){
+ try{Object.defineProperty(window,"indexedDB",{configurable:true,value:{
+  open:function(){var r={};setTimeout(function(){if(r.onerror)r.onerror(new Event("error"));},0);return r;},
+  deleteDatabase:function(){var r={};setTimeout(function(){if(r.onsuccess)r.onsuccess(new Event("success"));},0);return r;},
+  databases:function(){return Promise.resolve([]);}}});}catch(e2){}}
+try{void window.caches;}catch(e){
+ try{Object.defineProperty(window,"caches",{configurable:true,value:{
+  open:function(){return Promise.reject(new Error("caches unavailable"));},
+  match:function(){return Promise.resolve(undefined);},
+  has:function(){return Promise.resolve(false);},
+  delete:function(){return Promise.resolve(false);},
+  keys:function(){return Promise.resolve([]);}}});}catch(e2){}}
 /* per-entry web storage, synced online */
 function makeStorage(initial,sync){var data={};Object.keys(initial||{}).forEach(function(k){data[k]=String(initial[k]);});
  var timer=null;function changed(){if(!sync)return;clearTimeout(timer);
-  timer=setTimeout(function(){try{fetch("/api/login-saver/storage/"+C.id,{method:"POST",credentials:"include",
+  timer=setTimeout(function(){try{fetch("/api/login-saver/storage/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
    headers:{"content-type":"application/json"},body:JSON.stringify({origin:C.origin,data:data}),keepalive:true}).catch(function(){});}catch(e){}},400);}
  var store={getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(data,k)?data[k]:null;},
   setItem:function(k,v){data[String(k)]=String(v);changed();},
   removeItem:function(k){delete data[String(k)];changed();},
   clear:function(){data={};changed();},
   key:function(i){return Object.keys(data)[i]||null;}};
- Object.defineProperty(store,"length",{get:function(){return Object.keys(data).length;}});
- return store;}
+ Object.defineProperty(store,"length",{configurable:true,enumerable:false,get:function(){return Object.keys(data).length;}});
+ return new Proxy(store,{get:function(t,k){if(k in t)return t[k];return data[k];},
+  set:function(t,k,v){if(k in t){t[k]=v;return true;}data[String(k)]=String(v);changed();return true;},
+  deleteProperty:function(t,k){delete data[k];changed();return true;},
+  has:function(t,k){return k in t||k in data;},
+  ownKeys:function(){return Object.keys(data).concat(Object.keys(store).filter(function(k){return !(k in data);}));},
+  getOwnPropertyDescriptor:function(t,k){if(k in data)return{enumerable:true,configurable:true,value:data[k]};return Object.getOwnPropertyDescriptor(t,k);}});}
 try{Object.defineProperty(window,"localStorage",{value:makeStorage(C.storage,true),configurable:true});}catch(e){}
 try{Object.defineProperty(window,"sessionStorage",{value:makeStorage({},false),configurable:true});}catch(e){}
 /* per-entry document.cookie backed by the server jar */
@@ -668,9 +869,8 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
    if(eq>0){var nm=pair.slice(0,eq).trim();var parts=cookieCache?cookieCache.split("; "):[];
     parts=parts.filter(function(p){return p.split("=")[0]!==nm;});parts.push(pair.trim());
     cookieCache=parts.join("; ");}
-   var cur=C.origin+"/";try{var m=location.pathname.match(/^\/api\/login-saver\/p\/\d+\/([A-Za-z0-9_-]+)(\/.*)?$/);
-    if(m){var o=atob(m[1].replace(/-/g,"+").replace(/_/g,"/"));cur=o+(m[2]||"/");}}catch(e2){}
-   fetch("/api/login-saver/cookie/"+C.id,{method:"POST",credentials:"include",
+   var cur=C.origin+location.pathname;
+   fetch("/api/login-saver/cookie/"+C.id+"?sig="+encodeURIComponent(C.sig),{method:"POST",credentials:"omit",
     headers:{"content-type":"application/json"},
     body:JSON.stringify({url:cur,cookie:String(v)}),
     keepalive:true}).catch(function(){});}catch(e){}}});}catch(e){}
@@ -684,26 +884,33 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     delete headers.connection;
     delete headers.authorization; // panel credential never leaves
     delete headers.cookie; // replaced with this entry's jar only
-    delete headers["accept-encoding"]; // identity, so HTML can be rewritten
+    headers["accept-encoding"] = "gzip, deflate, br"; // decoded below for rewriting
     headers.host = target.host;
     const jar = jarCookieHeader(entry.cookies, target);
     if (jar) headers.cookie = jar;
     if (headers.origin) headers.origin = target.origin;
+    // Opaque-origin iframe sends Sec-Fetch-Site: cross-site, which some
+    // sites (contentrewards.com /login/state) reject with 403. From the
+    // target's perspective this is its own same-origin traffic.
+    if (headers["sec-fetch-site"]) headers["sec-fetch-site"] = "same-origin";
     if (headers.referer) {
       // Map a proxied referer back to the real target URL.
       try {
         const r = new URL(headers.referer);
         const m = r.pathname.match(PROXY_RE);
         if (m) {
-          const o = b64ToOrigin(m[2]);
-          if (o) headers.referer = o + (m[3] || "/") + r.search;
+          const o = b64ToOrigin(m[3]);
+          if (o) headers.referer = o + (m[4] || "/") + r.search;
+        } else if (r.host === req.headers.host) {
+          // Clean-URL shim: referer is panel origin + target path.
+          headers.referer = target.origin + r.pathname + r.search;
         }
       } catch { delete headers.referer; }
     }
     return headers;
   }
 
-  function proxyRequest(req, res, entry, target) {
+  function proxyRequest(req, res, entry, target, sig) {
     return new Promise((resolve) => {
       const lib = target.protocol === "https:" ? https : http;
       const preq = lib.request({
@@ -726,20 +933,36 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
             await saveJar(entry).catch((e) => console.error("login-saver jar save failed", e.message));
           }
           const out = { ...pres.headers };
+          // Hop-by-hop headers must not be copied: forwarding
+          // transfer-encoding: chunked makes Node frame the body a second
+          // time and the browser waits forever for the rest of the body
+          // (fetch promises never resolve -> hydration stalls).
+          delete out["transfer-encoding"];
+          delete out.connection;
+          delete out["keep-alive"];
           delete out["set-cookie"]; // jar is server-side only
           delete out["x-frame-options"];
           delete out["content-security-policy"];
           delete out["content-security-policy-report-only"];
-          delete out["content-encoding"];
+          delete out["cross-origin-opener-policy"];
+          delete out["cross-origin-embedder-policy"];
+          delete out["cross-origin-resource-policy"];
+          delete out["permissions-policy"];
+          delete out["document-policy"];
+          delete out["origin-agent-cluster"];
           if (out.location) {
             try {
               const loc = new URL(out.location, target);
-              out.location = proxyPrefix(entry.id, loc.origin) + loc.pathname + loc.search + loc.hash;
+              out.location = proxyPrefix(entry.id, loc.origin, sig) + loc.pathname + loc.search + loc.hash;
             } catch { /* keep as-is */ }
           }
-          // Sandboxed iframe has an opaque origin: allow its fetch/XHR back
-          // to this same proxy with credentials.
-          if (req.headers.origin) {
+          // Sandboxed iframe has an opaque origin. With a sig in the URL no
+          // cookies are needed, so CORS can be "*" (credentials omitted by
+          // the shim); cookie-authenticated requests echo the origin.
+          if (sig) {
+            out["access-control-allow-origin"] = "*";
+            out["access-control-expose-headers"] = "*";
+          } else if (req.headers.origin) {
             out["access-control-allow-origin"] = req.headers.origin;
             out["access-control-allow-credentials"] = "true";
             out["access-control-expose-headers"] = "*";
@@ -749,7 +972,11 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           const isHtml = type.includes("text/html");
           const isCss = type.includes("text/css");
           const isJs = type.includes("javascript") || type.includes("ecmascript");
-          if (!isHtml && !isCss && !isJs) {
+          const isText = isHtml || isCss || isJs ||
+            type.startsWith("text/") || type.includes("application/json") ||
+            type.includes("application/manifest+json") || type.includes("image/svg+xml") ||
+            type.includes("application/xml");
+          if (!isText) {
             res.writeHead(pres.statusCode, out);
             pres.pipe(res);
             pres.on("end", resolve);
@@ -773,11 +1000,31 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           });
           pres.on("end", () => {
             if (overflow) { res.end(); resolve(); return; }
-            let text = Buffer.concat(chunks).toString("utf8");
-            if (isHtml) text = rewriteHtml(text, target, entry.id, entry);
-            else if (isCss) text = rewriteCss(text, target, entry.id);
-            else if (isJs) text = text.split(target.origin).join(proxyPrefix(entry.id, target.origin));
+            let buf = Buffer.concat(chunks);
+            const enc = String(pres.headers["content-encoding"] || "").toLowerCase();
+            try {
+              if (enc.includes("gzip")) buf = zlib.gunzipSync(buf);
+              else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf);
+              else if (enc.includes("deflate")) buf = zlib.inflateSync(buf);
+            } catch { /* leave as-is */ }
+            delete out["content-encoding"];
+            const charset = (type.match(/charset=([^;\s]+)/i) || [])[1] || "utf-8";
+            let text;
+            try { text = new TextDecoder(charset).decode(buf); }
+            catch { text = buf.toString("utf8"); }
+            if (isHtml) text = rewriteHtml(text, target, entry.id, entry, sig);
+            else if (isCss) text = rewriteCss(text, target, entry.id, sig);
+            else if (type.includes("image/svg+xml")) {
+              text = text.replace(/\b(href|xlink:href|src)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+                (m, attr, q, dq, sq) => `${attr}=${q[0]}${rewriteUrlValue(dq !== undefined ? dq : sq, target, entry.id, sig)}${q[0]}`);
+            }
+            // JS/JSON/RSC/text bodies are served byte-faithful (see note in
+            // rewriteHtml); the shim rewrites URLs at use time.
+            if (/charset=/i.test(type)) {
+              out["content-type"] = type.replace(/charset=[^;\s]+/i, "charset=utf-8");
+            }
             delete out["content-length"];
+            delete out["etag"]; // body changed; avoid stale validators
             res.writeHead(pres.statusCode, out);
             res.end(text);
             resolve();
@@ -825,8 +1072,29 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     }
 
     try {
-      const userId = await authUser(req);
+      // Signed entry URLs (see PROXY_RE note): the sandboxed iframe sends no
+      // cookies, so proxy/storage/cookie requests authenticate by sig,
+      // scoped to exactly one entry. Everything else needs panel auth.
+      let sigAuth = null;
+      const proxyPre = pathname.match(PROXY_RE);
+      const scopedPre = pathname.match(/^\/api\/login-saver\/(?:cookie|storage)\/(\d+)$/);
+      if (proxyPre && proxyPre[2]) {
+        sigAuth = await sigEntry(proxyPre[2], Number(proxyPre[1]));
+        if (!sigAuth) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+        sigAuth.sig = proxyPre[2];
+      } else if (scopedPre && url.searchParams.get("sig")) {
+        sigAuth = await sigEntry(url.searchParams.get("sig"), Number(scopedPre[1]));
+        if (!sigAuth) {
+          sendJson(res, 401, { error: "Unauthorized" }, { "access-control-allow-origin": "*" });
+          return true;
+        }
+        sigAuth.sig = url.searchParams.get("sig");
+      }
+      const userId = sigAuth ? sigAuth.userId : await authUser(req);
       if (!userId) { sendJson(res, 401, { error: "Unauthorized" }); return true; }
+      if (sigAuth && !proxyPre && !scopedPre) {
+        sendJson(res, 403, { error: "Forbidden" }); return true;
+      }
       await ensureTable();
 
       if (pathname === "/api/login-saver/session" && req.method === "POST") {
@@ -848,7 +1116,7 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
            WHERE user_id = ${escInt(userId)} ORDER BY id`);
         sendJson(res, 200, { entries: rows.map((r) => entryView({
           id: Number(r.id), name: r.name, url: r.url, cookies: safeJson(r.cookies, []),
-        })) });
+        }, userId)) });
         return true;
       }
 
@@ -867,7 +1135,7 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
            RETURNING id, name, url, cookies`);
         sendJson(res, 201, { entry: entryView({
           id: Number(rows[0].id), name: rows[0].name, url: rows[0].url, cookies: [],
-        }) });
+        }, userId) });
         return true;
       }
 
@@ -913,7 +1181,7 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           await pg.query(
             `UPDATE login_saver_entries SET name = ${escLit(name)}, url = ${escLit(target.href)},
              updated_at = now() WHERE id = ${escInt(id)} AND user_id = ${escInt(userId)}`);
-          sendJson(res, 200, { entry: entryView({ ...entry, name, url: target.href }) });
+          sendJson(res, 200, { entry: entryView({ ...entry, name, url: target.href }, userId) });
           return true;
         }
         if (req.method === "DELETE") {
@@ -926,20 +1194,20 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
 
       const cookieMatch = pathname.match(/^\/api\/login-saver\/cookie\/(\d+)$/);
       if (cookieMatch && req.method === "POST") {
-        const entry = await getEntry(userId, Number(cookieMatch[1]));
+        const entry = sigAuth ? sigAuth.entry : await getEntry(userId, Number(cookieMatch[1]));
         if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
         const body = await readJson(req);
         const target = validTargetUrl(String(body.url || ""));
         if (!target || typeof body.cookie !== "string") { sendJson(res, 400, { error: "Bad cookie" }); return true; }
         entry.cookies = jarApplySetCookie(entry.cookies, [body.cookie], target);
         await saveJar(entry);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, sigAuth ? { "access-control-allow-origin": "*" } : null);
         return true;
       }
 
       const storageMatch = pathname.match(/^\/api\/login-saver\/storage\/(\d+)$/);
       if (storageMatch && req.method === "POST") {
-        const entry = await getEntry(userId, Number(storageMatch[1]));
+        const entry = sigAuth ? sigAuth.entry : await getEntry(userId, Number(storageMatch[1]));
         if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
         const body = await readJson(req, 700 * 1024);
         const target = validTargetUrl(String(body.origin || ""));
@@ -956,19 +1224,20 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
         }
         entry.storage = { ...(entry.storage || {}), [target.origin]: clean };
         await saveStorage(entry);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, sigAuth ? { "access-control-allow-origin": "*" } : null);
         return true;
       }
 
       const proxyMatch = pathname.match(PROXY_RE);
       if (proxyMatch) {
-        const entry = await getEntry(userId, Number(proxyMatch[1]));
+        const entry = sigAuth ? sigAuth.entry : await getEntry(userId, Number(proxyMatch[1]));
         if (!entry) { sendJson(res, 404, { error: "Entry nahi mili" }); return true; }
-        const origin = b64ToOrigin(proxyMatch[2]);
+        const origin = b64ToOrigin(proxyMatch[3]);
         if (!origin) { sendJson(res, 400, { error: "Bad target" }); return true; }
-        const target = new URL(origin + (proxyMatch[3] || "/") + url.search);
+        const target = new URL(origin + (proxyMatch[4] || "/") + url.search);
         if (!validTargetUrl(target.href)) { sendJson(res, 403, { error: "Blocked target" }); return true; }
-        await proxyRequest(req, res, entry, target);
+        const sig = sigAuth ? sigAuth.sig : makeSig(userId, entry.id);
+        await proxyRequest(req, res, entry, target, sig);
         return true;
       }
 
@@ -988,12 +1257,19 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
     const m = url.pathname.match(PROXY_RE);
     if (!m) return false;
     try {
-      const userId = await authUser(req);
-      if (!userId) { socket.destroy(); return true; }
-      const entry = await getEntry(userId, Number(m[1]));
-      const origin = b64ToOrigin(m[2]);
+      let entry = null;
+      if (m[2]) {
+        const sa = await sigEntry(m[2], Number(m[1]));
+        if (!sa) { socket.destroy(); return true; }
+        entry = sa.entry;
+      } else {
+        const userId = await authUser(req);
+        if (!userId) { socket.destroy(); return true; }
+        entry = await getEntry(userId, Number(m[1]));
+      }
+      const origin = b64ToOrigin(m[3]);
       if (!entry || !origin) { socket.destroy(); return true; }
-      const target = new URL(origin + (m[3] || "/") + url.search);
+      const target = new URL(origin + (m[4] || "/") + url.search);
       if (!validTargetUrl(target.href)) { socket.destroy(); return true; }
       const isTls = target.protocol === "https:";
       const connectOpts = {
