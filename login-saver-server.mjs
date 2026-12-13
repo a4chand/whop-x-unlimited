@@ -610,7 +610,7 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
   function rewriteUrlValue(value, current, entryId, sig) {
     if (!value) return value;
     const v = value.trim();
-    if (/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(v)) return value;
+    if (/^(data:|blob:|javascript:|mailto:|tel:|sms:|about:|#)/i.test(v)) return value;
     if (v.startsWith("/api/login-saver/p/")) return value;
     try {
       if (/^https?:\/\//i.test(v)) {
@@ -634,6 +634,35 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     } catch { return value; }
   }
 
+  // Parse srcset per spec: URLs may contain commas (Cloudflare image
+  // URLs like /cdn-cgi/image/width=64,quality=75,format=auto/... on
+  // crusercontent.com). Splitting on every comma truncated those URLs at
+  // "width=1080" and every campaign thumbnail broke.
+  function rewriteSrcset(val, rwFn) {
+    const parts = [];
+    let i = 0;
+    const n = val.length;
+    while (i < n) {
+      while (i < n && (val[i] === " " || val[i] === "\t" || val[i] === "\n" || val[i] === ",")) i++;
+      if (i >= n) break;
+      let j = i;
+      while (j < n && !/\s/.test(val[j])) j++;
+      let url = val.slice(i, j);
+      let descriptor = "";
+      if (url.endsWith(",")) {
+        url = url.replace(/,+$/, "");
+      } else {
+        let k = j;
+        while (k < n && val[k] !== ",") k++;
+        descriptor = val.slice(j, k).trim();
+        j = k;
+      }
+      if (url) parts.push(rwFn(url) + (descriptor ? " " + descriptor : ""));
+      i = j;
+    }
+    return parts.join(", ");
+  }
+
   function rewriteHtml(html, current, entryId, entry, sig) {
     let out = html;
     // SRI hashes no longer match rewritten CSS/JS — browsers would block
@@ -649,12 +678,7 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     out = out.replace(/\b(srcset|imagesrcset)\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, attr, q, dq, sq) => {
       const val = dq !== undefined ? dq : sq;
       if (/^\s*data:/i.test(val)) return m;
-      const rewritten = val.split(",").map((part) => {
-        const t = part.trim().split(/\s+/);
-        if (t[0]) t[0] = rewriteUrlValue(t[0], current, entryId, sig);
-        return t.join(" ");
-      }).join(", ");
-      return `${attr}=${q[0]}${rewritten}${q[0]}`;
+      return `${attr}=${q[0]}${rewriteSrcset(val, (u) => rewriteUrlValue(u, current, entryId, sig))}${q[0]}`;
     });
     // <base> would send relative URLs to the real site; drop it. The shim
     // presents the clean target URL, which is the correct base, and
@@ -679,10 +703,7 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
     // (fetch/XHR/script-src/img-src/anchor/form), keeping bytes faithful.
     // Drop any CSP meta that would block framing/inline behaviour.
     out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
-    const inject = `<script>${injectScript(entryId, current, entry, sig)}</script>`;
-    if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
-    else if (/<body[^>]*>/i.test(out)) out = out.replace(/<body[^>]*>/i, (m) => m + inject);
-    else out = inject + out;
+    // Shim injection is done once by the streaming layer (first segment).
     return out;
   }
 
@@ -723,7 +744,7 @@ try{var __m=location.pathname.match(/^\\/api\\/login-saver\\/p\\/\\d+\\/(?:[A-Za
  if(__m)history.replaceState(history.state,"",(__m[1]||"/")+location.search+location.hash);}catch(e){}
 function b64(o){return btoa(o).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");}
 function rw(u){try{if(!u||typeof u!=="string")return u;
- if(/^(data:|blob:|javascript:|mailto:|tel:|sms:|#)/i.test(u))return u;
+ if(/^(data:|blob:|javascript:|mailto:|tel:|sms:|about:|#)/i.test(u))return u;
  if(u.indexOf("/api/login-saver/")===0)return u;
  if(/^https?:\\/\\//i.test(u)){var a=new URL(u);if(a.pathname.indexOf("/api/login-saver/")===0)return u;if(a.origin===location.origin)return C.prefix+a.pathname+a.search+a.hash;return "/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(a.origin)+a.pathname+a.search+a.hash;}
  if(u.indexOf("//")===0)return rw(location.protocol+u);
@@ -732,6 +753,13 @@ function rw(u){try{if(!u||typeof u!=="string")return u;
  return "/api/login-saver/p/"+C.id+"/"+(C.sig?C.sig+"/":"")+b64(a2.origin)+a2.pathname+a2.search+a2.hash;
 }catch(e){return u;}}
 function isProxy(u){return typeof u==="string"&&(u.indexOf("/api/login-saver/p/")===0||u.indexOf(location.origin+"/api/login-saver/p/")===0);}
+/* srcset URLs may contain commas (Cloudflare /cdn-cgi/image/width=64,quality=75,...) — parse per spec, never split on commas */
+function rwSrcset(v){try{v=String(v);if(/^\\s*data:/i.test(v))return v;var parts=[],i=0,n=v.length;
+ while(i<n){while(i<n&&(v[i]===" "||v[i]==="\\t"||v[i]==="\\n"||v[i]===","))i++;if(i>=n)break;
+  var j=i;while(j<n&&!/\\s/.test(v[j]))j++;var url=v.slice(i,j),desc="";
+  if(/,$/.test(url)){url=url.replace(/,+$/,"");}else{var k=j;while(k<n&&v[k]!==",")k++;desc=v.slice(j,k).trim();j=k;}
+  if(url)parts.push(rw(url)+(desc?" "+desc:""));i=j;}
+ return parts.join(", ");}catch(e){return v;}}
 var of=window.fetch;
 if(of){window.fetch=function(input,init){try{
  if(typeof input==="string"){input=rw(input);}
@@ -785,7 +813,7 @@ try{var ga=Element.prototype.getAttribute;
 function patchSrcset(proto){try{var d=Object.getOwnPropertyDescriptor(proto,"srcset");
  if(!d||!d.set||!d.configurable)return;
  Object.defineProperty(proto,"srcset",{configurable:true,enumerable:d.enumerable,get:d.get,
-  set:function(v){try{if(!/^\\s*data:/i.test(String(v)))v=String(v).split(",").map(function(part){var t=part.trim().split(/\\s+/);if(t[0])t[0]=rw(t[0]);return t.join(" ");}).join(", ");}catch(e){}return d.set.call(this,v);}});}catch(e){}}
+  set:function(v){try{v=rwSrcset(v);}catch(e){}return d.set.call(this,v);}});}catch(e){}}
 try{
  patchSrcset(HTMLImageElement.prototype);
  patchSrcset(HTMLSourceElement.prototype);
@@ -805,8 +833,22 @@ try{
  var sa=Element.prototype.setAttribute;
  Element.prototype.setAttribute=function(n,v){try{var ln=String(n).toLowerCase();
   if(ln==="src"||ln==="href"||ln==="action"||ln==="poster"||ln==="data"||ln==="formaction")v=rw(String(v));
-  else if(ln==="srcset"&&!/^\\s*data:/i.test(String(v)))v=String(v).split(",").map(function(part){var t=part.trim().split(/\\s+/);if(t[0])t[0]=rw(t[0]);return t.join(" ");}).join(", ");
+  else if(ln==="srcset")v=rwSrcset(v);
  }catch(e){}return sa.call(this,n,v);};
+}catch(e){}
+/* React hydration can reset attributes to original root-relative URLs
+   (e.g. /c/discovery/arrow.svg) bypassing setters, escaping to panel
+   origin (404/ORB, broken icons). Watch and re-proxy escaped attrs. */
+try{var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var m=muts[i];
+ if(m.type!=="attributes")continue;var el=m.target,ln=m.attributeName;
+ try{var v=el.getAttribute(ln);if(!v)continue;
+  if(ln==="srcset"){var nv=rwSrcset(v);if(nv!==v)el.setAttribute(ln,nv);continue;}
+  if(/^(data:|blob:|javascript:|#)/i.test(v))continue;
+  if(v.indexOf("/api/login-saver/")===0)continue;
+  var tag=el.tagName;
+  if(tag==="A"||tag==="AREA")continue; /* click handler rewrites anchors */
+  var n=rw(v);if(n!==v)el.setAttribute(ln,n);}catch(e){}}});
+ mo.observe(document.documentElement,{subtree:true,attributes:true,attributeFilter:["src","href","srcset","poster","data","action"]});
 }catch(e){}
 /* Worker scripts must be same-origin; wrap via blob + importScripts */
 try{var OWorker=window.Worker;
@@ -971,65 +1013,85 @@ try{Object.defineProperty(document,"cookie",{configurable:true,
           const type = String(out["content-type"] || "");
           const isHtml = type.includes("text/html");
           const isCss = type.includes("text/css");
-          const isJs = type.includes("javascript") || type.includes("ecmascript");
-          const isText = isHtml || isCss || isJs ||
-            type.startsWith("text/") || type.includes("application/json") ||
-            type.includes("application/manifest+json") || type.includes("image/svg+xml") ||
-            type.includes("application/xml");
-          if (!isText) {
+          const isSvg = type.includes("image/svg+xml");
+          // Only HTML/CSS/SVG need rewriting. Everything else (JS, JSON,
+          // Next.js RSC flight text/x-component, media, fonts) streams
+          // through byte-faithful. Buffering text until end-of-stream
+          // broke streaming pages: the Submissions page skeleton arrived
+          // but the streamed data chunk was held back forever.
+          if (!isHtml && !isCss && !isSvg) {
             res.writeHead(pres.statusCode, out);
             pres.pipe(res);
             pres.on("end", resolve);
             pres.on("error", resolve);
             return;
           }
-          const chunks = [];
-          let size = 0;
-          let overflow = false;
-          pres.on("data", (c) => {
-            size += c.length;
-            if (!overflow && size > 8 * 1024 * 1024) {
-              overflow = true;
-              delete out["content-length"];
-              res.writeHead(pres.statusCode, out);
-              for (const b of chunks) res.write(b);
-              chunks.length = 0;
+          // Streaming rewrite: decode, rewrite complete segments as they
+          // arrive (flush at last ">" / "}"), never wait for end-of-body.
+          // React Suspense streams skeleton first and data later in the
+          // same document — buffering showed loading placeholders forever.
+          const enc = String(pres.headers["content-encoding"] || "").toLowerCase();
+          delete out["content-encoding"];
+          delete out["content-length"];
+          delete out["etag"];
+          if (/charset=/i.test(type)) {
+            out["content-type"] = type.replace(/charset=[^;\s]+/i, "charset=utf-8");
+          }
+          res.writeHead(pres.statusCode, out);
+          let src = pres;
+          try {
+            if (enc.includes("gzip")) src = pres.pipe(zlib.createGunzip());
+            else if (enc.includes("br")) src = pres.pipe(zlib.createBrotliDecompress());
+            else if (enc.includes("deflate")) src = pres.pipe(zlib.createInflate());
+          } catch { src = pres; }
+          const charset = (type.match(/charset=([^;\s]+)/i) || [])[1] || "utf-8";
+          let decoder;
+          try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder("utf-8"); }
+          const rewriteSeg = (seg) => {
+            if (isHtml) return rewriteHtml(seg, target, entry.id, entry, sig);
+            if (isCss) return rewriteCss(seg, target, entry.id, sig);
+            return seg.replace(/\b(href|xlink:href|src)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+              (m, attr, q, dq, sq) => `${attr}=${q[0]}${rewriteUrlValue(dq !== undefined ? dq : sq, target, entry.id, sig)}${q[0]}`);
+          };
+          let pending = "";
+          let shimDone = false;
+          const flush = (final) => {
+            if (!pending) return;
+            let cut = pending.length;
+            if (!final) {
+              cut = Math.max(pending.lastIndexOf(">"), pending.lastIndexOf("}")) + 1;
+              if (cut <= 0) {
+                if (pending.length < 262144) return;
+                cut = pending.length;
+              }
             }
-            if (!overflow) chunks.push(c);
-            else res.write(c);
+            let seg = pending.slice(0, cut);
+            pending = pending.slice(cut);
+            // Inject shim once, as early as possible in <head>.
+            if (isHtml && !shimDone) {
+              const shim = "<script>" + injectScript(entry.id, target, entry, sig) + "</script>";
+              if (/<head(\s[^>]*)?>/i.test(seg)) {
+                seg = seg.replace(/<head(\s[^>]*)?>/i, (m) => m + shim);
+                shimDone = true;
+              } else if (final || seg.length > 65536) {
+                seg = shim + seg;
+                shimDone = true;
+              }
+            }
+            res.write(rewriteSeg(seg));
+          };
+          src.on("data", (c) => {
+            pending += decoder.decode(c, { stream: true });
+            flush(false);
           });
-          pres.on("end", () => {
-            if (overflow) { res.end(); resolve(); return; }
-            let buf = Buffer.concat(chunks);
-            const enc = String(pres.headers["content-encoding"] || "").toLowerCase();
-            try {
-              if (enc.includes("gzip")) buf = zlib.gunzipSync(buf);
-              else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf);
-              else if (enc.includes("deflate")) buf = zlib.inflateSync(buf);
-            } catch { /* leave as-is */ }
-            delete out["content-encoding"];
-            const charset = (type.match(/charset=([^;\s]+)/i) || [])[1] || "utf-8";
-            let text;
-            try { text = new TextDecoder(charset).decode(buf); }
-            catch { text = buf.toString("utf8"); }
-            if (isHtml) text = rewriteHtml(text, target, entry.id, entry, sig);
-            else if (isCss) text = rewriteCss(text, target, entry.id, sig);
-            else if (type.includes("image/svg+xml")) {
-              text = text.replace(/\b(href|xlink:href|src)\s*=\s*("([^"]*)"|'([^']*)')/gi,
-                (m, attr, q, dq, sq) => `${attr}=${q[0]}${rewriteUrlValue(dq !== undefined ? dq : sq, target, entry.id, sig)}${q[0]}`);
-            }
-            // JS/JSON/RSC/text bodies are served byte-faithful (see note in
-            // rewriteHtml); the shim rewrites URLs at use time.
-            if (/charset=/i.test(type)) {
-              out["content-type"] = type.replace(/charset=[^;\s]+/i, "charset=utf-8");
-            }
-            delete out["content-length"];
-            delete out["etag"]; // body changed; avoid stale validators
-            res.writeHead(pres.statusCode, out);
-            res.end(text);
+          src.on("end", () => {
+            pending += decoder.decode();
+            flush(true);
+            res.end();
             resolve();
           });
-          pres.on("error", () => { if (!res.headersSent) { res.writeHead(502); } res.end(); resolve(); });
+          src.on("error", () => { try { flush(true); } catch {} res.end(); resolve(); });
+          pres.on("error", () => { res.end(); resolve(); });
         } catch (e) {
           if (!res.headersSent) { res.writeHead(502, { "content-type": "text/plain" }); }
           res.end("Login Saver proxy error: " + e.message);
