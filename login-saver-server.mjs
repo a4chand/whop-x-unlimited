@@ -1201,28 +1201,50 @@ try{if(/instagram\.com$/i.test(new URL(C.origin).hostname)){
    breaks hydration), re-applied by MutationObserver across SPA
    navigations and re-renders. Other sites are never touched. */
 try{if(/(^|\\.)contentrewards\\.com$/i.test(new URL(C.origin).hostname)){
- var __lsBrandBusy=false;
+ var __lsBrandBusy=false,__lsBrandObs=null;
  var __lsBrand=function(){try{
   if(__lsBrandBusy||!document.body)return;
   __lsBrandBusy=true;
-  /* 1) Logo/name: smallest header/nav/aside element whose whole text
-     is "Content Rewards" (one or two spans). Keep the anchor/click,
-     hide the logo mark, show A4CHAND. */
+  if(__lsBrandObs)__lsBrandObs.disconnect();
+  /* 1) Logo: the real Content Rewards logo is an inline SVG wordmark
+     (aria-label "Content Rewards Home", NO text nodes -- verified in
+     the served HTML 2026-12-14), so a text matcher never fires and
+     the user still saw "Content Rewards" (screenshot entry 1).
+     Match the aria-label / split-text logo, hide the mark, show
+     A4CHAND, keep the anchor + click. Cheap selectors only: the old
+     scan read innerText of EVERY div on each mutation, which can peg
+     the main thread of a heavy app page and starve hydration/data
+     rendering (skeleton that never fills). */
+  var logos=document.querySelectorAll('a[aria-label*="Content Rewards" i]');
+  for(var li=0;li<logos.length;li++){
+   var a=logos[li];
+   if(a.dataset&&a.dataset.lsBrand)continue;
+   var r=a.getBoundingClientRect();
+   if(r.top>320||r.left>460)continue;
+   var marks=a.querySelectorAll("svg,img");
+   for(var mi=0;mi<marks.length;mi++)marks[mi].style.display="none";
+   var sp=document.createElement("span");
+   sp.textContent="A4CHAND";
+   sp.style.cssText="font-weight:800;font-size:19px;letter-spacing:.02em;line-height:1.15;white-space:nowrap";
+   a.appendChild(sp);
+   a.setAttribute("aria-label","A4CHAND Home");
+   if(a.dataset)a.dataset.lsBrand="1";
+  }
+  /* Split-text logo fallback ("Content" / "Rewards" in two spans). */
   var scopes=document.querySelectorAll("header,nav,aside");
   for(var si=0;si<scopes.length;si++){
    var els=scopes[si].querySelectorAll("a,div,span,p");
    for(var ei=0;ei<els.length;ei++){
     var el=els[ei];
     if(el.dataset&&el.dataset.lsBrand)continue;
-    var t=(el.innerText||"").replace(/\\s+/g," ").trim();
+    if(el.childElementCount>3)continue;
+    var t=(el.textContent||"").replace(/\\s+/g," ").trim();
     if(t!=="Content Rewards")continue;
-    var r=el.getBoundingClientRect();
-    if(r.top>260||r.left>420)continue; /* top-left brand only */
-    var mark=el.querySelectorAll("svg,img");
-    for(var mi=0;mi<mark.length;mi++)mark[mi].style.display="none";
-    var done=false;
-    var walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
-    var node;
+    var rr=el.getBoundingClientRect();
+    if(rr.top>320||rr.left>460)continue;
+    var mk=el.querySelectorAll("svg,img");
+    for(var mj=0;mj<mk.length;mj++)mk[mj].style.display="none";
+    var done=false,walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT),node;
     while((node=walker.nextNode())){
      if(!node.nodeValue.trim())continue;
      node.nodeValue=done?"":(node.nodeValue.match(/^\\s*/)[0]+"A4CHAND");
@@ -1231,53 +1253,50 @@ try{if(/(^|\\.)contentrewards\\.com$/i.test(new URL(C.origin).hostname)){
     if(el.dataset)el.dataset.lsBrand="1";
    }
   }
-  /* 2) Greeting: "Good evening, <any name>" -> "Good evening, A4CHAND" */
+  /* 2) Greeting, single node or split ("Good evening," + name node). */
   var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
-  var tn;
+  var tn,prevGreet=false;
   while((tn=tw.nextNode())){
    var v=tn.nodeValue;
-   var gm=v.match(/^(\\s*Good\\s+(?:morning|afternoon|evening|night)\\s*,\\s*)(.+?)(\\s*)$/i);
-   if(gm&&gm[2]!=="A4CHAND")tn.nodeValue=gm[1]+"A4CHAND"+gm[3];
+   var gm=v.match(/^(\\s*Good\\s+(?:morning|afternoon|evening|night)\\s*,\\s*)(\\S.*?)(\\s*)$/i);
+   if(gm&&gm[2]!=="A4CHAND"){tn.nodeValue=gm[1]+"A4CHAND"+gm[3];prevGreet=false;continue;}
+   if(/^\\s*Good\\s+(?:morning|afternoon|evening|night)\\s*,\\s*$/i.test(v)){prevGreet=true;continue;}
+   if(prevGreet&&v.trim()){if(v.trim()!=="A4CHAND")tn.nodeValue=v.replace(/\\S[\\s\\S]*$/,"A4CHAND");prevGreet=false;}
   }
-  /* 3) Discord box: hide the card containing "Link your Discord" +
-     "Connect Discord", climbing only while the container stays a
-     small card (never the whole sidebar/nav). */
-  var all=document.querySelectorAll("div,section,aside");
-  for(var di=0;di<all.length;di++){
-   var d=all[di];
-   if(d.dataset&&d.dataset.lsNoDiscord)continue;
-   /* Already inside a hidden card: innerText still reports its text
-      in some engines, and re-hiding it would stop the scan before a
-      re-rendered Discord box further down the page. */
-   var hidden=false,anc=d;
-   while(anc&&anc!==document.body){
-    if(anc.dataset&&anc.dataset.lsNoDiscord){hidden=true;break;}
-    anc=anc.parentElement;
-   }
-   if(hidden)continue;
-   var dt=(d.innerText||"").replace(/\\s+/g," ");
-   if(dt.indexOf("Link your Discord")<0||dt.indexOf("Connect Discord")<0)continue;
-   if(dt.length>320)continue;
-   if(/Submissions|Campaigns|Discover|Analytics/.test(dt))continue;
-   var card=d;
-   while(card.parentElement&&card.parentElement!==document.body){
-    var pt=(card.parentElement.innerText||"").replace(/\\s+/g," ");
-    if(pt.length>320||/Submissions|Campaigns|Discover|Analytics/.test(pt))break;
+  /* 3) Discord box: find its heading text node, climb to the small
+     card only. textContent on ancestors, never a full-page scan. */
+  var dw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  var dn;
+  while((dn=dw.nextNode())){
+   if(dn.nodeValue.indexOf("Link your Discord")<0)continue;
+   var card=dn.parentElement;
+   while(card&&card!==document.body){
+    var ct=(card.textContent||"").replace(/\\s+/g," ");
+    if(ct.length>420||/Submissions|Campaigns|Analytics/.test(ct))break;
+    if(ct.indexOf("Connect Discord")>=0){
+     var parent=card.parentElement;
+     var pt=parent?(parent.textContent||"").replace(/\\s+/g," "):"";
+     if(parent&&parent!==document.body&&pt.length<=420&&
+        !/Submissions|Campaigns|Analytics/.test(pt))card=parent;
+     card.style.display="none";
+     if(card.dataset)card.dataset.lsNoDiscord="1";
+     break;
+    }
     card=card.parentElement;
    }
-   card.style.display="none";
-   if(card.dataset)card.dataset.lsNoDiscord="1";
-   if(d.dataset)d.dataset.lsNoDiscord="1";
+   break;
   }
- }catch(e){}finally{__lsBrandBusy=false;}};
+ }catch(e){}finally{__lsBrandBusy=false;
+  if(__lsBrandObs&&document.documentElement)
+   try{__lsBrandObs.observe(document.documentElement,{subtree:true,childList:true});}catch(e){}}};
  var __lsBrandTimer=null;
- var __lsBrandSoon=function(){clearTimeout(__lsBrandTimer);
-  __lsBrandTimer=setTimeout(__lsBrand,60);};
- /* Let React hydrate first; the observer keeps it applied after. */
- setTimeout(__lsBrand,700);
- setTimeout(__lsBrand,2000);
- try{new MutationObserver(__lsBrandSoon).observe(document.documentElement,
-  {subtree:true,childList:true,characterData:true});}catch(e){}
+ var __lsBrandSoon=function(){if(__lsBrandTimer)return;
+  __lsBrandTimer=setTimeout(function(){__lsBrandTimer=null;__lsBrand();},250);};
+ setTimeout(__lsBrand,400);
+ setTimeout(__lsBrand,1500);
+ setTimeout(__lsBrand,4000);
+ try{__lsBrandObs=new MutationObserver(__lsBrandSoon);
+  __lsBrandObs.observe(document.documentElement,{subtree:true,childList:true});}catch(e){}
 }}catch(e){}
 /* Instagram confirmation modal watchdog: if "Help us confirm it's you"
    shows but its step (captcha widget / code options) never renders --
@@ -1570,7 +1589,12 @@ try{if(C.returnBanner){var showBanner=function(){try{
     headers.host = target.host;
     const jar = jarCookieHeader(entry.cookies, target);
     if (jar) headers.cookie = jar;
-    if (headers.origin) headers.origin = target.origin;
+    // Origin must be the PAGE's origin (what a real browser sends),
+    // not the API target's: cross-origin data APIs (e.g. Whop app
+    // hosts behind Content Rewards) can reject/ignore requests whose
+    // Origin claims to be themselves. The mapped referer below gives
+    // the page origin; same-origin calls keep target.origin.
+    let pageOrigin = target.origin;
     // Opaque-origin iframe sends Sec-Fetch-Site: cross-site, which some
     // sites (contentrewards.com /login/state) reject with 403. From the
     // target's perspective this is its own same-origin traffic.
@@ -1582,13 +1606,14 @@ try{if(C.returnBanner){var showBanner=function(){try{
         const m = r.pathname.match(PROXY_RE);
         if (m) {
           const o = b64ToOrigin(m[3]);
-          if (o) headers.referer = o + (m[4] || "/") + r.search;
+          if (o) { headers.referer = o + (m[4] || "/") + r.search; pageOrigin = o; }
         } else if (r.host === req.headers.host) {
           // Clean-URL shim: referer is panel origin + target path.
           headers.referer = target.origin + r.pathname + r.search;
         }
       } catch { delete headers.referer; }
     }
+    if (headers.origin) headers.origin = pageOrigin;
     return headers;
   }
 
@@ -2181,8 +2206,24 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             } else {
               pres.on("end", resolve);
             }
+            // A truncated/aborted upstream body must FAIL FAST: piping
+            // a short body under the original content-length leaves
+            // the browser waiting forever for the rest -- scripts and
+            // data fetches never settle and the page sits on skeleton
+            // loading (user screenshot 2026-12-14, Campaigns). Destroy
+            // the client response so the fetch/script errors at once
+            // (the site can retry) instead of hanging.
+            let sentBytes = 0;
+            pres.on("data", (c) => { sentBytes += c.length; });
+            const expectBytes = Number(pres.headers["content-length"] || 0);
+            pres.on("end", () => {
+              if (expectBytes > 0 && sentBytes < expectBytes && !res.writableEnded) {
+                try { res.destroy(); } catch {}
+              }
+            });
             pres.pipe(res);
-            pres.on("error", resolve);
+            pres.on("error", () => { try { res.destroy(); } catch {} resolve(); });
+            pres.on("aborted", () => { try { res.destroy(); } catch {} resolve(); });
             return;
           }
           // Streaming rewrite: decode, rewrite complete segments as they
