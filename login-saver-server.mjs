@@ -1400,14 +1400,30 @@ try{
  patchSetter(HTMLAnchorElement.prototype,"href");
  var sa=Element.prototype.setAttribute;
  Element.prototype.setAttribute=function(n,v){try{var ln=String(n).toLowerCase();
-  if(ln==="src"||ln==="href"||ln==="action"||ln==="poster"||ln==="data"||ln==="formaction")v=rw(String(v));
+  if(ln==="src"||ln==="href"||ln==="action"||ln==="poster"||ln==="data"||ln==="formaction"){
+   var o=String(v);v=rw(o);
+   /* Keep the preserved original in sync (see patchSetter): if a later
+      setAttribute changes the URL, getAttribute must report the NEW
+      original, not a stale one. */
+   if(v!==o&&(this instanceof HTMLScriptElement||this instanceof HTMLLinkElement)){
+    var m=origAttr.get(this)||{};m[ln]=o;origAttr.set(this,m);}
+  }
   else if(ln==="srcset")v=rwSrcset(v);
  }catch(e){}return sa.call(this,n,v);};
 }catch(e){}
 /* React hydration can reset attributes to original root-relative URLs
    (e.g. /c/discovery/arrow.svg) bypassing setters, escaping to panel
-   origin (404/ORB, broken icons). Watch and re-proxy escaped attrs. */
-try{var __lsFixAttr=function(el,ln){try{var v=el.getAttribute(ln);if(!v)return;
+   origin (404/ORB, broken icons). Watch and re-proxy escaped attrs.
+   CRITICAL: read the RAW attribute (ga), never el.getAttribute -- the
+   patched getAttribute deliberately reports the ORIGINAL absolute URL
+   for script/link elements, so fixAttr saw a non-proxy value forever,
+   re-set it, queued another mutation, and looped as a microtask that
+   starved timers/rendering/branding: page stuck on skeleton, logo
+   never changed (contentrewards.com, 65 script srcs, user retests
+   2026-12-14). takeRecords() after processing also discards our own
+   writes so this observer can never self-trigger, whatever the page
+   does. */
+try{var __lsFixAttr=function(el,ln){try{var v=(typeof ga==="function"?ga.call(el,ln):el.getAttribute(ln));if(!v)return;
   if(ln==="srcset"){var nv=rwSrcset(v);if(nv!==v)el.setAttribute(ln,nv);return;}
   if(/^(data:|blob:|javascript:|#)/i.test(v))return;
   if(v.indexOf("/api/login-saver/")===0)return;
@@ -1431,6 +1447,12 @@ try{var __lsFixAttr=function(el,ln){try{var v=el.getAttribute(ln);if(!v)return;
      if(els[k].hasAttribute&&els[k].hasAttribute(ln))__lsFixAttr(els[k],ln);});
    }
   }}
+  /* Discard records from our own writes above: external code cannot
+     run during this synchronous callback, so anything queued now is
+     ours. Without this, a page that flips an attribute back (or our
+     own getAttribute original-preservation) re-triggers this observer
+     as an endless microtask loop that freezes the page on skeleton. */
+  try{mo.takeRecords();}catch(e){}
  }});
  mo.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["src","href","srcset","poster","data","action"]});
 }catch(e){}
