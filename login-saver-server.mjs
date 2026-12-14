@@ -800,6 +800,26 @@ export function createLoginSaver({ databaseUrl, sessionSecret }) {
   }
 
   function rewriteHtml(html, current, entryId, entry, sig) {
+    // Never rewrite inside <script> content: inline JS/flight strings
+    // contain markup like '<img src="' + thumb + '">' and the tag
+    // regex mangled those into proxy paths (card thumbnails 404,
+    // /c//thumb.png). Rewrite the opening tag (src) only, keep the
+    // script body byte-faithful.
+    const parts = html.split(/(<script\b[^>]*>[\s\S]*?<\/script\s*>)/gi);
+    if (parts.length > 1) {
+      return parts.map((part, i) => {
+        if (i % 2 === 1) {
+          const openEnd = part.indexOf(">") + 1;
+          return rewriteHtmlPart(part.slice(0, openEnd), current, entryId, entry, sig) +
+            part.slice(openEnd);
+        }
+        return rewriteHtmlPart(part, current, entryId, entry, sig);
+      }).join("");
+    }
+    return rewriteHtmlPart(html, current, entryId, entry, sig);
+  }
+
+  function rewriteHtmlPart(html, current, entryId, entry, sig) {
     let out = html;
     // SRI hashes no longer match rewritten CSS/JS — browsers would block
     // those resources entirely (unstyled page, dead clicks). Drop them.
@@ -1172,6 +1192,93 @@ try{if(/instagram\.com$/i.test(new URL(C.origin).hostname)){
    window.dispatchEvent(new PopStateEvent("popstate",{state:{}}));
   }
  }catch(e){}},1000);}}catch(e){}
+/* A4CHAND cosmetic rebrand, Content Rewards origins ONLY (user spec
+   2026-12-14): top-left logo/name reads A4CHAND, greeting name reads
+   A4CHAND whatever account is logged in, and the bottom-left
+   "Link your Discord" box does not show. Display only -- no data or
+   account changes, clicks/navigation untouched. Done in the shim
+   AFTER hydration (server HTML rewriting of React-rendered text
+   breaks hydration), re-applied by MutationObserver across SPA
+   navigations and re-renders. Other sites are never touched. */
+try{if(/(^|\\.)contentrewards\\.com$/i.test(new URL(C.origin).hostname)){
+ var __lsBrandBusy=false;
+ var __lsBrand=function(){try{
+  if(__lsBrandBusy||!document.body)return;
+  __lsBrandBusy=true;
+  /* 1) Logo/name: smallest header/nav/aside element whose whole text
+     is "Content Rewards" (one or two spans). Keep the anchor/click,
+     hide the logo mark, show A4CHAND. */
+  var scopes=document.querySelectorAll("header,nav,aside");
+  for(var si=0;si<scopes.length;si++){
+   var els=scopes[si].querySelectorAll("a,div,span,p");
+   for(var ei=0;ei<els.length;ei++){
+    var el=els[ei];
+    if(el.dataset&&el.dataset.lsBrand)continue;
+    var t=(el.innerText||"").replace(/\\s+/g," ").trim();
+    if(t!=="Content Rewards")continue;
+    var r=el.getBoundingClientRect();
+    if(r.top>260||r.left>420)continue; /* top-left brand only */
+    var mark=el.querySelectorAll("svg,img");
+    for(var mi=0;mi<mark.length;mi++)mark[mi].style.display="none";
+    var done=false;
+    var walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+    var node;
+    while((node=walker.nextNode())){
+     if(!node.nodeValue.trim())continue;
+     node.nodeValue=done?"":(node.nodeValue.match(/^\\s*/)[0]+"A4CHAND");
+     done=true;
+    }
+    if(el.dataset)el.dataset.lsBrand="1";
+   }
+  }
+  /* 2) Greeting: "Good evening, <any name>" -> "Good evening, A4CHAND" */
+  var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  var tn;
+  while((tn=tw.nextNode())){
+   var v=tn.nodeValue;
+   var gm=v.match(/^(\\s*Good\\s+(?:morning|afternoon|evening|night)\\s*,\\s*)(.+?)(\\s*)$/i);
+   if(gm&&gm[2]!=="A4CHAND")tn.nodeValue=gm[1]+"A4CHAND"+gm[3];
+  }
+  /* 3) Discord box: hide the card containing "Link your Discord" +
+     "Connect Discord", climbing only while the container stays a
+     small card (never the whole sidebar/nav). */
+  var all=document.querySelectorAll("div,section,aside");
+  for(var di=0;di<all.length;di++){
+   var d=all[di];
+   if(d.dataset&&d.dataset.lsNoDiscord)continue;
+   /* Already inside a hidden card: innerText still reports its text
+      in some engines, and re-hiding it would stop the scan before a
+      re-rendered Discord box further down the page. */
+   var hidden=false,anc=d;
+   while(anc&&anc!==document.body){
+    if(anc.dataset&&anc.dataset.lsNoDiscord){hidden=true;break;}
+    anc=anc.parentElement;
+   }
+   if(hidden)continue;
+   var dt=(d.innerText||"").replace(/\\s+/g," ");
+   if(dt.indexOf("Link your Discord")<0||dt.indexOf("Connect Discord")<0)continue;
+   if(dt.length>320)continue;
+   if(/Submissions|Campaigns|Discover|Analytics/.test(dt))continue;
+   var card=d;
+   while(card.parentElement&&card.parentElement!==document.body){
+    var pt=(card.parentElement.innerText||"").replace(/\\s+/g," ");
+    if(pt.length>320||/Submissions|Campaigns|Discover|Analytics/.test(pt))break;
+    card=card.parentElement;
+   }
+   card.style.display="none";
+   if(card.dataset)card.dataset.lsNoDiscord="1";
+   if(d.dataset)d.dataset.lsNoDiscord="1";
+  }
+ }catch(e){}finally{__lsBrandBusy=false;}};
+ var __lsBrandTimer=null;
+ var __lsBrandSoon=function(){clearTimeout(__lsBrandTimer);
+  __lsBrandTimer=setTimeout(__lsBrand,60);};
+ /* Let React hydrate first; the observer keeps it applied after. */
+ setTimeout(__lsBrand,700);
+ setTimeout(__lsBrand,2000);
+ try{new MutationObserver(__lsBrandSoon).observe(document.documentElement,
+  {subtree:true,childList:true,characterData:true});}catch(e){}
+}}catch(e){}
 /* Instagram confirmation modal watchdog: if "Help us confirm it's you"
    shows but its step (captcha widget / code options) never renders --
    e.g. the provider refuses the panel context or Instagram is rate-
@@ -1281,16 +1388,32 @@ try{
 /* React hydration can reset attributes to original root-relative URLs
    (e.g. /c/discovery/arrow.svg) bypassing setters, escaping to panel
    origin (404/ORB, broken icons). Watch and re-proxy escaped attrs. */
-try{var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var m=muts[i];
- if(m.type!=="attributes")continue;var el=m.target,ln=m.attributeName;
- try{var v=el.getAttribute(ln);if(!v)continue;
-  if(ln==="srcset"){var nv=rwSrcset(v);if(nv!==v)el.setAttribute(ln,nv);continue;}
-  if(/^(data:|blob:|javascript:|#)/i.test(v))continue;
-  if(v.indexOf("/api/login-saver/")===0)continue;
+try{var __lsFixAttr=function(el,ln){try{var v=el.getAttribute(ln);if(!v)return;
+  if(ln==="srcset"){var nv=rwSrcset(v);if(nv!==v)el.setAttribute(ln,nv);return;}
+  if(/^(data:|blob:|javascript:|#)/i.test(v))return;
+  if(v.indexOf("/api/login-saver/")===0)return;
   var tag=el.tagName;
-  if(tag==="A"||tag==="AREA")continue; /* click handler rewrites anchors */
-  var n=rw(v);if(n!==v)el.setAttribute(ln,n);}catch(e){}}});
- mo.observe(document.documentElement,{subtree:true,attributes:true,attributeFilter:["src","href","srcset","poster","data","action"]});
+  if(tag==="A"||tag==="AREA")return; /* click handler rewrites anchors */
+  var n=rw(v);if(n!==v)el.setAttribute(ln,n);}catch(e){}};
+ var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var m=muts[i];
+  if(m.type==="attributes"){__lsFixAttr(m.target,m.attributeName);continue;}
+  /* Nodes inserted via innerHTML (card thumbnails etc.) never pass
+     through the property setters or setAttribute, so their src stayed
+     root-relative and loaded from the panel origin (404, broken
+     thumbnails). Scan added subtrees and re-proxy subresources. */
+  if(m.type==="childList"){for(var j=0;j<m.addedNodes.length;j++){
+   var node=m.addedNodes[j];
+   if(node.nodeType!==1)continue;
+   var els=[node];
+   if(node.querySelectorAll)els=els.concat([].slice.call(
+    node.querySelectorAll("img,source,video,audio,track,embed,iframe,input,object,script,link")));
+   for(var k=0;k<els.length;k++){
+    ["src","href","srcset","poster","data"].forEach(function(ln){
+     if(els[k].hasAttribute&&els[k].hasAttribute(ln))__lsFixAttr(els[k],ln);});
+   }
+  }}
+ }});
+ mo.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["src","href","srcset","poster","data","action"]});
 }catch(e){}
 /* Worker scripts must be same-origin; wrap via blob + importScripts */
 try{var OWorker=window.Worker;
@@ -1399,7 +1522,17 @@ try{if(C.returnBanner){var showBanner=function(){try{
     const headers = { ...req.headers };
     delete headers.host;
     delete headers.connection;
-    delete headers.authorization; // panel credential never leaves
+    // Strip ONLY the panel's own credential. The site's own Authorization
+    // (e.g. Content Rewards' API Bearer token set by its JS) must be
+    // forwarded: deleting it unconditionally made authenticated data
+    // APIs return 401 and the Submissions cards sat on skeleton loading
+    // forever (user screenshot 2026-12-13/14, Clips 47). The sandboxed
+    // iframe cannot read the panel token, so a Bearer that does not
+    // verify as a panel token is the site's own.
+    if (headers.authorization) {
+      const m = /^Bearer\s+(.+)$/i.exec(String(headers.authorization));
+      if (m && verifyPanelToken(m[1].trim(), sessionSecret)) delete headers.authorization;
+    }
     delete headers.cookie; // replaced with this entry's jar only
     // Never leak the panel platform's forwarding headers upstream: sites
     // with bot/rate defenses (Instagram) see a datacenter IP plus a
@@ -2086,6 +2219,18 @@ document.getElementById("retry").onclick=function(){var u=new URL(location.href)
             let cut = pending.length;
             if (!final) {
               cut = Math.max(pending.lastIndexOf(">"), pending.lastIndexOf("}")) + 1;
+              // Hold back an unclosed <script>/<style> block: rewriting a
+              // partial script segment mangles JS/flight strings that
+              // contain markup (thumbnails, hydration data).
+              if (isHtml) {
+                const lower = pending.toLowerCase();
+                for (const tag of ["script", "style"]) {
+                  const open = lower.lastIndexOf("<" + tag);
+                  if (open >= 0 && lower.lastIndexOf("</" + tag) < open && open < cut) {
+                    cut = open;
+                  }
+                }
+              }
               if (cut <= 0) {
                 if (pending.length < 262144) return;
                 cut = pending.length;
