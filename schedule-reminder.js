@@ -209,7 +209,7 @@
       var t = new Date(input.value).getTime();
       if (!input.value || !isFinite(t)) { err.textContent = "Date/time select karo"; return; }
       if (t < Date.now() - 60000) { err.textContent = "Time past mein hai — future time set karo"; return; }
-      save.disabled = true; save.textContent = "Save ho raha hai…";
+      primeAudio(); requestNotify(); save.disabled = true; save.textContent = "Save ho raha hai…";
       api("/api/schedule-reminder", {
         method: "POST",
         body: JSON.stringify({
@@ -220,7 +220,7 @@
         }),
       }).then(function () {
         overlay.remove();
-        toast("✅ Schedule save ho gaya — " + fmtPKT(new Date(t).toISOString()) + " par reminder milega. Auto-execute nahi hoga.");
+        toast("✅ Schedule save ho gaya — " + fmtPKT(new Date(t).toISOString()) + " par alarm + message aayega (panel khula rakho). Auto-execute nahi hoga.");
         refreshDue();
       }).catch(function (e) { save.disabled = false; save.textContent = "Schedule Save Karo"; err.textContent = e.message; });
     };
@@ -269,7 +269,7 @@
     head.appendChild(back);
     wrap.appendChild(head);
     wrap.appendChild(el("div", "color:#bbb;font-size:14px;line-height:1.6;margin-bottom:18px;",
-      "Yahan scheduled orders ki list hai. Time par reminder milega — order AUTO-EXECUTE nahi hoga. " +
+      "Yahan scheduled orders ki list hai. Time par alarm bajega + message aayega (panel khula rakho) — order AUTO-EXECUTE nahi hoga. " +
       "\"Open in Multiple Panel\" dabao, config prefill ho jayegi, check karke Execute khud dabana hai."));
     var list = el("div", "", "Loading…");
     wrap.appendChild(list);
@@ -338,6 +338,141 @@
     }).catch(function (e) { list.textContent = "Error: " + e.message + " (login check karo)"; });
   }
 
+  
+  /* ---------- alarm + message jab schedule time ho jaye ----------
+     Sirf alarm/message hai. Order AUTO-EXECUTE bilkul nahi hota. */
+  var ALARMED_KEY = "a4_schedule_alarmed_v1";
+  var SNOOZE_KEY = "a4_schedule_snooze_v1";
+  var alarmCtx = null, alarmTimer = null, titleTimer = null, origTitle = document.title;
+  var alarmActive = false, nextTimer = null;
+  function storeGet(k) { try { return JSON.parse(localStorage.getItem(k) || "{}"); } catch (e) { return {}; } }
+  function storeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  function primeAudio() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!alarmCtx) alarmCtx = new AC();
+      if (alarmCtx.state === "suspended") alarmCtx.resume();
+    } catch (e) {}
+  }
+  function requestNotify() {
+    try {
+      if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+    } catch (e) {}
+  }
+  function beep(freq, start, dur) {
+    if (!alarmCtx) return;
+    var o = alarmCtx.createOscillator(), g = alarmCtx.createGain();
+    o.type = "square"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, start);
+    g.gain.exponentialRampToValueAtTime(0.35, start + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    o.connect(g); g.connect(alarmCtx.destination);
+    o.start(start); o.stop(start + dur + 0.05);
+  }
+  function alarmCycle() {
+    primeAudio();
+    if (alarmCtx) {
+      var t = alarmCtx.currentTime + 0.05;
+      beep(880, t, 0.35); beep(660, t + 0.45, 0.35); beep(880, t + 0.9, 0.35); beep(660, t + 1.35, 0.5);
+    }
+    try { if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 600]); } catch (e) {}
+  }
+  function stopAlarm() {
+    alarmActive = false;
+    if (alarmTimer) { clearInterval(alarmTimer); alarmTimer = null; }
+    if (titleTimer) { clearInterval(titleTimer); titleTimer = null; }
+    document.title = origTitle;
+    try { if (navigator.vibrate) navigator.vibrate(0); } catch (e) {}
+    var m = document.getElementById("a4-schedule-alarm");
+    if (m) m.remove();
+  }
+  function markAlarmed(items) {
+    var a = storeGet(ALARMED_KEY);
+    items.forEach(function (it) { a[it.id] = it.scheduledAt; });
+    storeSet(ALARMED_KEY, a);
+  }
+  function startAlarm(items) {
+    if (alarmActive) return;
+    alarmActive = true;
+    // Browser notification (agar permission di hui hai)
+    try {
+      if ("Notification" in window && Notification.permission === "granted") {
+        var n = new Notification("⏰ Schedule time ho gaya!", {
+          body: items.map(function (i) { return i.title || "Order plan"; }).join(", ") +
+            " — panel kholo, manually execute karo. Auto-execute nahi hua.",
+          tag: "a4-schedule-alarm", requireInteraction: true,
+        });
+        n.onclick = function () { window.focus(); n.close(); };
+      }
+    } catch (e) {}
+    // Bara message modal
+    var overlay = el("div", "position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;padding:16px;");
+    overlay.id = "a4-schedule-alarm";
+    var card = el("div", "background:#1a1200;border:3px solid #ffcc00;border-radius:18px;padding:24px;width:100%;max-width:440px;color:#fff;text-align:center;box-shadow:0 0 60px rgba(255,204,0,.45);");
+    card.appendChild(el("div", "font-size:52px;line-height:1;", "⏰"));
+    card.appendChild(el("div", "font-size:24px;font-weight:900;margin:10px 0 6px;color:#ffcc00;", "Schedule time ho gaya!"));
+    items.forEach(function (it) {
+      card.appendChild(el("div", "font-size:16px;font-weight:800;margin-top:8px;", it.title || "Order plan"));
+      if (it.link) card.appendChild(el("div", "font-size:12px;color:#8f8;word-break:break-all;margin-top:3px;", it.link));
+      card.appendChild(el("div", "font-size:13px;color:#ccc;margin-top:3px;", "🕐 " + fmtPKT(it.scheduledAt)));
+    });
+    card.appendChild(el("div", "font-size:13px;color:#bbb;margin:14px 0;line-height:1.5;",
+      "Order auto-execute NAHI hua. Schedule kholo, Open in Multiple Panel dabao, check karke Execute khud dabao."));
+    var open = el("button", BTN + "width:100%;padding:14px;font-size:16px;", "🕐 Schedule Kholo");
+    open.onclick = function () {
+      markAlarmed(items); stopAlarm();
+      history.pushState({}, "", ROUTE);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      renderPage(); refreshDue();
+    };
+    card.appendChild(open);
+    var row = el("div", "display:flex;gap:10px;margin-top:10px;");
+    var snooze = el("button", BTN2 + "flex:1;padding:12px;", "😴 5 min Snooze");
+    snooze.onclick = function () {
+      var s = storeGet(SNOOZE_KEY);
+      items.forEach(function (it) { s[it.id] = Date.now() + 5 * 60000; });
+      storeSet(SNOOZE_KEY, s);
+      stopAlarm(); toast("😴 Alarm 5 minute baad phir bajega.");
+    };
+    var off = el("button", BTN_RED + "flex:1;padding:12px;", "🔕 Alarm Band Karo");
+    off.onclick = function () { markAlarmed(items); stopAlarm(); refreshDue(); };
+    row.appendChild(snooze); row.appendChild(off);
+    card.appendChild(row);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    // Alarm bajna start — Stop/Snooze/Open tak repeat
+    alarmCycle();
+    alarmTimer = setInterval(alarmCycle, 2500);
+    var flip = false;
+    titleTimer = setInterval(function () {
+      flip = !flip;
+      document.title = flip ? "⏰ Schedule time ho gaya!" : origTitle;
+    }, 1000);
+  }
+  function checkAlarm() {
+    if (!token() || alarmActive) return;
+    api("/api/schedule-reminder?mine=1").then(function (d) {
+      var now = Date.now(), alarmed = storeGet(ALARMED_KEY), snooze = storeGet(SNOOZE_KEY);
+      var due = [], nextAt = null;
+      (d.items || []).forEach(function (it) {
+        if (it.status !== "pending") return;
+        var t = new Date(it.scheduledAt).getTime();
+        if (t <= now) {
+          if (alarmed[it.id] === it.scheduledAt) return;
+          if (snooze[it.id] && snooze[it.id] > now) { if (!nextAt || snooze[it.id] < nextAt) nextAt = snooze[it.id]; return; }
+          due.push(it);
+        } else if (!nextAt || t < nextAt) nextAt = t;
+      });
+      if (nextTimer) { clearTimeout(nextTimer); nextTimer = null; }
+      if (nextAt) {
+        var wait = Math.min(Math.max(nextAt - now + 200, 500), 3600000);
+        nextTimer = setTimeout(checkAlarm, wait);
+      }
+      if (due.length) startAlarm(due);
+    }).catch(function () {});
+  }
+
   /* ---------- boot ---------- */
   var lastPath = "";
   function tick() {
@@ -347,5 +482,9 @@
   new MutationObserver(function () { tick(); }).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener("popstate", tick);
   setInterval(refreshDue, 30000);
+  setInterval(checkAlarm, 5000);
+  document.addEventListener("pointerdown", primeAudio);
+  document.addEventListener("keydown", primeAudio);
+  checkAlarm();
   tick(); refreshDue();
 })();
