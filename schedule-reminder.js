@@ -294,9 +294,13 @@
           "🕐 " + fmtPKT(item.scheduledAt) + " · " + countdown(item.scheduledAt) + (item.summary ? " · " + item.summary : "")));
         var actions = el("div", "display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;");
         if (item.status === "pending") {
+          var execBtn = el("button", BTN + "flex:1 1 100%;padding:14px;font-size:16px;", "▶ EXECUTE — data open karo");
+          execBtn.onclick = function () { openExecute(item); };
+          actions.appendChild(execBtn);
           var open = el("button", BTN, "Open in Multiple Panel");
           open.onclick = function () {
             try { sessionStorage.setItem(PREFILL_KEY, JSON.stringify(item.config || {})); } catch (e) {}
+            setPendingExec(item.id);
             var route = (item.config && item.config.route) || "/orders/multi-panel";
             history.pushState({}, "", route);
             window.dispatchEvent(new PopStateEvent("popstate"));
@@ -426,6 +430,9 @@
       window.dispatchEvent(new PopStateEvent("popstate"));
       renderPage(); refreshDue();
     };
+    var execNow = el("button", BTN + "width:100%;padding:14px;font-size:16px;margin-bottom:10px;", "▶ EXECUTE — data open karo");
+    execNow.onclick = function () { openExecute(items[0]); };
+    card.appendChild(execNow);
     card.appendChild(open);
     var row = el("div", "display:flex;gap:10px;margin-top:10px;");
     var snooze = el("button", BTN2 + "flex:1;padding:12px;", "😴 5 min Snooze");
@@ -473,6 +480,62 @@
     }).catch(function () {});
   }
 
+
+  /* ---------- Schedule se Execute: data Multi-Panel mein open,
+     asal EXECUTE user khud dabata hai; execute kamyab ho jaye to
+     schedule wala data khud khatam (delete) ho jata hai. ---------- */
+  var PENDING_EXEC_KEY = "a4_schedule_pending_exec_v1";
+  function setPendingExec(id) {
+    try { sessionStorage.setItem(PENDING_EXEC_KEY, JSON.stringify({ id: id, at: Date.now() })); } catch (e) {}
+  }
+  function openExecute(item) {
+    markAlarmed([item]); stopAlarm();
+    try { sessionStorage.setItem(PREFILL_KEY, JSON.stringify(item.config || {})); } catch (e) {}
+    setPendingExec(item.id);
+    var route = (item.config && item.config.route) || "/orders/multi-panel";
+    history.pushState({}, "", route);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    renderPage(); checkPrefill();
+    toast("▶ Data open ho gaya — check karke EXECUTE PROTOCOL khud dabao. Execute ke baad ye schedule se khud khatam ho jayega.");
+  }
+  function installExecuteHook() {
+    if (window.__a4ScheduleExecHook) return;
+    window.__a4ScheduleExecHook = true;
+    var origFetch = window.fetch;
+    window.fetch = function (input, init) {
+      var url = "", method = "GET";
+      try {
+        url = typeof input === "string" ? input : (input && input.url) || "";
+        method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      } catch (e) {}
+      var p = origFetch.apply(this, arguments);
+      try {
+        var path = new URL(url, location.origin).pathname;
+        if (method === "POST" && path === "/api/orders") {
+          p.then(function (res) {
+            var raw = null;
+            try { raw = sessionStorage.getItem(PENDING_EXEC_KEY); } catch (e) {}
+            if (!raw) return;
+            var pend; try { pend = JSON.parse(raw); } catch (e) { return; }
+            if (!pend.id || Date.now() - (pend.at || 0) > 30 * 60000) {
+              try { sessionStorage.removeItem(PENDING_EXEC_KEY); } catch (e) {}
+              return;
+            }
+            if (res && res.ok) {
+              try { sessionStorage.removeItem(PENDING_EXEC_KEY); } catch (e) {}
+              api("/api/schedule-reminder/" + pend.id, { method: "DELETE" })
+                .then(function () { toast("✅ Execute ho gaya — schedule se data khatam kar diya."); refreshDue(); })
+                .catch(function () { toast("Execute ho gaya, lekin schedule delete nahi hua — Schedule se khud delete kar do."); });
+            } else {
+              toast("⚠️ Execute kamyab nahi hua, is liye schedule data abhi rakha hai.");
+            }
+          }).catch(function () {});
+        }
+      } catch (e) {}
+      return p;
+    };
+  }
+
   /* ---------- boot ---------- */
   var lastPath = "";
   function tick() {
@@ -485,6 +548,7 @@
   setInterval(checkAlarm, 5000);
   document.addEventListener("pointerdown", primeAudio);
   document.addEventListener("keydown", primeAudio);
+  installExecuteHook();
   checkAlarm();
   tick(); refreshDue();
 })();
