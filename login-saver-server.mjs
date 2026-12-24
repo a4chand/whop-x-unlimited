@@ -2955,3 +2955,6 @@ ${buttons}
 
   return { handle, handleUpgrade, close() { if (pg.sock) { try { pg.sock.destroy(); } catch {} pg.sock = null; pg.ready = null; } } };
 }
+
+// Shared helpers for additive sections (Schedule Reminder).
+export { PgClient, parseDbUrl, escLit, escInt, verifyPanelToken };

@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { createLoginSaver } from "./login-saver-server.mjs"; // A4 Chand Multiple Login Saver (in-panel, per-entry online sessions)
 import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
+import { createScheduleReminder } from "./schedule-server.mjs"; // Schedule section: list/cancel/reminder only, NEVER auto-executes orders
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = DIR; // index.html, assets, manifest, icons live here
@@ -300,8 +301,10 @@ function autoEditorUpstreamPath(pathname, search) {
 }
 
 const loginSaver = createLoginSaver({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
+const scheduleReminder = createScheduleReminder({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
+  if (url.pathname.startsWith("/api/schedule-reminder")) { scheduleReminder.handle(req, res, url).catch((e) => { console.error("schedule-reminder", e); if (!res.headersSent) { res.writeHead(500, {"content-type":"application/json"}); } res.end(JSON.stringify({error:"Schedule server error"})); }); return; }
   if (url.pathname.startsWith("/api/login-saver/")) { loginSaver.handle(req, res, url).catch((e) => { console.error("login-saver", e); if (!res.headersSent) { res.writeHead(500); } res.end(); }); return; }
   if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
     const proxy = http.request({ host: "127.0.0.1", port: API_PORT, path: url.pathname + url.search, method: req.method, headers: { ...req.headers, host: `127.0.0.1:${API_PORT}` } }, (pres) => {
