@@ -1,7 +1,9 @@
 // Schedule Reminder handler test — fake in-memory pg, no real DB, no orders.
 // Run: node test/schedule-reminder-test.mjs
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
 import { createScheduleReminder } from "../schedule-server.mjs";
+const client = createRequire(import.meta.url)("../schedule-reminder.js");
 
 const SECRET = "test-secret";
 function token(userId) {
@@ -39,6 +41,8 @@ const fakePg = {
       const r = rows.find(x => x.id === Number(m[2])); if (!r) return [];
       const sm = m[1].match(/scheduled_at = E'([^']*)'/); if (sm) r.scheduled_at = sm[1];
       const stm = m[1].match(/status = E'([^']*)'/); if (stm) r.status = stm[1];
+      const cm = m[1].match(/config = E'((?:[^']|'')*)'::jsonb/); if (cm) r.config = JSON.parse(unesc(cm[1]));
+      const sum = m[1].match(/summary = E'((?:[^']|'')*)'/); if (sum) r.summary = unesc(sum[1]);
       return [r];
     }
     if ((m = sql.match(/DELETE FROM schedule_reminders WHERE id = (\d+)/))) {
@@ -86,5 +90,57 @@ r = await call("PATCH", "/api/schedule-reminder/" + id, 2, { status: "cancelled"
 check("cancel", r.status === 200 && r.data.item.status === "cancelled");
 r = await call("GET", "/api/schedule-reminder/due-count", 2);
 check("due-count after cancel = 0", r.data.due === 0);
+// --- Script permanent save (2026-12-25 bug: script 2000 chars par kat
+// jata tha, fields 200 par ruk jate thay, band section miss hota tha) ---
+const longScript = ("SLOT 0\nViews: 854\nLikes: 18\nReposts: 3\nShares: 11\nSaves: 10\n\n").repeat(220); // ~15k chars
+const manyFields = Array.from({ length: 350 }, (_, i) => ({ tag: "INPUT", type: "number", placeholder: "qty", value: String(i), index: i }));
+manyFields.push({ tag: "TEXTAREA", type: "textarea", key: "script", placeholder: "LIVE SEQUENCE PREVIEW (78K / 15 Slots)", value: longScript, index: 350 });
+r = await call("POST", "/api/schedule-reminder", 2, {
+  title: "EXECUTE PROTOCOL", link: "https://instagram.com/reel/script1", summary: "script test", scheduledAt: future,
+  config: { route: "/orders/multi-panel", script: longScript, commentPool: "acha hai\nMashAllah", fields: manyFields,
+    draft: { videoUrl: "https://instagram.com/reel/script1", sequencePaste: longScript,
+      slots: [{ slotIndex: 0, views: 854, subSlots: [{ views: 100, metricPanelIds: { views: 7 } }] }] },
+    password: "SHOULD-NOT-SAVE" },
+});
+check("long script item created", r.status === 201);
+check("script poora save (truncate nahi)", r.data.item.config.script === longScript && r.data.item.config.script.length > 13000);
+check("script field poora save", client.scriptFromConfig(r.data.item.config) === longScript);
+check("350+ fields save (200 limit khatam)", r.data.item.config.fields.length === 351);
+check("draft subSlots save", r.data.item.config.draft.slots[0].subSlots[0].metricPanelIds.views === 7);
+check("secret phir bhi scrubbed", !JSON.stringify(r.data.item.config).includes("SHOULD-NOT-SAVE"));
+const scriptId = r.data.item.id;
+r = await call("GET", "/api/schedule-reminder", 2);
+const listed = r.data.items.find(i => i.id === scriptId);
+check("reload/list par script waisa hi", listed && client.scriptFromConfig(listed.config) === longScript);
+
+// Purana item jiska script truncate ho gaya tha: device draft se backfill.
+const oldCfg = { route: "/orders/multi-panel", fields: [
+  { tag: "INPUT", key: "videoUrl", placeholder: "https://...", value: "https://instagram.com/reel/old1" },
+  { tag: "TEXTAREA", key: "script", placeholder: "LIVE SEQUENCE PREVIEW (78K / 15 Slots)", value: longScript.slice(0, 2000) },
+]};
+r = await call("POST", "/api/schedule-reminder", 2, { title: "OLD", link: "https://instagram.com/reel/old1", scheduledAt: future, config: oldCfg });
+const oldId = r.data.item.id;
+check("purana truncated script pehchana", client.scriptFromConfig(r.data.item.config).length === 2000);
+const draft = { videoUrl: "https://instagram.com/reel/old1", sequencePaste: longScript, commentPool: "pool line", slots: [{ slotIndex: 0, views: 854 }] };
+const merged = client.mergeDraftIntoConfig(oldCfg, draft, "https://instagram.com/reel/old1");
+check("draft merge script restore karta hai", !!merged && merged.script === longScript &&
+  merged.fields.find(f => f.key === "script").value === longScript);
+check("link match na ho to merge nahi (jhooti recovery nahi)",
+  client.mergeDraftIntoConfig(oldCfg, { ...draft, videoUrl: "https://instagram.com/reel/other" }, "https://instagram.com/reel/old1") === null);
+check("draft na ho to merge nahi", client.mergeDraftIntoConfig(oldCfg, null, "https://instagram.com/reel/old1") === null);
+r = await call("PATCH", "/api/schedule-reminder/" + oldId, 3, { config: merged });
+check("doosra user config backfill nahi kar sakta", r.status === 404);
+const statusBefore = rows.find(x => x.id === oldId).status;
+r = await call("PATCH", "/api/schedule-reminder/" + oldId, 2, { config: merged, summary: "backfilled" });
+check("owner backfill save ho gaya", r.status === 200 && client.scriptFromConfig(r.data.item.config) === longScript);
+check("backfill se status/time nahi badla", r.data.item.status === statusBefore && r.data.item.scheduledAt === future);
+check("fieldKey script/comments/campaign/videoUrl",
+  client.fieldKeyOf("TEXTAREA", "LIVE SEQUENCE PREVIEW (78K / 15 Slots)\n\nSLOT 0") === "script" &&
+  client.fieldKeyOf("TEXTAREA", "Yeh video bohat acha hai\nMashAllah") === "commentPool" &&
+  client.fieldKeyOf("INPUT", "OP-MULTI") === "campaignName" &&
+  client.fieldKeyOf("INPUT", "https://...") === "videoUrl");
+r = await call("DELETE", "/api/schedule-reminder/" + scriptId, 2);
+check("delete ab bhi kaam karta hai", r.status === 200);
+
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

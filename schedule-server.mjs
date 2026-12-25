@@ -12,7 +12,7 @@ function sendJson(res, status, obj) {
   res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
   res.end(body);
 }
-function readJson(req, limit = 131072) {
+function readJson(req, limit = 1048576) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
     req.on("data", (c) => { size += c.length; if (size > limit) { reject(new Error("Body too large")); req.destroy(); return; } chunks.push(c); });
@@ -21,9 +21,14 @@ function readJson(req, limit = 131072) {
   });
 }
 // Never persist secrets in a saved plan snapshot.
+// Script/comment text PERMANENT save hona chahiye: pehle har string 2000
+// chars par kat jati thi, is liye lamba generate-slot script schedule se
+// wapas kholne par adhoora/khatam lagta tha. Ab script-size strings aur
+// saare slot fields (200 se zyada) poore save hote hain, sirf secret
+// keys (password/token/cookie/api_key/otp) scrub hoti hain.
 function scrub(v, depth = 0) {
-  if (depth > 6 || v === null || typeof v !== "object") return typeof v === "string" ? v.slice(0, 2000) : v;
-  if (Array.isArray(v)) return v.slice(0, 200).map((x) => scrub(x, depth + 1));
+  if (depth > 10 || v === null || typeof v !== "object") return typeof v === "string" ? v.slice(0, 120000) : v;
+  if (Array.isArray(v)) return v.slice(0, 1000).map((x) => scrub(x, depth + 1));
   const out = {};
   for (const [k, val] of Object.entries(v)) {
     if (/pass|token|cookie|secret|api[_-]?key|otp/i.test(k)) continue;
@@ -144,6 +149,18 @@ export function createScheduleReminder({ databaseUrl, sessionSecret, pg: pgOverr
       if (body.status !== undefined) {
         if (!STATUSES.includes(body.status)) return sendJson(res, 400, { error: "Bad status" });
         sets.push(`status = ${escLit(body.status)}`);
+      }
+      // Purane saved schedule item ka snapshot repair/backfill (maslan
+      // script jo pehle truncate ho gaya tha, device draft se wapas
+      // permanent save). Sirf config badalta hai, time/status nahi,
+      // aur koi order execute nahi hota.
+      if (body.config !== undefined) {
+        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config))
+          return sendJson(res, 400, { error: "Bad config" });
+        sets.push(`config = ${escLit(JSON.stringify(scrub(body.config)))}::jsonb`);
+      }
+      if (body.summary !== undefined) {
+        sets.push(`summary = ${escLit(String(body.summary || "").slice(0, 500))}`);
       }
       if (!sets.length) return sendJson(res, 400, { error: "Nothing to update" });
       const rows = await pg.query(

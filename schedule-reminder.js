@@ -3,6 +3,59 @@
    "Open in Multiple Panel" se saved config prefill karke Execute KHUD
    dabata hai. Ye file kabhi koi order submit nahi karti. */
 (function () {
+  /* Pure helpers (node test ke liye export, browser mein bhi yehi use). */
+  function scriptFromConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") return "";
+    if (typeof cfg.script === "string" && cfg.script) return cfg.script;
+    if (cfg.draft && typeof cfg.draft.sequencePaste === "string" && cfg.draft.sequencePaste) return cfg.draft.sequencePaste;
+    var f = (cfg.fields || []).filter(function (x) { return x && x.key === "script" && x.value; })[0];
+    if (f) return String(f.value);
+    f = (cfg.fields || []).filter(function (x) {
+      return x && x.tag === "TEXTAREA" && /^LIVE SEQUENCE PREVIEW/.test(x.placeholder || "") && x.value;
+    })[0];
+    return f ? String(f.value) : "";
+  }
+  function fieldKeyOf(tag, placeholder) {
+    var p = placeholder || "";
+    if (tag === "TEXTAREA" && /^LIVE SEQUENCE PREVIEW/.test(p)) return "script";
+    if (tag === "TEXTAREA" && p.indexOf("Yeh video bohat acha hai") !== -1) return "commentPool";
+    if (p === "OP-MULTI") return "campaignName";
+    if (p === "https://...") return "videoUrl";
+    return "";
+  }
+  // Purana schedule item: device par saved multi-panel draft mein wahi
+  // link + lamba script maujood ho to config mein permanent merge karo.
+  // Draft na ho / link match na ho to kuch nahi badalta (jhooti recovery nahi).
+  function mergeDraftIntoConfig(cfg, draft, link) {
+    if (!cfg || typeof cfg !== "object" || !draft || typeof draft !== "object") return null;
+    var script = typeof draft.sequencePaste === "string" ? draft.sequencePaste : "";
+    if (!script) return null;
+    var itemLink = link || cfg.link || "";
+    var fieldLink = ((cfg.fields || []).filter(function (x) { return x && x.key === "videoUrl" && x.value; })[0] || {}).value || "";
+    if (!draft.videoUrl || (draft.videoUrl !== itemLink && draft.videoUrl !== fieldLink)) return null;
+    if (scriptFromConfig(cfg).length >= script.length) return null;
+    var out = JSON.parse(JSON.stringify(cfg));
+    out.draft = draft;
+    out.script = script;
+    if (typeof draft.commentPool === "string" && draft.commentPool) out.commentPool = draft.commentPool;
+    var has = false;
+    (out.fields || []).forEach(function (x) {
+      if (x && (x.key === "script" || (x.tag === "TEXTAREA" && /^LIVE SEQUENCE PREVIEW/.test(x.placeholder || "")))) {
+        x.key = "script"; x.value = script; has = true;
+      }
+    });
+    if (!has) {
+      out.fields = out.fields || [];
+      out.fields.push({ tag: "TEXTAREA", type: "textarea", name: "", key: "script",
+        placeholder: "LIVE SEQUENCE PREVIEW (78K / 15 Slots)", label: "", section: "Auto Slot Generator",
+        context: "", value: script, checked: false, index: out.fields.length });
+    }
+    return out;
+  }
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { scriptFromConfig: scriptFromConfig, fieldKeyOf: fieldKeyOf, mergeDraftIntoConfig: mergeDraftIntoConfig };
+    return;
+  }
   if (window.__a4ScheduleInstalled) return;
   window.__a4ScheduleInstalled = true;
   var ROUTE = "/schedule-reminder";
@@ -44,27 +97,81 @@
     return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "T" + p(d.getHours()) + ":" + p(d.getMinutes());
   }
 
-  /* ---------- form snapshot / prefill (no submit, ever) ---------- */
+  /* ---------- form snapshot / prefill (no submit, ever) ----------
+     Generate-slot script Auto Slot Generator ke band (collapsed) section
+     mein hota hai: band ho to textarea DOM mein hi nahi hota, is liye
+     pehle snapshot mein script miss ho jata tha aur restore par bhi nahi
+     bharta tha. Ab save se pehle aur restore par teeno sections
+     (Organic / Auto Slot Generator / Comments Pool) khol kar script
+     समेत SAARE fields permanent save/restore hote hain. */
+  var SECTION_HEADINGS = ["Auto Slot Generator", "Comments Pool", "Organic Growth Generator"];
+  function expandSections() {
+    var clicked = 0;
+    document.querySelectorAll("main h2").forEach(function (h) {
+      if (SECTION_HEADINGS.indexOf((h.textContent || "").trim()) === -1) return;
+      var btn = h.closest("button");
+      var box = btn && btn.parentElement;
+      if (!btn || !box) return;
+      if (!box.querySelector("textarea, input, select")) { btn.click(); clicked++; }
+    });
+    return clicked;
+  }
+  function readLocalDraft() {
+    try {
+      var platform = localStorage.getItem("a4s_active_platform") || "instagram";
+      var raw = localStorage.getItem("a4chand:multi-panel-draft:v1:" + platform) ||
+        localStorage.getItem("a4chand:multi-panel-draft:v1");
+      var d = raw ? JSON.parse(raw) : null;
+      return d && typeof d === "object" ? d : null;
+    } catch (e) { return null; }
+  }
   function fieldLabel(f) {
     var lab = "";
     if (f.id) { var l = document.querySelector('label[for="' + CSS.escape(f.id) + '"]'); if (l) lab = l.textContent.trim(); }
     if (!lab) { var p = f.closest("label"); if (p) lab = p.textContent.trim(); }
     return (lab || f.getAttribute("aria-label") || "").slice(0, 80);
   }
+  function fieldSection(f) {
+    var best = "";
+    document.querySelectorAll("main h2").forEach(function (h) {
+      if (h.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) best = (h.textContent || "").trim();
+    });
+    return best.slice(0, 60);
+  }
+  function fieldContext(f) {
+    var box = f.parentElement;
+    if (!box) return "";
+    var first = box.querySelector(":scope > div, :scope > span, :scope > label");
+    var t = first && first !== f ? (first.textContent || "").trim() : "";
+    return t.slice(0, 40);
+  }
   function snapshotForm() {
     var fields = [];
-    document.querySelectorAll("main input, main select, main textarea").forEach(function (f) {
+    document.querySelectorAll("main input, main select, main textarea").forEach(function (f, idx) {
       var type = (f.type || f.tagName).toLowerCase();
       if (["password", "file", "hidden", "submit", "button"].indexOf(type) !== -1) return;
       fields.push({
-        tag: f.tagName, type: type, name: f.name || "", placeholder: f.placeholder || "",
-        label: fieldLabel(f), value: f.value == null ? "" : String(f.value),
-        checked: !!f.checked,
+        tag: f.tagName, type: type, name: f.name || "", id: f.id || "",
+        placeholder: f.placeholder || "", key: fieldKeyOf(f.tagName, f.placeholder || ""),
+        label: fieldLabel(f), section: fieldSection(f), context: fieldContext(f),
+        value: f.value == null ? "" : String(f.value),
+        checked: !!f.checked, index: idx,
       });
     });
     var link = "";
     fields.forEach(function (f) { if (!link && /https?:\/\/|instagram\.com|tiktok\.com|youtube\.com/i.test(f.value)) link = f.value; });
-    return { route: location.pathname, fields: fields.slice(0, 200), link: link };
+    var draft = readLocalDraft();
+    // Draft sirf tab attach karo jab wahi order ho (link match) — warna
+    // purana draft naye order ke script ko overwrite kar sakta hai.
+    if (draft && link && draft.videoUrl && draft.videoUrl !== link) draft = null;
+    var script = "";
+    fields.forEach(function (f) { if (f.key === "script") script = f.value; });
+    if (!script && draft && typeof draft.sequencePaste === "string") script = draft.sequencePaste;
+    var commentPool = "";
+    fields.forEach(function (f) { if (f.key === "commentPool") commentPool = f.value; });
+    if (!commentPool && draft && typeof draft.commentPool === "string") commentPool = draft.commentPool;
+    return { route: location.pathname, fields: fields.slice(0, 1000), link: link,
+      script: script, commentPool: commentPool, draft: draft || undefined };
   }
   function setNative(f, value) {
     var proto = f.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype
@@ -76,46 +183,150 @@
   }
   function applyPrefill(cfg) {
     var pool = Array.prototype.slice.call(document.querySelectorAll("main input, main select, main textarea"));
-    var used = [], filled = 0;
+    var used = [], filled = 0, total = 0;
     (cfg.fields || []).forEach(function (sf) {
-      var match = null, best = -1;
+      total++;
+      var match = null, best = -1, bestDist = 1e9;
       pool.forEach(function (f, i) {
         if (used.indexOf(i) !== -1) return;
         var type = (f.type || f.tagName).toLowerCase();
         if (["password", "file", "hidden", "submit", "button"].indexOf(type) !== -1) return;
         var score = 0;
+        var key = fieldKeyOf(f.tagName, f.placeholder || "");
+        // Script/comments/campaign/link field sirf apni jagah bharega,
+        // aur koi doosra field unki jagah nahi lega (warna slot comment
+        // textarea script wali jagah khaali kar deta tha).
+        if (sf.key || key) { if (sf.key !== key) return; score += 10; }
+        if (sf.id && f.id === sf.id) score += 6;
         if (sf.name && f.name === sf.name) score += 4;
         if (sf.placeholder && f.placeholder === sf.placeholder) score += 3;
+        else if (sf.placeholder && f.placeholder) score -= 4;
+        else if (!sf.placeholder && !f.placeholder) score += 1;
         if (sf.label && fieldLabel(f) === sf.label) score += 3;
+        var sec = fieldSection(f);
+        if (sf.section && sec === sf.section) score += 2;
+        else if (sf.section && sec) score -= 2;
+        else if (!sf.section && !sec) score += 2;
+        var ctx = fieldContext(f);
+        if (sf.context && ctx === sf.context) score += 2;
+        else if (sf.context && ctx) score -= 2;
+        else if (!sf.context && !ctx) score += 1;
         if (type === sf.type) score += 1;
-        if (score > best) { best = score; match = i; }
+        var dist = Math.abs(i - (sf.index || 0));
+        if (score > best || (score === best && dist < bestDist)) { best = score; bestDist = dist; match = i; }
       });
-      if (match === null || best < 1) return;
+      if (match === null || best < 2) return;
       used.push(match);
       var f = pool[match];
       try {
         if (sf.type === "checkbox" || sf.type === "radio") {
           if (f.checked !== sf.checked) f.click();
-        } else if (sf.value !== "") { setNative(f, sf.value); }
-        filled++;
+          filled++;
+        } else if (f.tagName === "SELECT") {
+          var ok = Array.prototype.some.call(f.options, function (o) { return o.value === String(sf.value); });
+          if (ok) { if (f.value !== String(sf.value)) setNative(f, sf.value); filled++; }
+        } else {
+          if (f.value !== String(sf.value == null ? "" : sf.value)) setNative(f, sf.value == null ? "" : sf.value);
+          filled++;
+        }
       } catch (e) { /* field changed shape; skip */ }
     });
-    return filled;
+    return { filled: filled, total: total };
   }
+  function scriptTextarea() {
+    var found = null;
+    document.querySelectorAll("main textarea").forEach(function (t) {
+      if (/^LIVE SEQUENCE PREVIEW/.test(t.placeholder || "")) found = t;
+    });
+    return found;
+  }
+  function slotRowCount() {
+    var offsets = 0, qtys = 0;
+    document.querySelectorAll("main input").forEach(function (f) {
+      if (f.placeholder === "offset min") offsets++;
+      if (f.placeholder === "qty") qtys++;
+    });
+    return Math.max(offsets, Math.round(qtys / 5));
+  }
+  function savedSlotCount(cfg) {
+    var offsets = 0, qtys = 0;
+    (cfg.fields || []).forEach(function (f) {
+      if (f.placeholder === "offset min") offsets++;
+      if (f.placeholder === "qty") qtys++;
+    });
+    var draftSlots = cfg.draft && Array.isArray(cfg.draft.slots) ? cfg.draft.slots.length : 0;
+    return Math.max(offsets, Math.round(qtys / 5), draftSlots);
+  }
+  function clickAddSlot() {
+    var done = false;
+    document.querySelectorAll("main h2").forEach(function (h) {
+      if (done || (h.textContent || "").trim() !== "Injection Slots") return;
+      var head = h.parentElement && h.parentElement.parentElement;
+      var btns = head ? head.querySelectorAll("button") : [];
+      // Header: [minus] [count] [plus] — plus aakhri button hai.
+      if (btns.length) { btns[btns.length - 1].click(); done = true; }
+    });
+    return done;
+  }
+  function clickGenerateSlots() {
+    var done = false;
+    document.querySelectorAll("main button").forEach(function (b) {
+      if (!done && (b.textContent || "").trim() === "GENERATE SLOTS" && !b.disabled) { b.click(); done = true; }
+    });
+    return done;
+  }
+  var prefillRunning = false;
   function checkPrefill() {
+    if (prefillRunning) return;
     var raw = null;
     try { raw = sessionStorage.getItem(PREFILL_KEY); } catch (e) {}
     if (!raw) return;
     var cfg; try { cfg = JSON.parse(raw); } catch (e) { return; }
     if (location.pathname !== (cfg.route || "/orders/multi-panel")) return;
-    var tries = 0;
+    prefillRunning = true;
+    var script = scriptFromConfig(cfg);
+    // Script fields mein na ho (purana item) to config.script se field banao.
+    if (script && !(cfg.fields || []).some(function (f) { return f.key === "script" && f.value; })) {
+      cfg.fields = cfg.fields || [];
+      cfg.fields.push({ tag: "TEXTAREA", type: "textarea", name: "", key: "script",
+        placeholder: "LIVE SEQUENCE PREVIEW (78K / 15 Slots)", label: "", section: "Auto Slot Generator",
+        context: "", value: script, checked: false, index: cfg.fields.length });
+    }
+    var tries = 0, generated = false, modalToasted = false;
     var iv = setInterval(function () {
       tries++;
-      var n = applyPrefill(cfg);
-      if (n > 0 || tries > 20) {
-        clearInterval(iv);
+      // Saved-setup popup aa jaye to prefill roko mat, lekin complete bhi
+      // mat karo — user ke choice ke baad fields dobara bhar jayenge.
+      var modal = /Saved Slot Setup Found/.test(document.body ? document.body.innerText || "" : "");
+      if (modal) {
+        if (!modalToasted) {
+          modalToasted = true;
+          var d = readLocalDraft();
+          toast(d && script && d.sequencePaste === script
+            ? "Saved setup popup par CONTINUE SAVED dabao — script समेत sara data waisa hi aa jayega."
+            : "Saved setup popup par NEW SETUP dabao — Schedule wala script + saare fields phir automatic bhar jayenge.");
+        }
+        if (tries > 75) { clearInterval(iv); prefillRunning = false; }
+        return;
+      }
+      expandSections();
+      var r = applyPrefill(cfg);
+      var ta = scriptTextarea();
+      var scriptIn = !script || (ta && ta.value === script);
+      if (script && scriptIn && !generated) {
+        // Script se slots dobara banao (ye Execute nahi hai, sirf form
+        // generation hai), phir agli tries mein slot fields re-apply honge.
+        if (clickGenerateSlots()) generated = true;
+      } else if (!script && slotRowCount() < savedSlotCount(cfg)) {
+        clickAddSlot(); clickAddSlot(); clickAddSlot();
+      }
+      var slotsOk = slotRowCount() >= Math.min(savedSlotCount(cfg), script ? slotRowCount() : savedSlotCount(cfg));
+      if ((r.filled >= r.total && scriptIn && (generated || !script) && slotsOk) || tries > 40) {
+        clearInterval(iv); prefillRunning = false;
         try { sessionStorage.removeItem(PREFILL_KEY); } catch (e) {}
-        if (n > 0) toast("Schedule config prefill ho gaya (" + n + " fields) — check karke Execute KHUD dabao, auto submit nahi hua.");
+        toast("Schedule data prefill ho gaya (" + r.filled + "/" + r.total + " fields" +
+          (script ? ", script " + script.length + " characters permanent saved tha, wapas bhar diya" : "") +
+          ") — check karke Execute KHUD dabao, auto submit nahi hua.");
       }
     }, 400);
   }
@@ -181,6 +392,13 @@
 
   /* ---------- Schedule button beside Execute ---------- */
   function openScheduleModal(executeBtn) {
+    // Band sections kholo taake generate-slot script + comments pool
+    // snapshot mein aayein, phir modal kholo.
+    var opened = expandSections();
+    if (opened) { setTimeout(function () { openScheduleModalNow(executeBtn); }, 450); return; }
+    openScheduleModalNow(executeBtn);
+  }
+  function openScheduleModalNow(executeBtn) {
     var snap = snapshotForm();
     var overlay = el("div", "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;padding:16px;");
     var card = el("div", "background:#0b0b14;border:1px solid #00ff88;border-radius:16px;padding:22px;width:100%;max-width:420px;color:#fff;");
@@ -188,6 +406,10 @@
     card.appendChild(el("div", "font-size:13px;color:#bbb;margin-bottom:14px;line-height:1.5;",
       "Order abhi execute NAHI hoga. Time set karo (24 ghante ya zyada bhi chalega), Schedule section mein save ho jayega. Time par reminder milega, phir Execute tum khud dabao ge."));
     if (snap.link) card.appendChild(el("div", "font-size:12px;color:#8f8;word-break:break-all;margin-bottom:10px;", snap.link));
+    card.appendChild(el("div", "font-size:13px;color:#ffcc00;margin-bottom:10px;line-height:1.5;",
+      "📜 " + snap.fields.length + " fields permanent save honge" +
+      (snap.script ? " — generate-slot script समेत (" + snap.script.length + " characters), wapas kholne par script + slots waisay hi milenge."
+        : " — script khaali hai, agar script chahiye to pehle Auto Slot Generator mein paste karke phir Schedule save karo.")));
     var input = el("input", INPUT); input.type = "datetime-local";
     input.value = toLocalInput(new Date(Date.now() + 3600000));
     input.min = toLocalInput(new Date());
@@ -215,7 +437,8 @@
         body: JSON.stringify({
           title: (executeBtn.textContent || "Order plan").trim().slice(0, 120),
           link: snap.link,
-          summary: snap.fields.filter(function (f) { return f.value; }).length + " fields saved · " + snap.route,
+          summary: snap.fields.filter(function (f) { return f.value; }).length + " fields saved" +
+            (snap.script ? " · script " + snap.script.length + " chars" : " · script nahi") + " · " + snap.route,
           config: snap, scheduledAt: new Date(t).toISOString(),
         }),
       }).then(function () {
@@ -252,6 +475,29 @@
     if (new Date(item.scheduledAt).getTime() <= Date.now()) return ["⏰ Time ho gaya — manually execute karo", "#ffcc00"];
     return ["Upcoming", "#00d2ef"];
   }
+  // Purane saved items jin ka script pehle truncate/miss ho gaya tha:
+  // isi device ke multi-panel draft mein wahi link ka poora script ho to
+  // automatic permanent backfill kar do. Draft na ho to kuch nahi hota —
+  // card par saaf likha aayega ke script save nahi hai.
+  var backfillTried = {};
+  function backfillOldItems(items) {
+    var draft = readLocalDraft();
+    if (!draft || !draft.sequencePaste) return;
+    items.forEach(function (item) {
+      if (item.status !== "pending" || backfillTried[item.id]) return;
+      var merged = mergeDraftIntoConfig(item.config || {}, draft, item.link);
+      if (!merged) return;
+      backfillTried[item.id] = true;
+      api("/api/schedule-reminder/" + item.id, {
+        method: "PATCH",
+        body: JSON.stringify({ config: merged,
+          summary: (item.summary || "") + " · script backfill " + merged.script.length + " chars" }),
+      }).then(function () {
+        toast("📜 Purane Schedule item mein script permanent save kar diya (" + merged.script.length + " characters) — ab wapas kholne par script nahi khatam hoga.");
+        renderPage();
+      }).catch(function () {});
+    });
+  }
   function renderPage() {
     var old = document.getElementById("a4-schedule-page");
     if (location.pathname !== ROUTE) { if (old) old.remove(); return; }
@@ -275,6 +521,7 @@
     wrap.appendChild(list);
     old.appendChild(wrap);
     api("/api/schedule-reminder").then(function (d) {
+      backfillOldItems(d.items || []);
       list.innerHTML = "";
       if (!d.items.length) {
         list.appendChild(el("div", "border:1px dashed #444;border-radius:14px;padding:26px;text-align:center;color:#999;",
@@ -292,6 +539,11 @@
         if (item.link) card.appendChild(el("div", "color:#8f8;font-size:13px;word-break:break-all;margin-top:6px;", item.link));
         card.appendChild(el("div", "color:#ccc;font-size:14px;margin-top:8px;",
           "🕐 " + fmtPKT(item.scheduledAt) + " · " + countdown(item.scheduledAt) + (item.summary ? " · " + item.summary : "")));
+        var savedScript = scriptFromConfig(item.config || {});
+        card.appendChild(el("div", "font-size:13px;margin-top:6px;line-height:1.5;color:" + (savedScript ? "#00ff88" : "#ffcc00") + ";",
+          savedScript
+            ? "📜 Script permanent saved hai (" + savedScript.length + " characters) — Open/Execute par script + slots waisay hi bhar jayenge."
+            : "⚠️ Is purane item mein script save nahi hai (pehle wala bug). Open karke script paste karo, phir dobara 🕐 SCHEDULE save karo — uske baad script permanent rahega."));
         var actions = el("div", "display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;");
         if (item.status === "pending") {
           var execBtn = el("button", BTN + "flex:1 1 100%;padding:14px;font-size:16px;", "▶ EXECUTE — data open karo");
