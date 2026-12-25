@@ -34,8 +34,9 @@ const fakePg = {
     if ((m = sql.match(/SELECT \* FROM schedule_reminders WHERE id = (\d+)/)))
       return rows.filter(r => r.id === Number(m[1]));
     if (/SELECT \* FROM schedule_reminders/.test(sql)) {
-      const um = sql.match(/WHERE user_id = (\d+)/);
-      return rows.filter(r => !um || r.user_id === Number(um[1]));
+      const um = sql.match(/user_id = (\d+)/);
+      return rows.filter(r => (!um || r.user_id === Number(um[1])) &&
+        (!/status <> 'deleted'/.test(sql) || r.status !== "deleted"));
     }
     if ((m = sql.match(/UPDATE schedule_reminders SET ([\s\S]*), updated_at = now\(\)\s*WHERE id = (\d+)/))) {
       const r = rows.find(x => x.id === Number(m[2])); if (!r) return [];
@@ -43,6 +44,7 @@ const fakePg = {
       const stm = m[1].match(/status = E'([^']*)'/); if (stm) r.status = stm[1];
       const cm = m[1].match(/config = E'((?:[^']|'')*)'::jsonb/); if (cm) r.config = JSON.parse(unesc(cm[1]));
       const sum = m[1].match(/summary = E'((?:[^']|'')*)'/); if (sum) r.summary = unesc(sum[1]);
+      const lm = m[1].match(/(?:^|, )link = E'((?:[^']|'')*)'/); if (lm) r.link = unesc(lm[1]);
       return [r];
     }
     if ((m = sql.match(/DELETE FROM schedule_reminders WHERE id = (\d+)/))) {
@@ -105,7 +107,7 @@ r = await call("POST", "/api/schedule-reminder", 2, {
 check("long script item created", r.status === 201);
 check("script poora save (truncate nahi)", r.data.item.config.script === longScript && r.data.item.config.script.length > 13000);
 check("script field poora save", client.scriptFromConfig(r.data.item.config) === longScript);
-check("350+ fields save (200 limit khatam)", r.data.item.config.fields.length === 351);
+check("350+ fields save (200 limit khatam)", r.data.item.config.fields.length >= 351);
 check("draft subSlots save", r.data.item.config.draft.slots[0].subSlots[0].metricPanelIds.views === 7);
 check("secret phir bhi scrubbed", !JSON.stringify(r.data.item.config).includes("SHOULD-NOT-SAVE"));
 const scriptId = r.data.item.id;
@@ -163,6 +165,31 @@ check("linkFromConfig videoUrl pehle", client.linkFromConfig({ link: "https://x/
 // Purane schedules intact: pehle wale items ab bhi list mein hain.
 r = await call("GET", "/api/schedule-reminder", 2);
 check("purane schedules preserve hain", r.data.items.some(i => i.id === oldId) && r.data.items.length >= 2);
+
+// --- Link loss fix: link config ke andar bhi permanent, soft delete/restore ---
+r = await call("POST", "/api/schedule-reminder", 2, {
+  title: "LINK", link: "https://youtu.be/abc123", scheduledAt: future,
+  config: { route: "/orders/multi-panel", fields: [{ tag: "INPUT", placeholder: "OP-MULTI", value: "OP" }] },
+});
+check("link item created", r.status === 201 && r.data.item.link === "https://youtu.be/abc123");
+check("link config.link/videoUrl mein bhi save", r.data.item.config.link === "https://youtu.be/abc123" && r.data.item.config.videoUrl === "https://youtu.be/abc123");
+check("link videoUrl field bana kar save", r.data.item.config.fields.some(f => f.key === "videoUrl" && f.value === "https://youtu.be/abc123"));
+check("linkFromConfig exact link deta hai", client.linkFromConfig(r.data.item.config) === "https://youtu.be/abc123");
+const linkId = r.data.item.id;
+r = await call("GET", "/api/schedule-reminder", 2);
+check("reload/list par link exact wapas", r.data.items.find(i => i.id === linkId)?.link === "https://youtu.be/abc123");
+r = await call("PATCH", "/api/schedule-reminder/" + linkId, 2, { link: "https://www.tiktok.com/@x/video/1" });
+check("PATCH link config mein bhi update", r.status === 200 && r.data.item.link === "https://www.tiktok.com/@x/video/1" &&
+  client.linkFromConfig(r.data.item.config) === "https://www.tiktok.com/@x/video/1");
+r = await call("DELETE", "/api/schedule-reminder/" + linkId, 2);
+check("delete soft hai (data loss nahi)", r.status === 200 && rows.find(x => x.id === linkId)?.status === "deleted");
+r = await call("GET", "/api/schedule-reminder", 2);
+check("deleted active list mein nahi", !r.data.items.some(i => i.id === linkId));
+r = await call("GET", "/api/schedule-reminder?includeDeleted=1", 2);
+check("deleted Restore ke liye milta hai link समेत", r.data.items.find(i => i.id === linkId)?.link === "https://www.tiktok.com/@x/video/1");
+r = await call("PATCH", "/api/schedule-reminder/" + linkId, 2, { status: "pending", scheduledAt: future });
+check("restore pending + link intact", r.status === 200 && r.data.item.status === "pending" && r.data.item.link === "https://www.tiktok.com/@x/video/1");
+check("fieldKey label se videoUrl pehchanta hai", client.fieldKeyOf("INPUT", "", "Target Video URL") === "videoUrl");
 
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

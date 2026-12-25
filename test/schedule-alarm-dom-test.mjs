@@ -176,6 +176,7 @@ const LINK = "https://instagram.com/reel/xyz";
 const SCRIPT = "SLOT 0\nViews: 854\nLikes: 18";
 function prefillWorld(store) {
   const link = new HTMLInputElement("INPUT", "https://...");
+  link._valueTracker = { value: "purana", setValue(v) { this.value = v; } };
   const script = new HTMLTextAreaElement("TEXTAREA", "LIVE SEQUENCE PREVIEW (78K / 15 Slots)");
   const w = makeWorld({ pathname: "/orders/multi-panel", fields: [link, script] });
   if (store) for (const [k, v] of store) w.store.set(k, v);
@@ -195,6 +196,9 @@ function prefillWorld(store) {
   check("Execute/Open par script exact prefill", script.value === SCRIPT);
   const rec = JSON.parse(w.store.get("a4_schedule_prefill_v1"));
   check("prefill record save raha (reload ke liye)", !!rec.appliedAt && rec.link === LINK);
+  check("React value tracker reset hua (link gayab nahi hoga)", link._valueTracker.value === "");
+  const draftSaved = JSON.parse(w.store.get("a4chand:multi-panel-draft:v1:instagram") || "{}");
+  check("multi-panel draft mein bhi link+script save", draftSaved.videoUrl === LINK && draftSaved.sequencePaste === SCRIPT);
   // Reload: naya page, khaali form, wahi storage.
   const again = prefillWorld(w.store);
   vm.runInNewContext(src, again.w.sandbox);

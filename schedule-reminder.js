@@ -15,12 +15,12 @@
     })[0];
     return f ? String(f.value) : "";
   }
-  function fieldKeyOf(tag, placeholder) {
-    var p = placeholder || "";
+  function fieldKeyOf(tag, placeholder, label) {
+    var p = placeholder || "", l = label || "";
     if (tag === "TEXTAREA" && /^LIVE SEQUENCE PREVIEW/.test(p)) return "script";
     if (tag === "TEXTAREA" && p.indexOf("Yeh video bohat acha hai") !== -1) return "commentPool";
-    if (p === "OP-MULTI") return "campaignName";
-    if (p === "https://...") return "videoUrl";
+    if (p === "OP-MULTI" || /^campaign name$/i.test(l.trim())) return "campaignName";
+    if (p === "https://..." || /target (video )?url/i.test(l)) return "videoUrl";
     return "";
   }
   // Purana schedule item: device par saved multi-panel draft mein wahi
@@ -207,18 +207,20 @@
     document.querySelectorAll("main input, main select, main textarea").forEach(function (f, idx) {
       var type = (f.type || f.tagName).toLowerCase();
       if (["password", "file", "hidden", "submit", "button"].indexOf(type) !== -1) return;
+      var lab = fieldLabel(f);
       fields.push({
         tag: f.tagName, type: type, name: f.name || "", id: f.id || "",
-        placeholder: f.placeholder || "", key: fieldKeyOf(f.tagName, f.placeholder || ""),
-        label: fieldLabel(f), section: fieldSection(f), context: fieldContext(f),
+        placeholder: f.placeholder || "", key: fieldKeyOf(f.tagName, f.placeholder || "", lab),
+        label: lab, section: fieldSection(f), context: fieldContext(f),
         value: f.value == null ? "" : String(f.value),
         checked: !!f.checked, index: idx,
       });
     });
     var link = "";
     fields.forEach(function (f) { if (!link && f.key === "videoUrl" && f.value) link = f.value; });
-    if (!link) fields.forEach(function (f) { if (!link && /https?:\/\/|instagram\.com|tiktok\.com|youtube\.com/i.test(f.value)) link = f.value; });
+    if (!link) fields.forEach(function (f) { if (!link && /https?:\/\/|instagram\.com|tiktok\.com|youtube\.com|youtu\.be|www\./i.test(f.value)) link = f.value; });
     var draft = readLocalDraft();
+    if (!link && draft && draft.videoUrl) link = String(draft.videoUrl);
     // Draft sirf tab attach karo jab wahi order ho (link match) — warna
     // purana draft naye order ke script ko overwrite kar sakta hai.
     if (draft && link && draft.videoUrl && draft.videoUrl !== link) draft = null;
@@ -228,7 +230,15 @@
     var commentPool = "";
     fields.forEach(function (f) { if (f.key === "commentPool") commentPool = f.value; });
     if (!commentPool && draft && typeof draft.commentPool === "string") commentPool = draft.commentPool;
-    return { route: location.pathname, fields: fields.slice(0, 1000), link: link,
+    fields = fields.slice(0, 1000);
+    // Link field snapshot mein na aaya ho to bhi link config mein
+    // alag se + field bana kar save karo — open par exact wapas milega.
+    if (link && !fields.some(function (f) { return f.key === "videoUrl" && f.value === link; })) {
+      fields.push({ tag: "INPUT", type: "url", name: "", id: "", placeholder: "https://...",
+        key: "videoUrl", label: "Target Video URL", section: "", context: "",
+        value: link, checked: false, index: fields.length });
+    }
+    return { route: location.pathname, fields: fields, link: link, videoUrl: link,
       script: script, commentPool: commentPool, draft: draft || undefined };
   }
   function setNative(f, value) {
@@ -236,6 +246,9 @@
       : f.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     var desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(f, value); else f.value = value;
+    // React controlled input ka value tracker reset karo, warna React
+    // change ko ignore karke re-render par link phir khaali kar deta hai.
+    try { if (f._valueTracker) f._valueTracker.setValue(""); } catch (e) {}
     f.dispatchEvent(new Event("input", { bubbles: true }));
     f.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -250,7 +263,7 @@
         var type = (f.type || f.tagName).toLowerCase();
         if (["password", "file", "hidden", "submit", "button"].indexOf(type) !== -1) return;
         var score = 0;
-        var key = fieldKeyOf(f.tagName, f.placeholder || "");
+        var key = fieldKeyOf(f.tagName, f.placeholder || "", fieldLabel(f));
         // Script/comments/campaign/link field sirf apni jagah bharega,
         // aur koi doosra field unki jagah nahi lega (warna slot comment
         // textarea script wali jagah khaali kar deta tha).
@@ -338,7 +351,7 @@
   function currentKeyValue(key) {
     var found = "";
     document.querySelectorAll("main input, main textarea").forEach(function (f) {
-      if (!found && fieldKeyOf(f.tagName, f.placeholder || "") === key) found = f.value || "";
+      if (!found && fieldKeyOf(f.tagName, f.placeholder || "", fieldLabel(f)) === key) found = f.value || "";
     });
     return found;
   }
@@ -361,7 +374,9 @@
       var linkNow = currentKeyValue("videoUrl");
       var taNow = scriptTextarea();
       if ((!wantLink || linkNow === wantLink) && (!script || (taNow && taNow.value === script))) return;
-      if (linkNow && wantLink && linkNow !== wantLink) return; // user doosra order set kar raha hai
+      // 30 min ke andar scheduled link/script hi final hai: draft popup
+      // ya reload ne form badal diya ho to exact data dobara bhar do.
+      if (Date.now() - rec.appliedAt > 30 * 60000) return;
     }
     prefillRunning = true;
     if (script && !(cfg.fields || []).some(function (f) { return f.key === "script" && f.value; })) {
@@ -404,6 +419,23 @@
         // kamyab Execute ke baad pending ke saath ye saaf hota hai.
         rec.config = cfg; rec.link = wantLink; rec.appliedAt = Date.now(); delete rec.incompleteAt;
         lsSet(PREFILL_KEY, JSON.stringify(rec));
+        // Multi-Panel draft mein bhi link/script save karo taake reload
+        // ya Saved Setup popup par bhi wahi link rahe, loss na ho.
+        try {
+          if (wantLink) {
+            var platform = localStorage.getItem("a4s_active_platform") || "instagram";
+            var draftKey = "a4chand:multi-panel-draft:v1:" + platform;
+            var cur = {};
+            try { cur = JSON.parse(localStorage.getItem(draftKey) || "{}") || {}; } catch (e) { cur = {}; }
+            var camp = ((cfg.fields || []).filter(function (x) { return x.key === "campaignName" && x.value; })[0] || {}).value;
+            var mergedDraft = Object.assign({}, cur, cfg.draft || {},
+              { version: 1, savedAt: new Date().toISOString(), videoUrl: wantLink });
+            if (camp) mergedDraft.campaignName = camp;
+            if (script) mergedDraft.sequencePaste = script;
+            if (cfg.commentPool) mergedDraft.commentPool = cfg.commentPool;
+            localStorage.setItem(draftKey, JSON.stringify(mergedDraft));
+          }
+        } catch (e) {}
         toast("Schedule data prefill ho gaya (" + r.filled + "/" + r.total + " fields" +
           (script ? ", script " + script.length + " characters permanent saved tha, wapas bhar diya" : "") +
           ") — check karke Execute KHUD dabao, auto submit nahi hua.");
@@ -492,7 +524,8 @@
     card.appendChild(el("div", "font-size:19px;font-weight:900;margin-bottom:6px;", "🕐 Schedule mein save karo"));
     card.appendChild(el("div", "font-size:13px;color:#bbb;margin-bottom:14px;line-height:1.5;",
       "Order abhi execute NAHI hoga. Time set karo (24 ghante ya zyada bhi chalega), Schedule section mein save ho jayega. Time par reminder milega, phir Execute tum khud dabao ge."));
-    if (snap.link) card.appendChild(el("div", "font-size:12px;color:#8f8;word-break:break-all;margin-bottom:10px;", snap.link));
+    card.appendChild(el("div", "font-size:12px;word-break:break-all;margin-bottom:10px;color:" + (snap.link ? "#8f8" : "#ff8080") + ";",
+      snap.link ? "🔗 " + snap.link : "⚠️ Video link nahi mila — pehle Target Video URL mein link daalo, phir Schedule save karo. Bina link save nahi hoga."));
     card.appendChild(el("div", "font-size:13px;color:#ffcc00;margin-bottom:10px;line-height:1.5;",
       "📜 " + snap.fields.length + " fields permanent save honge" +
       (snap.script ? " — generate-slot script समेत (" + snap.script.length + " characters), wapas kholne par script + slots waisay hi milenge."
@@ -518,6 +551,7 @@
       var t = new Date(input.value).getTime();
       if (!input.value || !isFinite(t)) { err.textContent = "Date/time select karo"; return; }
       if (t < Date.now() - 60000) { err.textContent = "Time past mein hai — future time set karo"; return; }
+      if (!snap.link) { err.textContent = "Video link nahi mila — link daal kar dobara Schedule dabao"; return; }
       primeAudio(); requestNotify(); save.disabled = true; save.textContent = "Save ho raha hai…";
       api("/api/schedule-reminder", {
         method: "POST",
@@ -528,10 +562,18 @@
             (snap.script ? " · script " + snap.script.length + " chars" : " · script nahi") + " · " + snap.route,
           config: snap, scheduledAt: new Date(t).toISOString(),
         }),
-      }).then(function () {
-        overlay.remove();
-        toast("✅ Schedule save ho gaya — " + fmtPKT(new Date(t).toISOString()) + " par alarm + message aayega (panel khula rakho). Auto-execute nahi hoga.");
-        refreshDue();
+      }).then(function (d) {
+        var savedLink = d && d.item ? (d.item.link || linkFromConfig(d.item.config || {})) : "";
+        var done = function () {
+          overlay.remove();
+          toast("✅ Schedule save ho gaya, link bhi save hai: " + snap.link + " — " + fmtPKT(new Date(t).toISOString()) + " par alarm aayega. Auto-execute nahi hua.");
+          refreshDue();
+        };
+        if (savedLink === snap.link || !d || !d.item) { done(); return; }
+        // Server par link mismatch ho to foran repair karke confirm karo.
+        api("/api/schedule-reminder/" + d.item.id, { method: "PATCH",
+          body: JSON.stringify({ link: snap.link, config: snap }) }).then(done)
+          .catch(function () { err.textContent = "Schedule save hua lekin link verify nahi hua — Schedule list mein check karo"; save.disabled = false; });
       }).catch(function (e) { save.disabled = false; save.textContent = "Schedule Save Karo"; err.textContent = e.message; });
     };
     row.appendChild(save); row.appendChild(cancel);
@@ -559,6 +601,7 @@
   function statusOf(item) {
     if (item.status === "done") return ["Done", "#00ff88"];
     if (item.status === "cancelled") return ["Cancelled", "#ff8080"];
+    if (item.status === "deleted") return ["Deleted — Restore ho sakta hai", "#999"];
     if (new Date(item.scheduledAt).getTime() <= Date.now()) return ["⏰ Time ho gaya — manually execute karo", "#ffcc00"];
     return ["Upcoming", "#00d2ef"];
   }
@@ -569,7 +612,30 @@
   var backfillTried = {};
   function backfillOldItems(items) {
     var draft = readLocalDraft();
-    if (!draft || !draft.sequencePaste) return;
+    if (!draft) return;
+    // Purana item jiska link loss ho gaya tha: device draft ka link sirf
+    // tab wapas lagao jab script ya campaign match kare (galat link nahi).
+    if (draft.videoUrl) items.forEach(function (item) {
+      if (item.status !== "pending" || backfillTried["link" + item.id]) return;
+      if (item.link || linkFromConfig(item.config || {})) return;
+      var savedScript = scriptFromConfig(item.config || {});
+      var camp = (((item.config || {}).fields || []).filter(function (x) { return x.key === "campaignName" && x.value; })[0] || {}).value;
+      var match = (savedScript && draft.sequencePaste && savedScript === draft.sequencePaste) ||
+        (camp && draft.campaignName && camp === draft.campaignName);
+      if (!match) return;
+      backfillTried["link" + item.id] = true;
+      var cfg2 = JSON.parse(JSON.stringify(item.config || {}));
+      cfg2.link = draft.videoUrl; cfg2.videoUrl = draft.videoUrl;
+      cfg2.fields = cfg2.fields || [];
+      cfg2.fields.push({ tag: "INPUT", type: "url", name: "", id: "", placeholder: "https://...",
+        key: "videoUrl", label: "Target Video URL", section: "", context: "",
+        value: draft.videoUrl, checked: false, index: cfg2.fields.length });
+      api("/api/schedule-reminder/" + item.id, { method: "PATCH",
+        body: JSON.stringify({ link: draft.videoUrl, config: cfg2 }) })
+        .then(function () { toast("🔗 Purane Schedule item ka video link recover karke permanent save kar diya: " + draft.videoUrl); renderPage(); })
+        .catch(function () {});
+    });
+    if (!draft.sequencePaste) return;
     items.forEach(function (item) {
       if (item.status !== "pending" || backfillTried[item.id]) return;
       var merged = mergeDraftIntoConfig(item.config || {}, draft, item.link);
@@ -607,7 +673,7 @@
     var list = el("div", "", "Loading…");
     wrap.appendChild(list);
     old.appendChild(wrap);
-    api("/api/schedule-reminder").then(function (d) {
+    api("/api/schedule-reminder?includeDeleted=1").then(function (d) {
       backfillOldItems(d.items || []);
       list.innerHTML = "";
       if (!d.items.length) {
@@ -623,7 +689,9 @@
         top.appendChild(el("div", "font-weight:900;font-size:16px;flex:1;min-width:180px;", item.title || "Order plan"));
         top.appendChild(el("span", "color:" + st[1] + ";font-weight:900;font-size:13px;", st[0]));
         card.appendChild(top);
-        if (item.link) card.appendChild(el("div", "color:#8f8;font-size:13px;word-break:break-all;margin-top:6px;", item.link));
+        var itemLink = item.link || linkFromConfig(item.config || {});
+        card.appendChild(el("div", "font-size:13px;word-break:break-all;margin-top:6px;color:" + (itemLink ? "#8f8" : "#ff8080") + ";",
+          itemLink ? "🔗 " + itemLink : "⚠️ Is item mein video link save nahi hai — Open karke link daalo aur dobara Schedule save karo."));
         card.appendChild(el("div", "color:#ccc;font-size:14px;margin-top:8px;",
           "🕐 " + fmtPKT(item.scheduledAt) + " · " + countdown(item.scheduledAt) + (item.summary ? " · " + item.summary : "")));
         var savedScript = scriptFromConfig(item.config || {});
@@ -670,6 +738,20 @@
             api("/api/schedule-reminder/" + item.id, { method: "PATCH", body: JSON.stringify({ status: "cancelled" }) }).then(function () { renderPage(); refreshDue(); });
           };
           actions.appendChild(cancel);
+        } else if (item.status === "deleted") {
+          var restore = el("button", BTN, "↩ Restore Karo");
+          restore.onclick = function () {
+            api("/api/schedule-reminder/" + item.id, { method: "PATCH",
+              body: JSON.stringify({ status: "pending", scheduledAt: new Date(Date.now() + 3600000).toISOString() }) })
+              .then(function () { toast("↩ Schedule restore ho gaya, link समेत — time Edit Time se set kar lo."); renderPage(); refreshDue(); });
+          };
+          actions.appendChild(restore);
+          var perm = el("button", BTN_RED, "Permanent Delete");
+          perm.onclick = function () {
+            if (!confirm("Permanent delete kar dun? Link समेत data wapas nahi aayega.")) return;
+            api("/api/schedule-reminder/" + item.id + "?permanent=1", { method: "DELETE" }).then(function () { renderPage(); refreshDue(); });
+          };
+          actions.appendChild(perm);
         } else {
           var del = el("button", BTN_RED, "Delete");
           del.onclick = function () { api("/api/schedule-reminder/" + item.id, { method: "DELETE" }).then(function () { renderPage(); refreshDue(); }); };
@@ -893,7 +975,7 @@
               api("/api/schedule-reminder/" + pend.id, { method: "DELETE" })
                 .then(function () {
                   lsRemove(PENDING_EXEC_KEY); lsRemove(PREFILL_KEY);
-                  toast("✅ Execute ho gaya — schedule se data khatam kar diya."); refreshDue();
+                  toast("✅ Execute ho gaya — schedule active list se hata diya, link Schedule page par Restore se wapas mil sakta hai."); refreshDue();
                 })
                 .catch(function () { toast("Execute ho gaya, lekin schedule delete nahi hua — data save hai, Schedule se khud delete kar do."); });
             } else if (!ok && (!pend.link || !sentLink || pend.link === sentLink)) {

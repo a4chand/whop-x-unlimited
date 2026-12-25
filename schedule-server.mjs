@@ -37,6 +37,22 @@ function scrub(v, depth = 0) {
   }
   return out;
 }
+// Video link kabhi loss na ho: link config ke andar bhi (link/videoUrl
+// + videoUrl field) permanent rakho, chahe snapshot mein field miss ho.
+function ensureLinkInConfig(config, link) {
+  const cfg = config && typeof config === "object" && !Array.isArray(config) ? config : {};
+  const finalLink = String(link || cfg.link || cfg.videoUrl || cfg.draft?.videoUrl || "").slice(0, 1000);
+  if (!finalLink) return { config: cfg, link: "" };
+  cfg.link = finalLink; cfg.videoUrl = finalLink;
+  cfg.fields = Array.isArray(cfg.fields) ? cfg.fields : [];
+  cfg.fields.forEach((x) => { if (x && x.key === "videoUrl") x.value = finalLink; });
+  if (!cfg.fields.some((x) => x && x.key === "videoUrl" && x.value === finalLink)) {
+    cfg.fields.push({ tag: "INPUT", type: "url", name: "", id: "", placeholder: "https://...",
+      key: "videoUrl", label: "Target Video URL", section: "", context: "",
+      value: finalLink, checked: false, index: cfg.fields.length });
+  }
+  return { config: cfg, link: finalLink };
+}
 function parseTime(v) {
   const t = Date.parse(String(v || ""));
   return Number.isFinite(t) ? t : null;
@@ -111,9 +127,13 @@ export function createScheduleReminder({ databaseUrl, sessionSecret, pg: pgOverr
     }
     if (req.method === "GET" && !tail) {
       const mine = url.searchParams.get("mine") === "1";
+      const includeDeleted = url.searchParams.get("includeDeleted") === "1";
+      const conds = [];
+      if (!(auth.isAdmin && !mine)) conds.push(`user_id = ${escInt(auth.userId)}`);
+      if (!includeDeleted) conds.push(`status <> 'deleted'`);
       const rows = await pg.query(
         `SELECT * FROM schedule_reminders
-         ${auth.isAdmin && !mine ? "" : `WHERE user_id = ${escInt(auth.userId)}`}
+         ${conds.length ? `WHERE ${conds.join(" AND ")}` : ""}
          ORDER BY (status = 'pending') DESC, scheduled_at ASC LIMIT 200`);
       return sendJson(res, 200, { items: rows.map(rowOut), isAdmin: auth.isAdmin });
     }
@@ -122,11 +142,13 @@ export function createScheduleReminder({ databaseUrl, sessionSecret, pg: pgOverr
       const t = parseTime(body.scheduledAt);
       if (!t) return sendJson(res, 400, { error: "Valid date/time do" });
       if (t < Date.now() - 60000) return sendJson(res, 400, { error: "Time past mein hai — future time set karo" });
-      const config = scrub(body.config && typeof body.config === "object" ? body.config : {});
+      const ensured = ensureLinkInConfig(
+        scrub(body.config && typeof body.config === "object" ? body.config : {}), body.link);
+      const config = ensured.config;
       const rows = await pg.query(
         `INSERT INTO schedule_reminders (user_id, title, link, summary, config, scheduled_at)
          VALUES (${escInt(auth.userId)}, ${escLit(String(body.title || "").slice(0, 200))},
-                 ${escLit(String(body.link || "").slice(0, 1000))},
+                 ${escLit(ensured.link)},
                  ${escLit(String(body.summary || "").slice(0, 500))},
                  ${escLit(JSON.stringify(config))}::jsonb,
                  ${escLit(new Date(t).toISOString())}::timestamptz)
@@ -155,10 +177,14 @@ export function createScheduleReminder({ databaseUrl, sessionSecret, pg: pgOverr
       // script jo pehle truncate ho gaya tha, device draft se wapas
       // permanent save). Sirf config badalta hai, time/status nahi,
       // aur koi order execute nahi hota.
-      if (body.config !== undefined) {
-        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config))
+      if (body.config !== undefined || body.link !== undefined) {
+        const base = body.config !== undefined ? body.config
+          : (typeof existing.config === "string" ? JSON.parse(existing.config || "{}") : existing.config || {});
+        if (!base || typeof base !== "object" || Array.isArray(base))
           return sendJson(res, 400, { error: "Bad config" });
-        sets.push(`config = ${escLit(JSON.stringify(scrub(body.config)))}::jsonb`);
+        const ensured = ensureLinkInConfig(scrub(base), body.link || existing.link);
+        sets.push(`config = ${escLit(JSON.stringify(ensured.config))}::jsonb`);
+        if (ensured.link) sets.push(`link = ${escLit(ensured.link)}`);
       }
       if (body.summary !== undefined) {
         sets.push(`summary = ${escLit(String(body.summary || "").slice(0, 500))}`);
@@ -170,7 +196,13 @@ export function createScheduleReminder({ databaseUrl, sessionSecret, pg: pgOverr
       return sendJson(res, 200, { item: rowOut(rows[0]) });
     }
     if (req.method === "DELETE") {
-      await pg.query(`DELETE FROM schedule_reminders WHERE id = ${escInt(id)}`);
+      // Soft delete: link/data loss nahi hota, Schedule page se Restore
+      // ho sakta hai. Permanent sirf deleted item par, alag confirm se.
+      if (url.searchParams.get("permanent") === "1" && existing.status === "deleted") {
+        await pg.query(`DELETE FROM schedule_reminders WHERE id = ${escInt(id)}`);
+      } else {
+        await pg.query(`UPDATE schedule_reminders SET status = ${escLit("deleted")}, updated_at = now() WHERE id = ${escInt(id)}`);
+      }
       return sendJson(res, 200, { ok: true });
     }
     return sendJson(res, 405, { error: "Method not allowed" });
