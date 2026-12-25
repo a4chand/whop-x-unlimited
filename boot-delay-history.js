@@ -10,7 +10,13 @@
    It never places, re-places, re-delays or rewrites any order,
    never writes stored history, and does not touch actual
    placement/execution timing or the other BOOT Safety toggles
-   (+100 views, zero views -> 100, +10 likes). */
+   (+100 views, zero views -> 100, +10 likes).
+   Slot breakdown display: in a non-views metric cell with a delay
+   badge, the pending "DUE <clock time>" line is hidden and only
+   "⏱ N min delay ke baad aayega" shows. Views DUE and completed
+   "AT ..." lines stay. Delay off removes the badge and restores
+   the DUE clock line. The order still fires at its stored DUE;
+   only the clock text on screen is hidden. */
 (function () {
   "use strict";
   var METRICS = ["likes", "comments", "shares", "reposts", "saves"];
@@ -77,7 +83,14 @@
       .then(function () { fetching = false; });
   }
 
+  function restoreDueLines() {
+    document.querySelectorAll('[data-boot-delay-hidden="1"]').forEach(function (n) {
+      n.style.display = "";
+      delete n.dataset.bootDelayHidden;
+    });
+  }
   function clearBadges() {
+    restoreDueLines();
     document.querySelectorAll(".boot-delay-sync").forEach(function (n) { n.remove(); });
   }
   function badge(text, block) {
@@ -86,7 +99,7 @@
     s.dataset.sig = current.sig;
     s.textContent = "⏱ " + text;
     s.style.cssText = block
-      ? "margin-top:2px;font-size:8px;font-weight:700;color:#22d3ee;white-space:nowrap"
+      ? "margin-top:2px;font-size:8px;font-weight:700;color:#22d3ee;white-space:normal;line-height:1.3"
       : "display:inline-block;margin-left:8px;padding:1px 7px;border:1px solid rgba(34,211,238,.5);border-radius:999px;font-size:10px;font-weight:800;color:#22d3ee;white-space:nowrap;vertical-align:middle";
     return s;
   }
@@ -140,11 +153,28 @@
           if (!metric) return;
           var mins = current.perMetric[metric];
           var old = td.querySelector(":scope > .boot-delay-sync");
-          if (!mins || !/\d/.test(td.textContent.replace(/⏱[^0-9]*/g, ""))) {
+          var qtyEl = td.children[0];
+          var hasQty = qtyEl && /^[\d,]+$/.test(qtyEl.textContent.trim());
+          /* Pending "DUE <clock>" line: hide it while this cell shows a
+             delay badge, restore it otherwise (delay off / no qty /
+             cell completed and line now reads "AT ..."). Display only;
+             the stored DUE/fire time itself is never touched. */
+          Array.prototype.forEach.call(td.children, function (child) {
+            if (child.classList && child.classList.contains("boot-delay-sync")) return;
+            var isDueClock = /^DUE\s+\d/.test(child.textContent.trim());
+            if (isDueClock && mins && hasQty) {
+              child.dataset.bootDelayHidden = "1";
+              child.style.display = "none";
+            } else if (child.dataset && child.dataset.bootDelayHidden) {
+              child.style.display = "";
+              delete child.dataset.bootDelayHidden;
+            }
+          });
+          if (!mins || !hasQty) {
             if (old) old.remove();
             return;
           }
-          var want = mins + " min delay";
+          var want = mins + " min delay ke baad aayega";
           if (old && old.dataset.sig === current.sig && old.textContent.indexOf(want) !== -1) return;
           if (old) old.remove();
           td.appendChild(badge(want, true));
