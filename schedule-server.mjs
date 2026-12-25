@@ -12,7 +12,8 @@ function sendJson(res, status, obj) {
   res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
   res.end(body);
 }
-function readJson(req, limit = 1048576) {
+// 8MB: lamba script+fields+draft 1MB se barh sakta tha, save fail ho jata tha.
+function readJson(req, limit = 8388608) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
     req.on("data", (c) => { size += c.length; if (size > limit) { reject(new Error("Body too large")); req.destroy(); return; } chunks.push(c); });

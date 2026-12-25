@@ -142,5 +142,27 @@ check("fieldKey script/comments/campaign/videoUrl",
 r = await call("DELETE", "/api/schedule-reminder/" + scriptId, 2);
 check("delete ab bhi kaam karta hai", r.status === 200);
 
+// --- 2026-12-25 alarm/Execute fix ---
+const nowT = Date.now();
+const dueItem = { id: 11, status: "pending", scheduledAt: new Date(nowT - 1000).toISOString() };
+const futureItem = { id: 12, status: "pending", scheduledAt: new Date(nowT + 60000).toISOString() };
+let ar = client.alarmDueItems([dueItem, futureItem], {}, {}, nowT);
+check("due schedule alarm trigger hota hai", ar.due.length === 1 && ar.due[0].id === 11 && ar.nextAt === nowT + 60000);
+ar = client.alarmDueItems([dueItem], { 11: dueItem.scheduledAt }, {}, nowT);
+check("Alarm Band (alarmed mark) ke baad dobara alarm nahi", ar.due.length === 0);
+ar = client.alarmDueItems([dueItem], {}, { 11: nowT + 300000 }, nowT);
+check("snooze par alarm nahi, nextAt snooze time", ar.due.length === 0 && ar.nextAt === nowT + 300000);
+ar = client.alarmDueItems([{ ...dueItem, status: "done" }, { ...dueItem, id: 13, status: "cancelled" }], {}, {}, nowT);
+check("done/cancelled par alarm nahi", ar.due.length === 0);
+const pend = { id: 11, link: "https://instagram.com/reel/x", at: nowT };
+check("execute success + wahi link = schedule delete", client.executeOutcomeDeletesSchedule(true, pend, nowT, pend.link) === true);
+check("execute fail = schedule retain", client.executeOutcomeDeletesSchedule(false, pend, nowT, pend.link) === false);
+check("doosre link ka order schedule delete nahi karta", client.executeOutcomeDeletesSchedule(true, pend, nowT, "https://instagram.com/reel/other") === false);
+check("purana pending (12h+) delete nahi karta", client.executeOutcomeDeletesSchedule(true, pend, nowT + 13 * 3600000, pend.link) === false);
+check("linkFromConfig videoUrl pehle", client.linkFromConfig({ link: "https://x/1", fields: [{ key: "videoUrl", value: "https://instagram.com/reel/x" }] }) === "https://instagram.com/reel/x");
+// Purane schedules intact: pehle wale items ab bhi list mein hain.
+r = await call("GET", "/api/schedule-reminder", 2);
+check("purane schedules preserve hain", r.data.items.some(i => i.id === oldId) && r.data.items.length >= 2);
+
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

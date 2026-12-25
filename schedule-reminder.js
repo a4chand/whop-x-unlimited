@@ -52,8 +52,46 @@
     }
     return out;
   }
+  function linkFromConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") return "";
+    var f = (cfg.fields || []).filter(function (x) { return x && x.key === "videoUrl" && x.value; })[0];
+    if (f) return String(f.value);
+    if (cfg.link) return String(cfg.link);
+    if (cfg.draft && cfg.draft.videoUrl) return String(cfg.draft.videoUrl);
+    return "";
+  }
+  // Due alarm ka faisla pure hai taake test ho sake: alarmed/snoozed item
+  // dobara alarm nahi karega, baaki due items ek saath aayenge.
+  function alarmDueItems(items, alarmed, snooze, now) {
+    var due = [], nextAt = null;
+    (items || []).forEach(function (it) {
+      if (!it || it.status !== "pending") return;
+      var t = new Date(it.scheduledAt).getTime();
+      if (!isFinite(t)) return;
+      if (t <= now) {
+        if (alarmed && alarmed[it.id] === it.scheduledAt) return;
+        if (snooze && snooze[it.id] && snooze[it.id] > now) {
+          if (!nextAt || snooze[it.id] < nextAt) nextAt = snooze[it.id];
+          return;
+        }
+        due.push(it);
+      } else if (!nextAt || t < nextAt) nextAt = t;
+    });
+    return { due: due, nextAt: nextAt };
+  }
+  // Schedule sirf tab delete ho jab user ka apna Execute kamyab ho aur
+  // wohi scheduled link execute hua ho. Fail / doosra order / purana
+  // pending record schedule ko kabhi delete nahi karega.
+  function executeOutcomeDeletesSchedule(ok, pending, now, bodyLink) {
+    if (!ok || !pending || !pending.id) return false;
+    if (now - (pending.at || 0) > 12 * 3600000) return false;
+    if (pending.link && bodyLink && pending.link !== bodyLink) return false;
+    return true;
+  }
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { scriptFromConfig: scriptFromConfig, fieldKeyOf: fieldKeyOf, mergeDraftIntoConfig: mergeDraftIntoConfig };
+    module.exports = { scriptFromConfig: scriptFromConfig, fieldKeyOf: fieldKeyOf,
+      mergeDraftIntoConfig: mergeDraftIntoConfig, linkFromConfig: linkFromConfig,
+      alarmDueItems: alarmDueItems, executeOutcomeDeletesSchedule: executeOutcomeDeletesSchedule };
     return;
   }
   if (window.__a4ScheduleInstalled) return;
@@ -61,6 +99,25 @@
   var ROUTE = "/schedule-reminder";
   var TITLE = "Schedule";
   var PREFILL_KEY = "a4_schedule_prefill_v1";
+  // Prefill/pending sirf sessionStorage mein tha: naya tab ya app restart
+  // par Execute wala data link se kat jata tha. Ab localStorage mein save
+  // rehta hai (schedule item server par bhi waisa hi rehta hai), aur
+  // purana session wala record bhi parh liya jata hai.
+  function lsGet(k) {
+    try { return localStorage.getItem(k) || sessionStorage.getItem(k); } catch (e) { return null; }
+  }
+  function lsSet(k, v) {
+    try { localStorage.setItem(k, v); } catch (e) {}
+    try { sessionStorage.setItem(k, v); } catch (e) {}
+  }
+  function lsRemove(k) {
+    try { localStorage.removeItem(k); } catch (e) {}
+    try { sessionStorage.removeItem(k); } catch (e) {}
+  }
+  function setPrefill(item) {
+    lsSet(PREFILL_KEY, JSON.stringify({ scheduleId: item.id, link: item.link || linkFromConfig(item.config || {}),
+      config: item.config || {}, savedAt: Date.now(), appliedAt: 0 }));
+  }
 
   function token() { try { return localStorage.getItem("a4s_token") || localStorage.getItem("token") || ""; } catch (e) { return ""; } }
   function api(path, opts) {
@@ -159,7 +216,8 @@
       });
     });
     var link = "";
-    fields.forEach(function (f) { if (!link && /https?:\/\/|instagram\.com|tiktok\.com|youtube\.com/i.test(f.value)) link = f.value; });
+    fields.forEach(function (f) { if (!link && f.key === "videoUrl" && f.value) link = f.value; });
+    if (!link) fields.forEach(function (f) { if (!link && /https?:\/\/|instagram\.com|tiktok\.com|youtube\.com/i.test(f.value)) link = f.value; });
     var draft = readLocalDraft();
     // Draft sirf tab attach karo jab wahi order ho (link match) — warna
     // purana draft naye order ke script ko overwrite kar sakta hai.
@@ -221,13 +279,14 @@
       try {
         if (sf.type === "checkbox" || sf.type === "radio") {
           if (f.checked !== sf.checked) f.click();
-          filled++;
+          if (f.checked === !!sf.checked) filled++;
         } else if (f.tagName === "SELECT") {
           var ok = Array.prototype.some.call(f.options, function (o) { return o.value === String(sf.value); });
-          if (ok) { if (f.value !== String(sf.value)) setNative(f, sf.value); filled++; }
+          if (ok) { if (f.value !== String(sf.value)) setNative(f, sf.value); if (f.value === String(sf.value)) filled++; }
         } else {
-          if (f.value !== String(sf.value == null ? "" : sf.value)) setNative(f, sf.value == null ? "" : sf.value);
-          filled++;
+          var want = String(sf.value == null ? "" : sf.value);
+          if (f.value !== want) setNative(f, want);
+          if (f.value === want) filled++;
         }
       } catch (e) { /* field changed shape; skip */ }
     });
@@ -276,16 +335,35 @@
     return done;
   }
   var prefillRunning = false;
+  function currentKeyValue(key) {
+    var found = "";
+    document.querySelectorAll("main input, main textarea").forEach(function (f) {
+      if (!found && fieldKeyOf(f.tagName, f.placeholder || "") === key) found = f.value || "";
+    });
+    return found;
+  }
   function checkPrefill() {
     if (prefillRunning) return;
-    var raw = null;
-    try { raw = sessionStorage.getItem(PREFILL_KEY); } catch (e) {}
+    var raw = lsGet(PREFILL_KEY);
     if (!raw) return;
-    var cfg; try { cfg = JSON.parse(raw); } catch (e) { return; }
+    var rec; try { rec = JSON.parse(raw); } catch (e) { return; }
+    // Naya record {config,...} hai; purana raw config bhi chalega.
+    var cfg = rec && rec.config && typeof rec.config === "object" ? rec.config : rec;
+    if (!cfg || typeof cfg !== "object") return;
     if (location.pathname !== (cfg.route || "/orders/multi-panel")) return;
-    prefillRunning = true;
+    if (rec.incompleteAt && Date.now() - rec.incompleteAt < 5000) return;
     var script = scriptFromConfig(cfg);
-    // Script fields mein na ho (purana item) to config.script se field banao.
+    var wantLink = rec.link || linkFromConfig(cfg);
+    // Prefill ho chuka hai aur form mein wahi link/script maujood hai to
+    // user ki edits overwrite mat karo. Reload se form khaali ho gaya ho
+    // to applied record se wahi data dobara bhar do.
+    if (rec.appliedAt) {
+      var linkNow = currentKeyValue("videoUrl");
+      var taNow = scriptTextarea();
+      if ((!wantLink || linkNow === wantLink) && (!script || (taNow && taNow.value === script))) return;
+      if (linkNow && wantLink && linkNow !== wantLink) return; // user doosra order set kar raha hai
+    }
+    prefillRunning = true;
     if (script && !(cfg.fields || []).some(function (f) { return f.key === "script" && f.value; })) {
       cfg.fields = cfg.fields || [];
       cfg.fields.push({ tag: "TEXTAREA", type: "textarea", name: "", key: "script",
@@ -295,8 +373,6 @@
     var tries = 0, generated = false, modalToasted = false;
     var iv = setInterval(function () {
       tries++;
-      // Saved-setup popup aa jaye to prefill roko mat, lekin complete bhi
-      // mat karo — user ke choice ke baad fields dobara bhar jayenge.
       var modal = /Saved Slot Setup Found/.test(document.body ? document.body.innerText || "" : "");
       if (modal) {
         if (!modalToasted) {
@@ -313,20 +389,29 @@
       var r = applyPrefill(cfg);
       var ta = scriptTextarea();
       var scriptIn = !script || (ta && ta.value === script);
+      var linkIn = !wantLink || currentKeyValue("videoUrl") === wantLink;
       if (script && scriptIn && !generated) {
-        // Script se slots dobara banao (ye Execute nahi hai, sirf form
-        // generation hai), phir agli tries mein slot fields re-apply honge.
         if (clickGenerateSlots()) generated = true;
+        else if (tries > 5) generated = true; // button na ho to slot fields hi final hain, prefill atka na rahe
       } else if (!script && slotRowCount() < savedSlotCount(cfg)) {
         clickAddSlot(); clickAddSlot(); clickAddSlot();
       }
       var slotsOk = slotRowCount() >= Math.min(savedSlotCount(cfg), script ? slotRowCount() : savedSlotCount(cfg));
-      if ((r.filled >= r.total && scriptIn && (generated || !script) && slotsOk) || tries > 40) {
+      var complete = r.filled >= r.total && scriptIn && linkIn && (generated || !script) && slotsOk;
+      if (complete) {
         clearInterval(iv); prefillRunning = false;
-        try { sessionStorage.removeItem(PREFILL_KEY); } catch (e) {}
+        // Record delete nahi: reload par wahi data wapas milega. Sirf
+        // kamyab Execute ke baad pending ke saath ye saaf hota hai.
+        rec.config = cfg; rec.link = wantLink; rec.appliedAt = Date.now(); delete rec.incompleteAt;
+        lsSet(PREFILL_KEY, JSON.stringify(rec));
         toast("Schedule data prefill ho gaya (" + r.filled + "/" + r.total + " fields" +
           (script ? ", script " + script.length + " characters permanent saved tha, wapas bhar diya" : "") +
           ") — check karke Execute KHUD dabao, auto submit nahi hua.");
+      } else if (tries > 40) {
+        clearInterval(iv); prefillRunning = false;
+        rec.config = cfg; rec.link = wantLink; rec.incompleteAt = Date.now();
+        lsSet(PREFILL_KEY, JSON.stringify(rec));
+        toast("⚠️ Kuch fields abhi nahi bhare (" + r.filled + "/" + r.total + ") — schedule data save hai, zaya nahi hua. Schedule se dobara Open/Execute dabao.");
       }
     }, 400);
   }
@@ -338,6 +423,7 @@
     setTimeout(function () { t.remove(); }, 6000);
   }
   var dueCount = 0;
+  var bannerDismissedCount = -1; // Alarm Band ke baad banner stuck na rahe
   function refreshDue() {
     if (!token()) return;
     api("/api/schedule-reminder/due-count").then(function (d) {
@@ -346,8 +432,9 @@
         b.textContent = dueCount ? " (" + dueCount + ")" : "";
         b.style.color = dueCount ? "#ffcc00" : "";
       });
+      if (dueCount === 0) bannerDismissedCount = -1;
       var old = document.getElementById("a4-schedule-due-banner");
-      if (dueCount > 0 && location.pathname !== ROUTE) {
+      if (dueCount > 0 && dueCount > bannerDismissedCount && !alarmActive && location.pathname !== ROUTE) {
         if (!old) {
           var bar = el("div", "position:fixed;top:0;left:0;right:0;z-index:99998;background:#3a2b00;color:#ffe9a8;border-bottom:2px solid #ffcc00;padding:10px 14px;font-weight:800;font-size:14px;text-align:center;cursor:pointer;",
             "⏰ Schedule time ho gaya (" + dueCount + ") — manually execute karo. Dekhne ke liye tap karo.");
@@ -551,8 +638,8 @@
           actions.appendChild(execBtn);
           var open = el("button", BTN, "Open in Multiple Panel");
           open.onclick = function () {
-            try { sessionStorage.setItem(PREFILL_KEY, JSON.stringify(item.config || {})); } catch (e) {}
-            setPendingExec(item.id);
+            setPrefill(item);
+            setPendingExec(item);
             var route = (item.config && item.config.route) || "/orders/multi-panel";
             history.pushState({}, "", route);
             window.dispatchEvent(new PopStateEvent("popstate"));
@@ -599,8 +686,9 @@
      Sirf alarm/message hai. Order AUTO-EXECUTE bilkul nahi hota. */
   var ALARMED_KEY = "a4_schedule_alarmed_v1";
   var SNOOZE_KEY = "a4_schedule_snooze_v1";
-  var alarmCtx = null, alarmTimer = null, titleTimer = null, origTitle = document.title;
-  var alarmActive = false, nextTimer = null;
+  var alarmCtx = null, alarmGain = null, alarmOsc = [], alarmTimer = null, titleTimer = null;
+  var origTitle = document.title, titleBeforeAlarm = null, alarmNotification = null, alarmItemCount = 0;
+  var alarmActive = false, nextTimer = null, checkAlarmRunning = false;
   function storeGet(k) { try { return JSON.parse(localStorage.getItem(k) || "{}"); } catch (e) { return {}; } }
   function storeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
   function primeAudio() {
@@ -608,7 +696,8 @@
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       if (!alarmCtx) alarmCtx = new AC();
-      if (alarmCtx.state === "suspended") alarmCtx.resume();
+      if (!alarmGain) { alarmGain = alarmCtx.createGain(); alarmGain.gain.value = 1; alarmGain.connect(alarmCtx.destination); }
+      if (alarmCtx.state === "suspended") { var pr = alarmCtx.resume(); if (pr && pr.catch) pr.catch(function () {}); }
     } catch (e) {}
   }
   function requestNotify() {
@@ -617,31 +706,49 @@
     } catch (e) {}
   }
   function beep(freq, start, dur) {
-    if (!alarmCtx) return;
+    if (!alarmCtx || !alarmGain || alarmCtx.state !== "running") return;
     var o = alarmCtx.createOscillator(), g = alarmCtx.createGain();
     o.type = "square"; o.frequency.value = freq;
     g.gain.setValueAtTime(0.0001, start);
     g.gain.exponentialRampToValueAtTime(0.35, start + 0.03);
     g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
-    o.connect(g); g.connect(alarmCtx.destination);
+    o.connect(g); g.connect(alarmGain);
+    alarmOsc.push(o);
+    o.onended = function () { var i = alarmOsc.indexOf(o); if (i !== -1) alarmOsc.splice(i, 1); };
     o.start(start); o.stop(start + dur + 0.05);
   }
   function alarmCycle() {
+    if (!alarmActive) return;
     primeAudio();
-    if (alarmCtx) {
+    // Suspended AudioContext par beep schedule karne se woh queue ho
+    // jati thi aur Alarm Band dabane par ek saath burst bajta tha.
+    // Ab sirf running context par beep banti hai, queue kabhi nahi.
+    if (alarmCtx && alarmCtx.state === "running") {
       var t = alarmCtx.currentTime + 0.05;
       beep(880, t, 0.35); beep(660, t + 0.45, 0.35); beep(880, t + 0.9, 0.35); beep(660, t + 1.35, 0.5);
     }
     try { if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 600]); } catch (e) {}
   }
+  // Alarm Band / Snooze / Open / Execute — har surat mein panel bilkul
+  // normal: sound, vibration, modal, banner, title, notification sab band.
   function stopAlarm() {
     alarmActive = false;
     if (alarmTimer) { clearInterval(alarmTimer); alarmTimer = null; }
     if (titleTimer) { clearInterval(titleTimer); titleTimer = null; }
-    document.title = origTitle;
+    alarmOsc.slice().forEach(function (o) { try { o.stop(); } catch (e) {} try { o.disconnect(); } catch (e) {} });
+    alarmOsc = [];
+    if (alarmGain) { try { alarmGain.disconnect(); } catch (e) {} alarmGain = null; }
+    if (alarmCtx && alarmCtx.state === "running") { var sp = alarmCtx.suspend(); if (sp && sp.catch) sp.catch(function () {}); }
+    document.title = titleBeforeAlarm || origTitle;
+    titleBeforeAlarm = null;
     try { if (navigator.vibrate) navigator.vibrate(0); } catch (e) {}
+    if (alarmNotification) { try { alarmNotification.close(); } catch (e) {} alarmNotification = null; }
     var m = document.getElementById("a4-schedule-alarm");
     if (m) m.remove();
+    var bar = document.getElementById("a4-schedule-due-banner");
+    if (bar) bar.remove();
+    bannerDismissedCount = Math.max(dueCount, alarmItemCount);
+    alarmItemCount = 0;
   }
   function markAlarmed(items) {
     var a = storeGet(ALARMED_KEY);
@@ -649,8 +756,12 @@
     storeSet(ALARMED_KEY, a);
   }
   function startAlarm(items) {
-    if (alarmActive) return;
+    if (alarmActive || !items.length) return;
     alarmActive = true;
+    alarmItemCount = items.length;
+    titleBeforeAlarm = document.title;
+    var bar0 = document.getElementById("a4-schedule-due-banner");
+    if (bar0) bar0.remove();
     // Browser notification (agar permission di hui hai)
     try {
       if ("Notification" in window && Notification.permission === "granted") {
@@ -659,6 +770,7 @@
             " — panel kholo, manually execute karo. Auto-execute nahi hua.",
           tag: "a4-schedule-alarm", requireInteraction: true,
         });
+        alarmNotification = n;
         n.onclick = function () { window.focus(); n.close(); };
       }
     } catch (e) {}
@@ -683,7 +795,7 @@
       renderPage(); refreshDue();
     };
     var execNow = el("button", BTN + "width:100%;padding:14px;font-size:16px;margin-bottom:10px;", "▶ EXECUTE — data open karo");
-    execNow.onclick = function () { openExecute(items[0]); };
+    execNow.onclick = function () { markAlarmed(items); openExecute(items[0]); };
     card.appendChild(execNow);
     card.appendChild(open);
     var row = el("div", "display:flex;gap:10px;margin-top:10px;");
@@ -706,30 +818,23 @@
     var flip = false;
     titleTimer = setInterval(function () {
       flip = !flip;
-      document.title = flip ? "⏰ Schedule time ho gaya!" : origTitle;
+      document.title = flip ? "⏰ Schedule time ho gaya!" : (titleBeforeAlarm || origTitle);
     }, 1000);
   }
   function checkAlarm() {
-    if (!token() || alarmActive) return;
+    if (!token() || alarmActive || checkAlarmRunning) return;
+    checkAlarmRunning = true;
     api("/api/schedule-reminder?mine=1").then(function (d) {
-      var now = Date.now(), alarmed = storeGet(ALARMED_KEY), snooze = storeGet(SNOOZE_KEY);
-      var due = [], nextAt = null;
-      (d.items || []).forEach(function (it) {
-        if (it.status !== "pending") return;
-        var t = new Date(it.scheduledAt).getTime();
-        if (t <= now) {
-          if (alarmed[it.id] === it.scheduledAt) return;
-          if (snooze[it.id] && snooze[it.id] > now) { if (!nextAt || snooze[it.id] < nextAt) nextAt = snooze[it.id]; return; }
-          due.push(it);
-        } else if (!nextAt || t < nextAt) nextAt = t;
-      });
+      checkAlarmRunning = false;
+      var now = Date.now();
+      var r = alarmDueItems(d.items || [], storeGet(ALARMED_KEY), storeGet(SNOOZE_KEY), now);
       if (nextTimer) { clearTimeout(nextTimer); nextTimer = null; }
-      if (nextAt) {
-        var wait = Math.min(Math.max(nextAt - now + 200, 500), 3600000);
+      if (r.nextAt) {
+        var wait = Math.min(Math.max(r.nextAt - now + 200, 500), 3600000);
         nextTimer = setTimeout(checkAlarm, wait);
       }
-      if (due.length) startAlarm(due);
-    }).catch(function () {});
+      if (r.due.length) startAlarm(r.due);
+    }).catch(function () { checkAlarmRunning = false; });
   }
 
 
@@ -737,18 +842,31 @@
      asal EXECUTE user khud dabata hai; execute kamyab ho jaye to
      schedule wala data khud khatam (delete) ho jata hai. ---------- */
   var PENDING_EXEC_KEY = "a4_schedule_pending_exec_v1";
-  function setPendingExec(id) {
-    try { sessionStorage.setItem(PENDING_EXEC_KEY, JSON.stringify({ id: id, at: Date.now() })); } catch (e) {}
+  function setPendingExec(item) {
+    var id = item && typeof item === "object" ? item.id : item;
+    var link = item && typeof item === "object" ? (item.link || linkFromConfig(item.config || {})) : "";
+    lsSet(PENDING_EXEC_KEY, JSON.stringify({ id: id, link: link, at: Date.now() }));
   }
   function openExecute(item) {
     markAlarmed([item]); stopAlarm();
-    try { sessionStorage.setItem(PREFILL_KEY, JSON.stringify(item.config || {})); } catch (e) {}
-    setPendingExec(item.id);
+    setPrefill(item);
+    setPendingExec(item);
     var route = (item.config && item.config.route) || "/orders/multi-panel";
     history.pushState({}, "", route);
     window.dispatchEvent(new PopStateEvent("popstate"));
     renderPage(); checkPrefill();
     toast("▶ Data open ho gaya — check karke EXECUTE PROTOCOL khud dabao. Execute ke baad ye schedule se khud khatam ho jayega.");
+  }
+  function bodyLinkOf(init) {
+    try {
+      if (!init || typeof init.body !== "string") return "";
+      var b = JSON.parse(init.body);
+      var keys = ["videoUrl", "link", "url", "targetUrl", "postUrl"];
+      for (var i = 0; i < keys.length; i++) if (b && typeof b[keys[i]] === "string" && b[keys[i]]) return b[keys[i]];
+      if (b && b.order && typeof b.order === "object")
+        for (var j = 0; j < keys.length; j++) if (typeof b.order[keys[j]] === "string" && b.order[keys[j]]) return b.order[keys[j]];
+    } catch (e) {}
+    return "";
   }
   function installExecuteHook() {
     if (window.__a4ScheduleExecHook) return;
@@ -764,24 +882,32 @@
       try {
         var path = new URL(url, location.origin).pathname;
         if (method === "POST" && path === "/api/orders") {
-          p.then(function (res) {
-            var raw = null;
-            try { raw = sessionStorage.getItem(PENDING_EXEC_KEY); } catch (e) {}
+          var sentLink = bodyLinkOf(init);
+          var settle = function (ok) {
+            var raw = lsGet(PENDING_EXEC_KEY);
             if (!raw) return;
             var pend; try { pend = JSON.parse(raw); } catch (e) { return; }
-            if (!pend.id || Date.now() - (pend.at || 0) > 30 * 60000) {
-              try { sessionStorage.removeItem(PENDING_EXEC_KEY); } catch (e) {}
-              return;
-            }
-            if (res && res.ok) {
-              try { sessionStorage.removeItem(PENDING_EXEC_KEY); } catch (e) {}
+            if (!pend.id) return;
+            if (Date.now() - (pend.at || 0) > 12 * 3600000) { lsRemove(PENDING_EXEC_KEY); return; }
+            if (executeOutcomeDeletesSchedule(ok, pend, Date.now(), sentLink)) {
               api("/api/schedule-reminder/" + pend.id, { method: "DELETE" })
-                .then(function () { toast("✅ Execute ho gaya — schedule se data khatam kar diya."); refreshDue(); })
-                .catch(function () { toast("Execute ho gaya, lekin schedule delete nahi hua — Schedule se khud delete kar do."); });
-            } else {
+                .then(function () {
+                  lsRemove(PENDING_EXEC_KEY); lsRemove(PREFILL_KEY);
+                  toast("✅ Execute ho gaya — schedule se data khatam kar diya."); refreshDue();
+                })
+                .catch(function () { toast("Execute ho gaya, lekin schedule delete nahi hua — data save hai, Schedule se khud delete kar do."); });
+            } else if (!ok && (!pend.link || !sentLink || pend.link === sentLink)) {
               toast("⚠️ Execute kamyab nahi hua, is liye schedule data abhi rakha hai.");
             }
-          }).catch(function () {});
+          };
+          p.then(function (res) {
+            if (!res || !res.ok) { settle(false); return; }
+            // HTTP 200 ke andar success:false bhi fail hai — tab delete nahi.
+            try {
+              res.clone().json().then(function (d) { settle(!(d && d.success === false)); })
+                .catch(function () { settle(true); });
+            } catch (e) { settle(true); }
+          }, function () { settle(false); });
         }
       } catch (e) {}
       return p;
@@ -796,6 +922,9 @@
   }
   new MutationObserver(function () { tick(); }).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener("popstate", tick);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { checkAlarm(); refreshDue(); } });
+  window.addEventListener("focus", checkAlarm);
+  window.addEventListener("online", checkAlarm);
   setInterval(refreshDue, 30000);
   setInterval(checkAlarm, 5000);
   document.addEventListener("pointerdown", primeAudio);
