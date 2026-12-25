@@ -20,5 +20,14 @@ check("per-metric: likes 7, comments off=0, baaki default 5",
   d && d.perMetric.likes === 7 && d.perMetric.comments === 0 && d.perMetric.shares === 5 && d.label.includes("likes 7 min"));
 check("views kabhi delay mein nahi", d && !("views" in d.perMetric));
 check("doosri config ignore", computeDisplay([{ name: "OTHER", defaultDelayMinutes: 9, delaysEnabled: true, schedule: sched(9) }]) === null);
+// Owner 2026-12-25: slot breakdown cells mein delay text NAHI, DUE time
+// bas show ho. Source mein slot-badge text / DUE-hide assignment nahi hona
+// chahiye; banner + history-list chip wala display rehta hai.
+import { readFileSync } from "node:fs";
+const src = readFileSync(new URL("../boot-delay-history.js", import.meta.url), "utf8");
+check("slot cell delay text source mein nahi", !src.includes("delay ke baad aayega"));
+check("DUE line hide assignment nahi", !/bootDelayHidden\s*=\s*"1"/.test(src));
+check("leftover slot badge cleanup hai", src.includes('table .boot-delay-sync'));
+check("banner + list chip display rehta hai", src.includes("boot-delay-sync-banner") && src.includes('a[href^="/history/"]'));
 console.log(`\n${pass}/${pass + fail} PASS`);
 process.exit(fail ? 1 : 0);

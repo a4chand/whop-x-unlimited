@@ -11,12 +11,13 @@
    never writes stored history, and does not touch actual
    placement/execution timing or the other BOOT Safety toggles
    (+100 views, zero views -> 100, +10 likes).
-   Slot breakdown display: in a non-views metric cell with a delay
-   badge, the pending "DUE <clock time>" line is hidden and only
-   "⏱ N min delay ke baad aayega" shows. Views DUE and completed
-   "AT ..." lines stay. Delay off removes the badge and restores
-   the DUE clock line. The order still fires at its stored DUE;
-   only the clock text on screen is hidden. */
+   Slot breakdown cells show NO delay text (owner 2026-12-25:
+   "1 minute delay wala remove kar do, DUE time bas show hona
+   chahiye"): every cell keeps its normal pending "DUE <clock
+   time>" / completed "AT ..." line exactly as before. Only the
+   history top banner and history-list row chip show the current
+   delay setting. Any slot-cell badge / hidden DUE line left by
+   the earlier v=2 display is cleaned up on render. */
 (function () {
   "use strict";
   var METRICS = ["likes", "comments", "shares", "reposts", "saves"];
@@ -137,50 +138,11 @@
       });
     }
 
-    /* 3) History detail slot breakdown: badge in each non-views
-          metric cell that has a quantity, with that metric's delay. */
-    main.querySelectorAll("table").forEach(function (table) {
-      var heads = Array.prototype.map.call(
-        table.querySelectorAll("thead th"),
-        function (th) { return th.textContent.trim().toLowerCase(); });
-      if (heads.indexOf("scheduled") === -1) return;
-      var colMetric = {};
-      heads.forEach(function (h, idx) { if (METRICS.indexOf(h) !== -1) colMetric[idx] = h; });
-      if (!Object.keys(colMetric).length) return;
-      table.querySelectorAll("tbody tr").forEach(function (tr) {
-        Array.prototype.forEach.call(tr.children, function (td, idx) {
-          var metric = colMetric[idx];
-          if (!metric) return;
-          var mins = current.perMetric[metric];
-          var old = td.querySelector(":scope > .boot-delay-sync");
-          var qtyEl = td.children[0];
-          var hasQty = qtyEl && /^[\d,]+$/.test(qtyEl.textContent.trim());
-          /* Pending "DUE <clock>" line: hide it while this cell shows a
-             delay badge, restore it otherwise (delay off / no qty /
-             cell completed and line now reads "AT ..."). Display only;
-             the stored DUE/fire time itself is never touched. */
-          Array.prototype.forEach.call(td.children, function (child) {
-            if (child.classList && child.classList.contains("boot-delay-sync")) return;
-            var isDueClock = /^DUE\s+\d/.test(child.textContent.trim());
-            if (isDueClock && mins && hasQty) {
-              child.dataset.bootDelayHidden = "1";
-              child.style.display = "none";
-            } else if (child.dataset && child.dataset.bootDelayHidden) {
-              child.style.display = "";
-              delete child.dataset.bootDelayHidden;
-            }
-          });
-          if (!mins || !hasQty) {
-            if (old) old.remove();
-            return;
-          }
-          var want = mins + " min delay ke baad aayega";
-          if (old && old.dataset.sig === current.sig && old.textContent.indexOf(want) !== -1) return;
-          if (old) old.remove();
-          td.appendChild(badge(want, true));
-        });
-      });
-    });
+    /* 3) Slot breakdown cells: NO delay text, DUE clock normal.
+          Clean up any slot-cell badge / hidden DUE line left by the
+          earlier v=2 display (same SPA session, no reload). */
+    restoreDueLines();
+    main.querySelectorAll("table .boot-delay-sync").forEach(function (n) { n.remove(); });
   }
 
   refresh();
